@@ -41,7 +41,7 @@ crabagent --serve                 # Web UI: http://localhost:5210
 crabagent "organize this directory"  # single CLI request
 ```
 
-Configure a model provider when prompted, or use Settings for ChatGPT subscription login, MCP, and other integrations. Optional browser automation dependencies:
+Configure a model provider when prompted, or use Settings for ChatGPT subscription login, Gemini subscription login (Google AI Pro / Ultra via the Antigravity protocol, with weekly and five-hour quota), MCP, and other integrations. Optional browser automation dependencies:
 
 ```bash
 pip install 'crabagent[browser]'

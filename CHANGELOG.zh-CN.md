@@ -8,6 +8,31 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.19.5] — Gemini 订阅 Provider（Antigravity 协议）与周额度（2026-11-29）
+
+### 新增
+- **Gemini 订阅 Provider（`provider_type="gemini-subscription"`）。** 用个人 Google AI Pro / Ultra 账号作为 LLM provider，无需 API key。Google 已于 2026-06-18 关闭个人 tier 的 Gemini CLI / Code Assist 通道（所有请求一律 `SUBSCRIPTION_REQUIRED`），因此本 provider 走 **Antigravity 协议**：`daily-cloudcode-pa.googleapis.com/v1internal`、Antigravity OAuth client（必须带 `aicode` scope——缺了 `generateContent` 会 403）、`localhost:51121` loopback 回调 + 粘贴授权码兜底、`ideType=ANTIGRAVITY`、`antigravity/hub` UA 与 agent envelope（`requestType` / `requestId` / `request.sessionId` / `request.labels`）。整套实现位于 `core/gemini_subscription/`（`oauth.py` / `client.py` / `converter.py`），完全绕过 litellm；`loop.py`、`compress.py`、`semantic_summary.py` 按 `resolved_provider_type` 分流。API：`/api/gemini/auth/{status,start,wait,exchange,logout}`、`/api/gemini/account`、`/api/gemini/models`。设置页 Provider 面板新增"Google 账号登录"区块、带 tier 徽章与额度条的账号卡片，模型选择器列出 15 个基础模型及其思考档位（档位在请求时拼进模型 id——Antigravity 按档位独立计费）。
+- **通过 `retrieveUserQuotaSummary` 获取每周与 5 小时额度。** 这正是 Antigravity 官方 UI 读取的 RPC（通过 `Henrik-3/AntigravityQuota` 扩展发现——它对本机 language server 调同名 RPC；Cloud Code `v1internal` 端点同样暴露了它）。Google 返回两组——*Gemini Models* 与 *Claude and GPT models*——每组各有 `weekly` 和 `5h` 两个桶；设置面板按 (组, 窗口) 每行一条进度条，各带自己的重置倒计时，并展示 Google 官方的说明文字。`retrieveUserQuota`（模型 × 档位的细粒度桶）仍会拉取，用于可展开的明细列表，也是 summary RPC 不可用时的回退。
+- **额度池合并。** 实测 41 个细粒度桶并非独立额度：32 个 Gemini 桶共用同一余量与同一重置时间，7 个第三方桶共用另一个。`group_quota_buckets` 因此按 (池, 重置时间) 折叠，不再按硬编码的模型家族拆分，回退视图从六行变成两行。
+- 脚本：`scripts/verify_gemini_stream_e2e.py`（真实 API 验证正文 / 思考 / 工具调用 / 多轮）、`scripts/verify_gemini_subscription_e2e.py`（验证登录错误能到达 UI）。
+
+### 修复
+- **Gemini 回复为空（"完成、0 tokens、无报错"）。** 四个互相独立的协议 bug，均在真实 API 上复现并补了回归测试：
+  1. `streamGenerateContent` 没带 `?alt=sse`，Google 返回普通 JSON 数组；解析器只找 `data:` 行，一帧都没解出来就静默结束。现在协商 SSE，同时兼容 JSON 数组响应体，非 JSON 响应体直接抛错而不是吞掉。
+  2. Antigravity 每帧外面包了一层 `{"response": {...}, "traceId": ...}`；现在统一在一处剥壳（错误体是单元素数组 `[{"error": {...}}]`，同样剥——之前 404 处理函数自己就崩了 `AttributeError`，在 UI 上表现为"什么错误都没有"）。
+  3. 带档位的模型不接受裸 id（`gemini-4-neon` → 404，`gemini-4-neon-medium` → 200）。`resolve_model_id` 在 `reasoning_effort` 缺失时自动补默认档位，404 时给出可读提示。
+  4. Gemini 4 要求把 `functionCall` 附带的 `thoughtSignature` 在下一轮回传（否则 400，即任何工具调用的第二轮必失败）。converter 按 call id 记录真实 signature 并放回 *part 层*；查不到时（DB 回放历史、压缩改写了 id）回退到 Google 文档认可的 `skip_thought_signature_validator`。
+  usage 改为取*最后一帧*（Antigravity 每帧都带累计 `usageMetadata`，首帧会少算）。
+
+### 变更
+- `GEMINI_MODEL_LEVELS` 注册表（15 个基础模型），`DEFAULT_GEMINI_SUBSCRIPTION_MODEL = gemini-3.8-flash`；`/v1/models` 条目始终带 `reasoning_efforts`（空列表 = 无档位），前端据此禁用强度按钮，不再猜测 low/medium/high。
+- `build_litellm_params` 对订阅 provider 返回 `{}`（它自己解析代理）；预检阶段的登录失败先通过 `AGENT_ERROR` 事件发出再 raise，UI 能看到。
+
+### 测试
+- 新增 `tests/test_gemini_subscription.py`（84 个）：OAuth PKCE / loopback / token 文件、Antigravity envelope、请求构建（工具轮次、图片、schema 清洗、档位折叠）、SSE 与 JSON 数组解析、envelope 剥壳、404 list 错误体、`thoughtSignature` 回传与兜底、usage 取末帧、额度池折叠、`retrieveUserQuotaSummary` 解析 / 投影 / 回退。
+
+---
+
 ## [0.19.4] — 协作浏览器与 macOS 控制：告别假"重新观察"（2026-11-26）
 
 ### 修复

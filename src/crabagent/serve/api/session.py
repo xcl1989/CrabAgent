@@ -131,7 +131,11 @@ async def compress_session(
     model_name = req.model or conv.model or settings.default_model
     model = model_name
     if "/" not in model:
-        model = f"chatgpt/{model}" if provider.provider_type == "chatgpt" else f"openai/{model}"
+        if provider.provider_type == "chatgpt":
+            model = f"chatgpt/{model}"
+        elif provider.provider_type != "gemini-subscription":
+            # gemini-subscription keeps the bare slug: it bypasses litellm.
+            model = f"openai/{model}"
 
     workspace = (Path(conv.workspace).expanduser() if conv.workspace else Path.cwd()).resolve()
     locale = getattr(user, "locale", None) or settings.language or "en"
@@ -147,6 +151,9 @@ async def compress_session(
     )
     persistence = PersistenceListener(conversation_id=conv.id, branch_id=branch_id)
     context.metadata["_persistence"] = persistence
+    # compress_context dispatches on resolved_provider_type (gemini bypasses litellm).
+    context.metadata["resolved_provider_type"] = provider.provider_type
+    context.metadata["session_id"] = str(conv.id)
     await compress_context(context, _litellm_params(provider, proxy), model)
 
     summary_message = next((msg for msg in context.messages if msg.get("role") == "compress"), None)

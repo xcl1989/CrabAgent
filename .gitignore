@@ -50,3 +50,6 @@ scripts/diag_glm54_thinking.py
 scripts/diag_seq6_repro.py
 scripts/diag_fix_e2e.py
 scripts/diag_recall_window.py
+scripts/diag_gemini_*.py
+scripts/shot_gemini_*.py
+*.db.background.lock

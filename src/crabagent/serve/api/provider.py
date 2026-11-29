@@ -84,13 +84,14 @@ def _to_response(p) -> ProviderResponse:
     if hasattr(p, "extra") and p.extra:
         try:
             import json
+
             extra = json.loads(p.extra) if isinstance(p.extra, str) else p.extra
             extra_models = extra.get("extra_models", [])
             proxy_enabled = bool(extra.get("proxy_enabled", False))
             proxy_url = extra.get("proxy_url", "")
         except Exception:
             pass
-    is_oauth = p.provider_type == "chatgpt"
+    is_oauth = p.provider_type in _OAUTH_PROVIDER_TYPES
     return ProviderResponse(
         name=p.name,
         display_name=p.display_name,
@@ -104,6 +105,12 @@ def _to_response(p) -> ProviderResponse:
         proxy_enabled=proxy_enabled,
         proxy_url=proxy_url,
     )
+
+
+# Providers whose credentials are an OAuth token managed outside ProviderConfig.
+# The catalog's ``auth_type`` is the source of truth for *creating* one; this
+# set is what existing rows are checked against.
+_OAUTH_PROVIDER_TYPES = frozenset(name for name, entry in PROVIDER_CATALOG.items() if entry.get("auth_type") == "oauth")
 
 
 @router.get("/catalog", response_model=list[CatalogEntry])
@@ -175,10 +182,9 @@ async def update_provider_endpoint(name: str, req: UpdateProviderRequest, user: 
     # Also handle proxy_enabled / proxy_url
     if req.extra_models is not None or req.proxy_enabled is not None or req.proxy_url is not None:
         import json as _json
+
         async with async_session_factory() as session:
-            result = await session.execute(
-                select(ProviderConfig).where(ProviderConfig.name == name)
-            )
+            result = await session.execute(select(ProviderConfig).where(ProviderConfig.name == name))
             row = result.scalar_one_or_none()
             if row:
                 try:
@@ -196,7 +202,11 @@ async def update_provider_endpoint(name: str, req: UpdateProviderRequest, user: 
                 await session.refresh(row)
                 return _to_response(row)
 
-    updates = {k: v for k, v in req.model_dump().items() if v is not None and k not in ("extra_models", "proxy_enabled", "proxy_url")}
+    updates = {
+        k: v
+        for k, v in req.model_dump().items()
+        if v is not None and k not in ("extra_models", "proxy_enabled", "proxy_url")
+    }
     if req.is_default:
         updates.pop("is_default", None)
 
@@ -216,8 +226,8 @@ async def update_provider_endpoint(name: str, req: UpdateProviderRequest, user: 
         is_default=p.is_default,
         enabled=p.enabled,
         base_url=p.base_url,
-        api_key_preview=_mask_key(p.api_key) if p.provider_type != "chatgpt" else "OAuth",
-        auth_type="oauth" if p.provider_type == "chatgpt" else "api_key",
+        api_key_preview=_mask_key(p.api_key) if p.provider_type not in _OAUTH_PROVIDER_TYPES else "OAuth",
+        auth_type="oauth" if p.provider_type in _OAUTH_PROVIDER_TYPES else "api_key",
         extra_models=extra_models,
         proxy_enabled=proxy_enabled,
         proxy_url=proxy_url,
@@ -248,9 +258,36 @@ async def get_provider_models(name: str, user: User = Depends(get_current_user))
         except Exception:
             dynamic = []
         ordered = list(dict.fromkeys(dynamic + list(CHATGPT_MODELS)))
-        models = [{"id": m, "owned_by": "chatgpt",
-                   **({"reasoning_efforts": _codex_model_cache.get("efforts", {})[m]}
-                      if m in _codex_model_cache.get("efforts", {}) else {})} for m in ordered]
+        models = [
+            {
+                "id": m,
+                "owned_by": "chatgpt",
+                **(
+                    {"reasoning_efforts": _codex_model_cache.get("efforts", {})[m]}
+                    if m in _codex_model_cache.get("efforts", {})
+                    else {}
+                ),
+            }
+            for m in ordered
+        ]
+        existing_ids = {m["id"] for m in models}
+        for mid in p.extra.get("extra_models", []):
+            if mid and mid not in existing_ids:
+                models.append({"id": mid, "owned_by": "custom"})
+        return models
+
+    # Gemini subscription — Antigravity has no model-list endpoint, so serve
+    # the registry (plus extras). Each entry carries the thinking levels the
+    # picker may offer; the level is appended to the id at request time.
+    if p.provider_type == "gemini-subscription":
+        from crabagent.core.gemini_subscription.client import GEMINI_SUBSCRIPTION_MODELS, supported_efforts
+
+        # Always include reasoning_efforts (empty list = no thinking levels);
+        # the picker would otherwise fall back to low/medium/high.
+        models = [
+            {"id": m, "owned_by": "google", "reasoning_efforts": supported_efforts(m)}
+            for m in GEMINI_SUBSCRIPTION_MODELS
+        ]
         existing_ids = {m["id"] for m in models}
         for mid in p.extra.get("extra_models", []):
             if mid and mid not in existing_ids:

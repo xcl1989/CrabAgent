@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select, update
 
 from crabagent.core.database import ProviderConfig, async_session_factory
+from crabagent.core.gemini_subscription.client import GEMINI_SUBSCRIPTION_MODELS
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,12 @@ PROVIDER_CATALOG: dict[str, dict] = {
         "display_name": "ChatGPT 订阅 (Plus/Pro)",
         "auth_type": "oauth",
         "models": CHATGPT_MODELS,
+    },
+    "gemini-subscription": {
+        "base_url": "https://daily-cloudcode-pa.googleapis.com/v1internal",
+        "display_name": "Gemini 订阅 (Google AI Pro/Ultra)",
+        "auth_type": "oauth",
+        "models": GEMINI_SUBSCRIPTION_MODELS,
     },
     "opencode-go": {"base_url": "https://opencode.ai/zen/go/v1", "display_name": "OpenCode Go"},
     "openai": {"base_url": "https://api.openai.com/v1", "display_name": "OpenAI"},
@@ -327,7 +334,15 @@ def build_litellm_params(provider: ProviderInfo, proxy: str = "", session_id: st
 
     ``session_id`` is only used by the OpenCode Go provider, which requires a
     stable per-conversation `x-opencode-session` header.
+
+    The two subscription providers never reach litellm: ``chatgpt`` is handled
+    by litellm's own OAuth integration, ``gemini-subscription`` bypasses litellm
+    entirely (see ``core/gemini_subscription``). Both return an empty dict —
+    ``loop.py`` dispatches on ``provider_type`` before calling litellm.
     """
+    if provider.provider_type == "gemini-subscription":
+        # Reads the proxy itself (oauth.resolve_proxy) — nothing for litellm.
+        return {}
     if provider.provider_type == "chatgpt":
         params: dict[str, Any] = {}
     else:
@@ -350,10 +365,19 @@ async def resolve_litellm_params(provider: ProviderInfo, session_id: str | None 
 
 
 def resolve_model_for_provider(provider: ProviderInfo, model: str) -> str:
+    """Prefix a bare model slug with the litellm provider route.
+
+    ``gemini-subscription`` keeps the bare slug: it never goes through litellm
+    (the Code Assist client uses the model name verbatim), so a prefix would
+    be sent to Google and rejected. Callers that dispatch to litellm must check
+    ``provider_type`` first — ``loop.py`` does.
+    """
     if "/" in model:
         return model
     if provider.provider_type == "chatgpt":
         return f"chatgpt/{model}"
+    if provider.provider_type == "gemini-subscription":
+        return model
     return f"openai/{model}"
 
 

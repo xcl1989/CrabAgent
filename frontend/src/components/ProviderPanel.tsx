@@ -4,6 +4,7 @@ import { Plus, Trash2, Star, StarOff, ChevronDown, ChevronRight, X, Check, Exter
 import { Provider, CatalogEntry } from "../api/providers";
 import * as providersApi from "../api/providers";
 import * as chatgptApi from "../api/chatgpt";
+import * as geminiApi from "../api/gemini";
 
 /** Format a duration in seconds to a human-readable window label. */
 function formatWindow(seconds: number | null | undefined): string {
@@ -77,6 +78,132 @@ export default function ProviderPanel({
   const [opencodeQuotas, setOpencodeQuotas] = useState<Record<string, quotaApi.OpenCodeGoQuota>>({});
   const [opencodeBusy, setOpencodeBusy] = useState<string | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Gemini subscription (Google AI Pro / Ultra) — Antigravity OAuth flow.
+  // Google redirects to the server's localhost:51121; when the browser runs on
+  // the same machine we capture that automatically, otherwise the user pastes
+  // the code from the redirect URL.
+  const geminiProvider = providers.find((p) => p.type === "gemini-subscription");
+  const [geminiAuth, setGeminiAuth] = useState<geminiApi.GeminiAuthStatus | null>(null);
+  const [geminiStart, setGeminiStart] = useState<geminiApi.GeminiStartAuth | null>(null);
+  const [geminiCode, setGeminiCode] = useState("");
+  const [geminiBusy, setGeminiBusy] = useState(false);
+  const [geminiWaiting, setGeminiWaiting] = useState(false);
+  const [geminiManual, setGeminiManual] = useState(false);
+  const [geminiAccount, setGeminiAccount] = useState<geminiApi.GeminiAccountInfo | null>(null);
+  const [geminiAccountBusy, setGeminiAccountBusy] = useState(false);
+  const geminiWaitRef = useRef<geminiApi.GeminiStartAuth | null>(null);
+
+  useEffect(() => {
+    if (geminiProvider) {
+      geminiApi.getAuthStatus().then(setGeminiAuth).catch(() => {});
+    }
+  }, [geminiProvider?.name]);
+
+  useEffect(() => () => { geminiWaitRef.current = null; }, []);
+
+  const pollGeminiLoopback = async (started: geminiApi.GeminiStartAuth) => {
+    // Poll in slices until the server reports success, a final error, or the
+    // user cancels / restarts (geminiWaitRef changes).
+    geminiWaitRef.current = started;
+    setGeminiWaiting(true);
+    try {
+      while (geminiWaitRef.current?.state === started.state) {
+        let status: geminiApi.GeminiAuthStatus;
+        try {
+          status = await geminiApi.waitAuth(started.state);
+        } catch (e) {
+          // Port busy / session expired → fall back to pasting the code.
+          setGeminiManual(true);
+          toast.error(e instanceof Error ? e.message : "无法自动接收 Google 回调，请手动粘贴授权码");
+          return;
+        }
+        if (status.authenticated) {
+          setGeminiAuth(status);
+          setGeminiStart(null);
+          toast.success("Google 登录成功");
+          return;
+        }
+        if (status.error && status.error !== "pending") {
+          setGeminiManual(true);
+          toast.error(status.error);
+          return;
+        }
+      }
+    } finally {
+      setGeminiWaiting(false);
+    }
+  };
+
+  const handleGeminiStart = async () => {
+    setGeminiBusy(true);
+    setGeminiManual(false);
+    try {
+      const started = await geminiApi.startAuth();
+      setGeminiStart(started);
+      setGeminiCode("");
+      window.open(started.auth_url, "_blank", "noopener,noreferrer");
+      if (started.loopback) {
+        void pollGeminiLoopback(started);
+      } else {
+        setGeminiManual(true);
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "无法启动 Google 登录");
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handleGeminiCancel = () => {
+    geminiWaitRef.current = null;
+    setGeminiStart(null);
+    setGeminiCode("");
+    setGeminiWaiting(false);
+    setGeminiManual(false);
+  };
+
+  const handleGeminiExchange = async () => {
+    if (!geminiStart || !geminiCode.trim()) {
+      toast.error("请粘贴 Google 回调地址中的授权码（code= 后面的部分）");
+      return;
+    }
+    setGeminiBusy(true);
+    try {
+      const status = await geminiApi.exchangeAuth(geminiStart.state, geminiCode.trim());
+      geminiWaitRef.current = null;
+      setGeminiAuth(status);
+      setGeminiStart(null);
+      setGeminiCode("");
+      toast.success("Google 登录成功");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "授权码交换失败");
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handleGeminiLogout = async () => {
+    try {
+      await geminiApi.logout();
+      setGeminiAuth({ authenticated: false });
+      setGeminiAccount(null);
+      toast.success("已退出 Google 登录");
+    } catch {
+      toast.error("退出失败");
+    }
+  };
+
+  const handleGeminiAccount = async () => {
+    setGeminiAccountBusy(true);
+    try {
+      setGeminiAccount(await geminiApi.getAccountInfo());
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "获取 Gemini 账户信息失败");
+    } finally {
+      setGeminiAccountBusy(false);
+    }
+  };
 
   // Check ChatGPT auth status when a chatgpt provider exists
   const chatgptProvider = providers.find((p) => p.type === "chatgpt");
@@ -643,6 +770,203 @@ export default function ProviderPanel({
                         </div>
                       )}
 
+                      {/* Gemini subscription OAuth Section (Google AI Pro / Ultra) */}
+                      {p.type === "gemini-subscription" && (
+                        <div className="pt-1.5 space-y-2">
+                          <div className="text-[11px] font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
+                            Google 账号登录
+                            {geminiAuth?.authenticated ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-green-500/15 text-green-600 border border-green-500/20">
+                                <Check size={9} /> 已连接{geminiAuth.email ? ` · ${geminiAuth.email}` : ""}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--danger-bg)] text-[var(--danger)] border border-[var(--danger-border)]">
+                                未登录
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10px] text-[var(--text-tertiary)] leading-relaxed">
+                            使用 Google AI Pro / Ultra 订阅额度（Antigravity 通道）。需要已订阅的 Google 账号。
+                          </p>
+                          {geminiAuth && !geminiAuth.authenticated && geminiAuth.error && (
+                            <div className="text-[10px] text-[var(--text-tertiary)] leading-relaxed">
+                              {geminiAuth.error}
+                            </div>
+                          )}
+
+                          {/* Login flow: automatic loopback capture, manual paste as fallback */}
+                          {geminiStart && (
+                            <div className="p-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] space-y-2">
+                              <p className="text-xs text-[var(--text-primary)]">
+                                1. 在打开的 Google 页面登录并授权（若未自动打开，
+                                <a href={geminiStart.auth_url} target="_blank" rel="noopener noreferrer" className="ml-1 text-[var(--brand)] hover:underline inline-flex items-center gap-1">
+                                  点此前往 <ExternalLink size={10} />
+                                </a>）
+                              </p>
+                              {geminiWaiting && !geminiManual ? (
+                                <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-tertiary)]">
+                                  <Loader2 size={10} className="animate-spin" />
+                                  等待 Google 回调，授权完成后会自动登录…
+                                </div>
+                              ) : (
+                                <>
+                                  <p className="text-xs text-[var(--text-primary)]">
+                                    2. 授权后浏览器会跳到一个本机地址（{geminiStart.redirect_uri}）。请把该地址中
+                                    <code className="mx-1 px-1 rounded bg-[var(--bg-tertiary)]">code=</code>
+                                    后面、<code className="mx-1 px-1 rounded bg-[var(--bg-tertiary)]">&amp;</code> 之前的内容粘贴到下方：
+                                  </p>
+                                  <Input
+                                    value={geminiCode}
+                                    onChange={(e) => setGeminiCode(e.target.value)}
+                                    placeholder="4/0Axxxxxxx..."
+                                    onKeyDown={(e) => { if (e.key === "Enter") handleGeminiExchange(); }}
+                                  />
+                                  <div className="flex items-center gap-2">
+                                    <Button variant="brand" size="sm" onClick={handleGeminiExchange} loading={geminiBusy}>
+                                      完成登录
+                                    </Button>
+                                    <Button variant="ghost" size="sm" onClick={handleGeminiCancel}>
+                                      取消
+                                    </Button>
+                                  </div>
+                                </>
+                              )}
+                              {geminiWaiting && !geminiManual && (
+                                <Button variant="ghost" size="sm" onClick={() => setGeminiManual(true)}>
+                                  没有自动跳转？手动粘贴授权码
+                                </Button>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Auth Buttons */}
+                          {!geminiStart && (
+                            <div className="flex items-center gap-2">
+                              {geminiAuth?.authenticated ? (
+                                <>
+                                  <Button variant="secondary" size="sm" onClick={handleGeminiAccount} loading={geminiAccountBusy}>
+                                    {geminiAccountBusy ? "查询中..." : "查看额度"}
+                                  </Button>
+                                  <Button variant="ghost" size="sm" onClick={handleGeminiLogout} className="text-[var(--danger)]">
+                                    退出登录
+                                  </Button>
+                                </>
+                              ) : (
+                                <Button variant="brand" size="sm" onClick={handleGeminiStart} loading={geminiBusy}>
+                                  登录 Google
+                                </Button>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Account Info Display */}
+                          {geminiAccount && (
+                            <div className="p-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] space-y-2">
+                              <div className="flex justify-between">
+                                <span className="text-[var(--text-tertiary)]">邮箱</span>
+                                <span className="text-[var(--text-primary)]">{geminiAccount.email || "—"}</span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-[var(--text-tertiary)]">订阅</span>
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--brand-bg)] text-[var(--brand)] border border-[var(--brand-border)] font-medium text-[10px]">
+                                  {geminiAccount.tier_name || geminiAccount.tier || "?"}
+                                </span>
+                              </div>
+                              {(geminiAccount.groups.length > 0 || geminiAccount.quota.length > 0) && (
+                                <div className="pt-2 border-t border-[var(--border)] space-y-2.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="text-[var(--text-secondary)] font-medium">额度（按模型组 × 窗口）</div>
+                                    {(() => {
+                                      const reset = geminiAccount.window_reset_time ? Date.parse(geminiAccount.window_reset_time) : NaN;
+                                      return Number.isFinite(reset) ? (
+                                        <span className="text-[10px] text-[var(--text-tertiary)]">
+                                          5 小时窗口 · {formatReset((reset - Date.now()) / 1000)}
+                                        </span>
+                                      ) : null;
+                                    })()}
+                                  </div>
+                                  {/* One row per (model group, window): weekly + 5h from the official
+                                      retrieveUserQuotaSummary; legacy backends only have 5h pools folded from buckets. */}
+                                  {(geminiAccount.groups.length > 0 ? geminiAccount.groups : []).map((group) => {
+                                    const remaining = group.remaining_fraction;
+                                    const used = remaining == null ? null : Math.max(0, Math.min(100, (1 - remaining) * 100));
+                                    const reset = group.reset_time ? Date.parse(group.reset_time) : NaN;
+                                    const parts: string[] = [];
+                                    if (group.model_count > 1) parts.push(`${group.model_count} 个模型共用`);
+                                    // No reset time = that window has not been touched yet (full quota).
+                                    if (Number.isFinite(reset)) parts.push(`${formatReset((reset - Date.now()) / 1000)}后重置`);
+                                    else if (group.window) parts.push("尚未使用");
+                                    return (
+                                      <UsageBar
+                                        key={`${group.id}-${group.reset_time || ""}`}
+                                        label={group.name}
+                                        usedPercent={used}
+                                        valuePrefix="已用 "
+                                        windowText={remaining != null ? `剩余 ${(remaining * 100).toFixed(0)}%` : ""}
+                                        resetText={parts.join(" · ")}
+                                      />
+                                    );
+                                  })}
+                                  <div className="text-[10px] text-[var(--text-tertiary)] leading-relaxed">
+                                    {geminiAccount.summary
+                                      ? "每组模型共享一个每周上限和一个 5 小时上限；按 token 成本比例扣减，任务越短、模型越省额度越耐用。"
+                                      : "当前后端未提供每周上限（接口不可用），仅显示 5 小时窗口。"}
+                                  </div>
+                                  {geminiAccount.summary?.description && (
+                                    <details className="group">
+                                      <summary className="cursor-pointer select-none text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]">
+                                        查看 Google 官方说明
+                                      </summary>
+                                      <div className="mt-1 text-[10px] text-[var(--text-tertiary)] leading-relaxed">
+                                        {geminiAccount.summary.description}
+                                      </div>
+                                    </details>
+                                  )}
+                                  {/* Fallback for older backends: fine-grained buckets only. */}
+                                  {geminiAccount.groups.length === 0 && geminiAccount.quota.map((bucket, idx) => {
+                                    const remaining = bucket.remaining_fraction;
+                                    const used = remaining == null ? null : Math.max(0, Math.min(100, (1 - remaining) * 100));
+                                    return (
+                                      <UsageBar
+                                        key={`${bucket.model_id}-${idx}`}
+                                        label={bucket.model_id}
+                                        usedPercent={used}
+                                        valuePrefix="已用 "
+                                        windowText={remaining != null ? `剩余 ${(remaining * 100).toFixed(0)}%` : ""}
+                                      />
+                                    );
+                                  })}
+                                  {geminiAccount.groups.length > 0 && (
+                                    <details className="group">
+                                      <summary className="cursor-pointer select-none text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]">
+                                        展开 {geminiAccount.quota.length} 个细粒度桶（模型 × 思考档位）
+                                      </summary>
+                                      <div className="mt-1.5 space-y-1">
+                                        {geminiAccount.quota.map((bucket, idx) => {
+                                          const remaining = bucket.remaining_fraction;
+                                          const pct = remaining == null ? "—" : `${(remaining * 100).toFixed(0)}%`;
+                                          return (
+                                            <div key={`${bucket.model_id}-${idx}`} className="flex justify-between text-[10px]">
+                                              <span className="font-mono text-[var(--text-secondary)]">{bucket.model_id}</span>
+                                              <span className="text-[var(--text-tertiary)]">剩余 {pct}</span>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </details>
+                                  )}
+                                </div>
+                              )}
+                              {geminiAccount.error && (
+                                <div className="pt-2 border-t border-[var(--border)] text-[var(--danger)]">
+                                  {geminiAccount.error}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {p.type === "opencode-go" && (
                         <div className="pt-1.5 space-y-2">
                           <Button variant="secondary" size="sm" onClick={() => handleOpenCodeQuota(p.name)} loading={opencodeBusy === p.name}>
@@ -976,11 +1300,14 @@ function UsageBar({
   usedPercent,
   windowText,
   resetText,
+  valuePrefix,
 }: {
   label: string;
   usedPercent: number | null | undefined;
   windowText?: string;
   resetText?: string;
+  /** Prepended to the big number so "0.0%" is never misread as "0% left". */
+  valuePrefix?: string;
 }) {
   const pct = usedPercent ?? 0;
   const barColor = pct >= 80 ? "bg-[var(--danger)]" : pct >= 50 ? "bg-amber-500" : "bg-[var(--brand)]";
@@ -988,7 +1315,7 @@ function UsageBar({
     <div className="space-y-1">
       <div className="flex justify-between items-center">
         <span className="text-[var(--text-tertiary)]">{label}</span>
-        <span className="text-[var(--text-primary)] font-medium">{pct.toFixed(1)}%</span>
+        <span className="text-[var(--text-primary)] font-medium">{valuePrefix ?? ""}{pct.toFixed(1)}%</span>
       </div>
       <div className="h-1.5 rounded-full bg-[var(--bg-tertiary)] overflow-hidden">
         <div className={cn("h-full rounded-full transition-all duration-500", barColor)} style={{ width: `${Math.min(pct, 100)}%` }} />

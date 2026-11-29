@@ -85,14 +85,30 @@ DEFAULT_MODEL_TOKEN_LIMITS: dict[str, int] = {
     "step-1o-8k": 8_000,
     "step-1o-32k": 32_000,
     "step-1o-128k": 128_000,
+    # Google Gemini (2.5 / 3.x / 4 family): 1M input tokens across the board.
+    # The gemini- prefix rule below also covers ids with a thinking-level suffix.
+    "gemini-2.5-flash": 1_048_576,
+    "gemini-3-flash": 1_048_576,
+    "gemini-3.1-flash-lite": 1_048_576,
+    "gemini-3.5-flash-lite": 1_048_576,
+    "gemini-3.8-flash": 1_048_576,
+    "gemini-4-neon": 1_048_576,
+    "gemini-4-hydrogen": 1_048_576,
+    # Antigravity third-party models (reported by the quota buckets, 2026-11)
+    "claude-opus-5-5": 200_000,
+    "claude-sonnet-5-5": 200_000,
+    "gpt-oss-120b": 114_000,
 }
 
 _PREFIX_MATCH_ORDER = [
+    "claude-sonnet-5",
+    "claude-opus-5",
     "claude-sonnet-4",
     "claude-opus-4",
     "claude-3-5-sonnet",
     "claude-3-haiku",
     "deepseek-v4",
+    "gemini-",
     "gpt-4.1",
     "gpt-4o",
     "gpt-4-turbo",
@@ -101,6 +117,7 @@ _PREFIX_MATCH_ORDER = [
     "qwen-",
     "moonshot-",
     "kimi-",
+    "gpt-oss",
 ]
 
 _FALLBACK = 1_000_000

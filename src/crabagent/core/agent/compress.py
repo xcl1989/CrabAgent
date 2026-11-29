@@ -23,8 +23,15 @@ async def summarize_messages(
     model: str,
     locale: str = "en",
     on_delta=None,
+    provider_type: str | None = None,
+    session_id: str | None = None,
 ) -> str:
-    """Summarize messages using the same prompt and sanitizing as auto-compression."""
+    """Summarize messages using the same prompt and sanitizing as auto-compression.
+
+    ``provider_type == "gemini-subscription"`` bypasses litellm (same as the
+    main loop): the Code Assist client speaks a different wire format and
+    ``llm_params`` is empty for that provider.
+    """
     early = messages
 
     # --- Build the compression request using original messages ---
@@ -78,9 +85,10 @@ async def summarize_messages(
         elif isinstance(content, str) and "data:image" in content:
             # Strip embedded base64 image data from string content.
             import re
+
             content = re.sub(
-                r'data:image/[^;]+;base64,[A-Za-z0-9+/=]{100,}',
-                '[image omitted]',
+                r"data:image/[^;]+;base64,[A-Za-z0-9+/=]{100,}",
+                "[image omitted]",
                 content,
             )
 
@@ -114,14 +122,26 @@ async def summarize_messages(
     last_exc: Exception | None = None
     for attempt in range(settings.llm_retry_max + 1):
         try:
-            response = await litellm.acompletion(
-                model=model,
-                **llm_params,
-                messages=compress_messages,
-                max_tokens=8192,
-                stream=True,
-                stream_options={"include_usage": True},
-            )
+            if provider_type == "gemini-subscription":
+                # compress_messages already starts with the system prompt.
+                from crabagent.core.gemini_subscription.converter import stream_chat
+
+                response = stream_chat(
+                    model.split("/", 1)[-1],
+                    compress_messages,
+                    None,
+                    session_id=session_id,
+                    max_tokens=8192,
+                )
+            else:
+                response = await litellm.acompletion(
+                    model=model,
+                    **llm_params,
+                    messages=compress_messages,
+                    max_tokens=8192,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                )
 
             content_buf = ""
             reasoning_buf = ""
@@ -136,7 +156,9 @@ async def summarize_messages(
                         fresh_t = prompt_t - cached_t
                         logger.info(
                             "Compress usage: prompt=%d (cached=%d, fresh=%d) — %s cache hit",
-                            prompt_t, cached_t, fresh_t,
+                            prompt_t,
+                            cached_t,
+                            fresh_t,
                             f"{cached_t / prompt_t * 100:.0f}%" if prompt_t else "N/A",
                         )
                     continue
@@ -157,14 +179,21 @@ async def summarize_messages(
             summary = content_buf.strip() or reasoning_buf.strip()
             last_exc = None
             break  # success
-        except (litellm.exceptions.RateLimitError, litellm.exceptions.Timeout,
-                litellm.exceptions.APIConnectionError, litellm.exceptions.ServiceUnavailableError,
-                litellm.exceptions.InternalServerError) as exc:
+        except (
+            litellm.exceptions.RateLimitError,
+            litellm.exceptions.Timeout,
+            litellm.exceptions.APIConnectionError,
+            litellm.exceptions.ServiceUnavailableError,
+            litellm.exceptions.InternalServerError,
+        ) as exc:
             last_exc = exc
-            delay = min(settings.llm_retry_base_delay * (2 ** attempt), settings.llm_retry_max_delay)
+            delay = min(settings.llm_retry_base_delay * (2**attempt), settings.llm_retry_max_delay)
             logger.warning(
                 "Compress LLM call failed (attempt %d/%d): %s, retrying in %.1fs",
-                attempt + 1, settings.llm_retry_max + 1, exc, delay,
+                attempt + 1,
+                settings.llm_retry_max + 1,
+                exc,
+                delay,
             )
             await asyncio.sleep(delay)
         except Exception as exc:
@@ -186,9 +215,7 @@ async def compress_context(context: AgentContext, llm_params: dict, model: str) 
     recent = messages[-keep:]
     locale = context.metadata.get("locale", context.locale or "en")
 
-    await context.event_bus.emit(
-        AgentEvent(type=EventType.COMPRESS_START, data={"original_count": len(messages)})
-    )
+    await context.event_bus.emit(AgentEvent(type=EventType.COMPRESS_START, data={"original_count": len(messages)}))
 
     async def emit_delta(piece: str) -> None:
         await context.event_bus.emit(AgentEvent(type=EventType.COMPRESS_DELTA, data={"text": piece}))
@@ -201,14 +228,21 @@ async def compress_context(context: AgentContext, llm_params: dict, model: str) 
             model=model,
             locale=locale,
             on_delta=emit_delta,
+            provider_type=context.metadata.get("resolved_provider_type"),
+            session_id=context.metadata.get("session_id"),
         )
     except Exception:
         logger.warning("Context compression failed, keeping original", exc_info=True)
         await context.event_bus.emit(
-            AgentEvent(type=EventType.CONTEXT_COMPRESSED, data={
-                "original_count": len(messages), "compressed_count": len(messages),
-                "summary_length": 0, "failed": True,
-            })
+            AgentEvent(
+                type=EventType.CONTEXT_COMPRESSED,
+                data={
+                    "original_count": len(messages),
+                    "compressed_count": len(messages),
+                    "summary_length": 0,
+                    "failed": True,
+                },
+            )
         )
         return
 

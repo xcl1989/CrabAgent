@@ -29,11 +29,17 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_tool_arguments(
-    tool_name: str, raw_args: str, finish_reason: str | None, *, ambiguous: bool = False,
+    tool_name: str,
+    raw_args: str,
+    finish_reason: str | None,
+    *,
+    ambiguous: bool = False,
 ) -> dict:
     if ambiguous:
-        return {"_truncated_error": f"Error: tool '{tool_name}' was not executed: "
-                "streamed tool arguments could not be assigned reliably. Retry with one tool call at a time."}
+        return {
+            "_truncated_error": f"Error: tool '{tool_name}' was not executed: "
+            "streamed tool arguments could not be assigned reliably. Retry with one tool call at a time."
+        }
     try:
         parsed = json.loads(raw_args)
     except json.JSONDecodeError:
@@ -50,10 +56,14 @@ def _parse_tool_arguments(
 
     logger.warning(
         "Tool '%s' arguments rejected: %s (len=%d, finish_reason=%s)",
-        tool_name, reason, len(raw_args), finish_reason,
+        tool_name,
+        reason,
+        len(raw_args),
+        finish_reason,
     )
-    return {"_truncated_error": f"Error: tool '{tool_name}' was not executed: {reason}. "
-            "Retry with a complete JSON object."}
+    return {
+        "_truncated_error": f"Error: tool '{tool_name}' was not executed: {reason}. Retry with a complete JSON object."
+    }
 
 
 async def _get_default_model_settings() -> tuple[str | None, str | None]:
@@ -92,8 +102,12 @@ def _litellm_params(provider: ProviderInfo, proxy: str = "", session_id: str | N
     # BUT proxy must still be forwarded: chatgpt.com is unreachable from some
     # networks without it, and a blocked connect would silently yield an empty
     # stream (0 tokens, empty assistant message).
+    # Gemini subscription never reaches litellm at all (see
+    # core/gemini_subscription); it reads the proxy itself, so return {}.
     if provider.provider_type == "chatgpt":
         return {"proxy": proxy} if proxy else {}
+    if provider.provider_type == "gemini-subscription":
+        return {}
     params: dict = {"api_key": provider.api_key}
     if provider.base_url:
         params["api_base"] = provider.base_url
@@ -105,6 +119,38 @@ def _litellm_params(provider: ProviderInfo, proxy: str = "", session_id: str | N
     if proxy:
         params["proxy"] = proxy
     return params
+
+
+def _subscription_login_error(provider: ProviderInfo) -> str | None:
+    """Return a user-facing message when a subscription provider has no token.
+
+    litellm would otherwise block trying interactive device code login (chatgpt)
+    or we would hit Google with no token at all (gemini). Returning the message
+    instead of raising lets the caller emit an ``AGENT_ERROR`` event first so
+    the chat UI shows *why* nothing happened (a bare ValueError here is only
+    logged by the prompt handler and never reaches the user).
+    """
+    if provider.provider_type == "chatgpt":
+        import os
+
+        token_file = os.path.join(
+            os.getenv("CHATGPT_TOKEN_DIR", os.path.expanduser("~/.config/litellm/chatgpt")),
+            os.getenv("CHATGPT_AUTH_FILE", "auth.json"),
+        )
+        if not os.path.exists(token_file):
+            return (
+                "ChatGPT subscription not logged in. "
+                "Please go to Settings → Providers → ChatGPT → Login to authorize first."
+            )
+    elif provider.provider_type == "gemini-subscription":
+        from crabagent.core.gemini_subscription.oauth import is_logged_in
+
+        if not is_logged_in():
+            return (
+                "Gemini subscription not logged in. "
+                "Please go to Settings → Providers → Gemini → Login with Google to authorize first."
+            )
+    return None
 
 
 _MAX_TOOL_RESULT_CHARS = 20_000
@@ -287,32 +333,67 @@ async def _consume_user_messages(context: AgentContext) -> bool:
                 logger.warning("Could not anchor queued user message", exc_info=True)
         context.messages.append(message)
         public_message = {k: v for k, v in message.items() if k != ANCHOR_ID}
-        await context.event_bus.emit(AgentEvent(
-            type=EventType.MESSAGE_CREATED, data={"message": public_message, "already_persisted": saved},
-        ))
+        await context.event_bus.emit(
+            AgentEvent(
+                type=EventType.MESSAGE_CREATED,
+                data={"message": public_message, "already_persisted": saved},
+            )
+        )
     return bool(pending)
 
 
 async def _prepare_memory(context, anchor, content):
     if isinstance(content, list):
-        content = " ".join(block.get("text", "") for block in content
-                           if isinstance(block, dict) and block.get("type") == "text")
+        content = " ".join(
+            block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"
+        )
     historical = {msg[ANCHOR_ID] for msg in context.messages if ANCHOR_ID in msg}
     prepared = await context.metadata["_session_memory"].prepare(
-        anchor, content, historical, context.current_agent,
+        anchor,
+        content,
+        historical,
+        context.current_agent,
     )
     context.metadata["_current_memory_anchor"] = anchor if prepared else None
+
+
+def _is_gemini_subscription(context) -> bool:
+    return context.metadata.get("resolved_provider_type") == "gemini-subscription"
+
+
+async def _llm_call(context, messages: list[dict], params: dict, *, text_only: bool = False):
+    """Dispatch one completion to litellm — or to the Gemini subscription client.
+
+    Gemini subscription bypasses litellm entirely: ``stream_chat`` speaks the
+    Code Assist wire format and yields litellm-shaped chunks so the rest of
+    the loop is unchanged. Only the kwargs ``stream_chat`` understands are
+    forwarded; everything else (stream flags, litellm-specific keys) is
+    dropped.
+    """
+    if not _is_gemini_subscription(context):
+        return await litellm.acompletion(messages=messages, **params)
+    from crabagent.core.gemini_subscription.converter import stream_chat
+
+    model = context.metadata.get("_resolved_model") or context.model or ""
+    return stream_chat(
+        model.split("/", 1)[-1],
+        messages,
+        params.get("tools") or None,
+        session_id=context.metadata.get("session_id") or None,
+        max_tokens=params.get("max_tokens") or None,
+        reasoning_effort=params.get("reasoning_effort"),
+    )
 
 
 async def _complete(context, admission, *, text_only=False, **params):
     memory = context.metadata.get("_session_memory")
     if memory is None or not settings.memory_auto_recall:
-        return await litellm.acompletion(messages=_build_messages(context, text_only=text_only), **params)
+        return await _llm_call(context, _build_messages(context, text_only=text_only), params, text_only=text_only)
 
     current = context.metadata.get("_current_memory_anchor")
     ids = {msg[ANCHOR_ID] for msg in context.messages if ANCHOR_ID in msg}
     if not ids:
-        return await litellm.acompletion(messages=_build_messages(context, text_only=text_only), **params)
+        return await _llm_call(context, _build_messages(context, text_only=text_only), params, text_only=text_only)
 
     params["num_retries"] = 0
     references = []
@@ -323,14 +404,17 @@ async def _complete(context, admission, *, text_only=False, **params):
         return _build_messages(context, text_only=text_only, memory_blocks=blocks)
 
     async def send(messages):
-        return await litellm.acompletion(messages=messages, **params)
+        return await _llm_call(context, messages, params, text_only=text_only)
 
     response = await memory.complete(ids, context.current_agent, admission, build, send)
     if references and context.metadata.get("_memory_reported_anchor") != current:
         context.metadata["_memory_reported_anchor"] = current
-        await context.event_bus.emit(AgentEvent(
-            type=EventType.MEMORY_REFERENCES, data={"anchor_id": current, "keys": references},
-        ))
+        await context.event_bus.emit(
+            AgentEvent(
+                type=EventType.MEMORY_REFERENCES,
+                data={"anchor_id": current, "keys": references},
+            )
+        )
     return response
 
 
@@ -407,6 +491,9 @@ async def _run_agent(
         # ChatGPT subscription provider uses litellm's built-in chatgpt/ prefix
         if provider.provider_type == "chatgpt":
             model = f"chatgpt/{model}"
+        elif provider.provider_type == "gemini-subscription":
+            # Never routed through litellm — the bare slug is what Code Assist expects.
+            pass
         else:
             model = f"openai/{model}"
 
@@ -422,23 +509,30 @@ async def _run_agent(
         await _prepare_memory(context, anchor, query)
         user_message[ANCHOR_ID] = anchor
 
-    # For chatgpt provider, verify OAuth token exists before calling litellm
-    # (litellm would otherwise block trying interactive device code login)
-    if provider.provider_type == "chatgpt":
-        import os
-
-        token_file = os.path.join(
-            os.getenv("CHATGPT_TOKEN_DIR", os.path.expanduser("~/.config/litellm/chatgpt")),
-            os.getenv("CHATGPT_AUTH_FILE", "auth.json"),
-        )
-        if not os.path.exists(token_file):
-            raise ValueError(
-                "ChatGPT subscription not logged in. "
-                "Please go to Settings → Providers → ChatGPT → Login to authorize first."
-            )
+    # Subscription providers: verify the OAuth token exists before the first
+    # call (litellm would otherwise block trying interactive device code login
+    # for chatgpt; gemini would hit Google with no token at all). Surface the
+    # problem as an AGENT_ERROR event: this runs before the iteration loop, so
+    # a bare ValueError would only reach the server log, never the chat UI.
     context.metadata["resolved_model"] = model.split("/", 1)[-1] if "/" in model else model
     context.metadata["resolved_provider"] = provider.name
     context.metadata["resolved_provider_type"] = provider.provider_type
+    if login_error := _subscription_login_error(provider):
+        await context.event_bus.emit(
+            AgentEvent(
+                type=EventType.AGENT_ERROR,
+                data={
+                    "error": login_error,
+                    "error_info": {
+                        "code": "subscription_login_required",
+                        "title": "订阅未登录",
+                        "message": login_error,
+                        "retryable": False,
+                    },
+                },
+            )
+        )
+        raise ValueError(login_error)
 
     mcp_summary = [
         {"name": s["name"], "status": s["status"], "tool_count": s["tool_count"]}
@@ -522,7 +616,8 @@ async def _run_agent(
                         effort = None
                 if effort:
                     completion_params["reasoning_effort"] = effort
-                    completion_params["allowed_openai_params"] = ["reasoning_effort"]
+                    if provider.provider_type != "gemini-subscription":
+                        completion_params["allowed_openai_params"] = ["reasoning_effort"]
             response = await _complete(context, admission, text_only=_force_text_only, **completion_params)
             responses_snapshot = ResponsesToolCallSnapshot()
             if provider.provider_type == "chatgpt":
@@ -605,11 +700,17 @@ async def _run_agent(
 
             tool_calls_list, ambiguous_tool_calls = tool_call_stream.finish()
             tool_calls_list, ambiguous_tool_calls = responses_snapshot.reconcile(
-                tool_calls_list, ambiguous_tool_calls, finish_reason,
+                tool_calls_list,
+                ambiguous_tool_calls,
+                finish_reason,
             )
             if ambiguous_tool_calls:
-                logger.warning("Ambiguous tool call stream (provider=%s, calls=%d, finish_reason=%s)",
-                               provider.provider_type, len(tool_calls_list), finish_reason)
+                logger.warning(
+                    "Ambiguous tool call stream (provider=%s, calls=%d, finish_reason=%s)",
+                    provider.provider_type,
+                    len(tool_calls_list),
+                    finish_reason,
+                )
                 if not tool_calls_list:
                     raise ValueError("Tool call stream ended without a complete call identity")
 
@@ -661,8 +762,12 @@ async def _run_agent(
                 logger.warning(
                     "Empty tool batch (provider=%s, model=%s, calls=%d, deltas=%d, argument_deltas=%d, "
                     "finish_reason=%s)",
-                    provider.provider_type, model, len(tool_calls_list), tool_delta_count,
-                    tool_argument_delta_count, finish_reason,
+                    provider.provider_type,
+                    model,
+                    len(tool_calls_list),
+                    tool_delta_count,
+                    tool_argument_delta_count,
+                    finish_reason,
                 )
             if tool_calls_list:
                 assistant_msg["tool_calls"] = tool_calls_list
@@ -777,7 +882,9 @@ async def _run_agent(
                 )
                 try:
                     rejected = meta["args"].get("_truncated_error")
-                    result = rejected or await context.tool_registry.execute(meta["name"], meta["args"], context=context)
+                    result = rejected or await context.tool_registry.execute(
+                        meta["name"], meta["args"], context=context
+                    )
                     if not rejected and meta["source"] == "builtin":
                         result = attach_images_from_tool_result(result, context)
                     preview = _preview_result(result)
@@ -1005,21 +1112,26 @@ async def _run_agent(
                 # (e.g. GLM error code 1261 "Prompt exceeds max length").
                 # Treat it the same way: auto-compress and retry.
                 _err_lower = err_text.lower()
-                _is_prompt_too_long = any(
-                    marker in _err_lower
-                    for marker in (
-                        "prompt exceeds max length",
-                        "prompt is too long",
-                        "maximum context length",
-                        "context length exceeded",
-                        "context_length_exceeded",
-                        "too many tokens",
-                        "reduce the length",
+                _is_prompt_too_long = (
+                    any(
+                        marker in _err_lower
+                        for marker in (
+                            "prompt exceeds max length",
+                            "prompt is too long",
+                            "maximum context length",
+                            "context length exceeded",
+                            "context_length_exceeded",
+                            "too many tokens",
+                            "reduce the length",
+                        )
                     )
-                ) or "code: 1261" in _err_lower
+                    or "code: 1261" in _err_lower
+                )
                 if _is_prompt_too_long:
                     await context.event_bus.emit(
-                        AgentEvent(type=EventType.AGENT_INFO, data={"message": "📏 上下文超出模型限制，正在尝试自动压缩…"})
+                        AgentEvent(
+                            type=EventType.AGENT_INFO, data={"message": "📏 上下文超出模型限制，正在尝试自动压缩…"}
+                        )
                     )
                     try:
                         before_compression = context.messages
@@ -1048,7 +1160,9 @@ async def _run_agent(
                         context.metadata["_force_text_only"] = True
                         _llm_retry_count = 0
                         user_message = "🖼️ 当前模型不支持图片输入，已自动切换为纯文本模式重试…"
-                        await context.event_bus.emit(AgentEvent(type=EventType.AGENT_INFO, data={"message": user_message}))
+                        await context.event_bus.emit(
+                            AgentEvent(type=EventType.AGENT_INFO, data={"message": user_message})
+                        )
                         logger.warning(
                             "Provider rejected multimodal content blocks; retrying in text-only mode: %s",
                             err_text[:200],
@@ -1166,7 +1280,8 @@ async def _grace_call(context: AgentContext, llm: dict, model: str):
             }
         )
         response = await _complete(
-            context, context.metadata.pop("_memory_grace_admission", Admission()),
+            context,
+            context.metadata.pop("_memory_grace_admission", Admission()),
             model=model,
             **llm,
             text_only=context.metadata.get("_force_text_only", False),
@@ -1198,8 +1313,9 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
         blocks = (memory_blocks or {}).get(msg.get(ANCHOR_ID)) if msg.get("role") == "user" else None
         if blocks:
             prefix = "<session-memory-reference>\n" + "\n".join(blocks) + "\n</session-memory-reference>\n\n"
-            content = ([{"type": "text", "text": prefix}, *content] if isinstance(content, list)
-                       else prefix + (content or ""))
+            content = (
+                [{"type": "text", "text": prefix}, *content] if isinstance(content, list) else prefix + (content or "")
+            )
             msg = dict(msg, content=content)
         if isinstance(content, list):
             if vision:
@@ -1215,7 +1331,9 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
                         if has_usable_image_url(block):
                             clean_blocks.append({"type": "image_url", "image_url": {"url": block["image_url"]["url"]}})
                             if block.get("file_path"):
-                                clean_blocks.append({"type": "text", "text": f"[Attached image local path: {block['file_path']}]"})
+                                clean_blocks.append(
+                                    {"type": "text", "text": f"[Attached image local path: {block['file_path']}]"}
+                                )
                         else:
                             logger.warning("Dropping image block with an empty or invalid URL from message history")
                 messages.append({**msg, "content": clean_blocks})

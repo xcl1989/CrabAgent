@@ -41,7 +41,7 @@ crabagent --serve          # Web UI：http://localhost:5210
 crabagent "帮我整理这个目录"  # 单次 CLI 查询
 ```
 
-启动后按提示配置模型提供商；也可在设置中配置 ChatGPT 订阅登录、MCP 和其他集成。可选浏览器自动化依赖：
+启动后按提示配置模型提供商；也可在设置中配置 ChatGPT 订阅登录、Gemini 订阅登录（Google AI Pro / Ultra，走 Antigravity 协议，显示每周与 5 小时额度）、MCP 和其他集成。可选浏览器自动化依赖：
 
 ```bash
 pip install 'crabagent[browser]'

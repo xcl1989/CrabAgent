@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.19.5] — Gemini Subscription Provider (Antigravity), Weekly Quota (2026-11-29)
+
+### Added
+- **Gemini subscription provider (`provider_type="gemini-subscription"`).** Use a personal Google AI Pro / Ultra account as an LLM provider without an API key. Google retired the Gemini CLI / Code Assist channel for individual tiers on 2026-06-18 (`SUBSCRIPTION_REQUIRED` on every request), so the provider speaks the **Antigravity** protocol: `daily-cloudcode-pa.googleapis.com/v1internal`, the Antigravity OAuth client (scope `aicode` is mandatory — without it `generateContent` answers 403), loopback redirect on `localhost:51121` with paste-the-code fallback, `ideType=ANTIGRAVITY`, the `antigravity/hub` user agent and the agent envelope (`requestType` / `requestId` / `request.sessionId` / `request.labels`). The whole stack lives in `core/gemini_subscription/` (`oauth.py` / `client.py` / `converter.py`) and bypasses litellm entirely; `loop.py`, `compress.py` and `semantic_summary.py` dispatch on `resolved_provider_type`. Endpoints: `/api/gemini/auth/{status,start,wait,exchange,logout}`, `/api/gemini/account`, `/api/gemini/models`. Settings → Providers gets a "Google account login" block, an account card with tier badge and quota bars, and the model picker lists the 15 base models with their thinking levels (the level is appended to the model id at request time because Antigravity bills each level separately).
+- **Weekly and five-hour quota from `retrieveUserQuotaSummary`.** This is the RPC the Antigravity UI itself reads (found via the `Henrik-3/AntigravityQuota` extension, which calls it on the local language server; it is also exposed on the Cloud Code `v1internal` host). Google returns two groups — *Gemini Models* and *Claude and GPT models* — each with a `weekly` and a `5h` bucket; the settings panel shows one bar per (group, window) with its own countdown and Google's own description. `retrieveUserQuota` (the per-model × thinking-level buckets) is still fetched for the expandable detail list and is the fallback when the summary RPC is unavailable.
+- **Quota pools are merged.** Live data showed the 41 fine-grained buckets are not independent quotas: the 32 Gemini buckets share one fraction and one reset time, the 7 third-party buckets share another. `group_quota_buckets` therefore folds by (pool, reset time) instead of by hard-coded model family, so the fallback view shows two rows rather than six.
+- Scripts: `scripts/verify_gemini_stream_e2e.py` (live text / reasoning / tool-call / multi-turn check), `scripts/verify_gemini_subscription_e2e.py` (login error reaches the UI).
+
+### Fixed
+- **Gemini replies came back empty ("completed, 0 tokens, no error").** Four independent protocol bugs, every one reproduced against the live API and covered by a regression test:
+  1. `streamGenerateContent` was requested without `?alt=sse`, so Google answered with a plain JSON array; the parser only looked for `data:` lines, found zero frames and the stream ended silently. The client now negotiates SSE, still accepts the JSON-array body, and raises on a non-JSON body instead of swallowing it.
+  2. Antigravity wraps every frame as `{"response": {...}, "traceId": ...}`; the envelope is now unwrapped in one place (errors arrive as a one-element array `[{"error": {...}}]` and are unwrapped the same way — previously the 404 handler itself crashed with `AttributeError`, which surfaced as *no error at all* in the UI).
+  3. Levelled models reject bare ids (`gemini-4-neon` → 404, `gemini-4-neon-medium` → 200). `resolve_model_id` now appends the default level when `reasoning_effort` is missing, and a 404 explains itself.
+  4. Gemini 4 requires the `thoughtSignature` that accompanied a `functionCall` to be echoed on the next turn (400 otherwise, i.e. the second turn of any tool call failed). The converter records the real signature by call id and puts it back on the *part*; when it cannot be found (history replayed from the DB, ids rewritten by compression) it falls back to Google's documented `skip_thought_signature_validator`.
+  Usage is now taken from the *last* frame (Antigravity repeats `usageMetadata` with running totals; the first frame under-counts).
+
+### Changed
+- `GEMINI_MODEL_LEVELS` registry (15 base models), `DEFAULT_GEMINI_SUBSCRIPTION_MODEL = gemini-3.8-flash`; the `/v1/models` entry always carries `reasoning_efforts` (empty list = no levels) so the picker can disable the effort button instead of guessing low/medium/high.
+- `build_litellm_params` returns `{}` for the subscription provider (it resolves its own proxy); pre-flight login failures are emitted as `AGENT_ERROR` events before raising so the UI shows them.
+
+### Tests
+- New `tests/test_gemini_subscription.py` (84): OAuth PKCE / loopback / token file, Antigravity envelope, request building (tool turns, images, schema sanitising, effort folding), SSE and JSON-array parsing, envelope unwrapping, 404 list body, `thoughtSignature` round-trip and fallback, usage last-frame, quota pool folding, `retrieveUserQuotaSummary` parsing / projection / fallback.
+
+---
+
 ## [0.19.4] — Collaboration Browser & macOS Control: No More False "Observe Again" (2026-11-26)
 
 ### Fixed
