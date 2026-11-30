@@ -41,7 +41,12 @@ crabagent --serve          # Web UI：http://localhost:5210
 crabagent "帮我整理这个目录"  # 单次 CLI 查询
 ```
 
-启动后按提示配置模型提供商；也可在设置中配置 ChatGPT 订阅登录、Gemini 订阅登录（Google AI Pro / Ultra，走 Antigravity 协议，显示每周与 5 小时额度）、MCP 和其他集成。可选浏览器自动化依赖：
+启动后按提示配置模型提供商；也可在设置中配置 ChatGPT 订阅登录、Gemini 订阅登录（Google AI Pro / Ultra，走 Antigravity 协议，显示每周与 5 小时额度）、MCP 和其他集成。
+
+> [!IMPORTANT]
+> **Gemini 订阅登录与官方 Antigravity IDE 共用同一后端，Google 可能随时对账号限制或停用该服务**（HTTP 403「This service has been disabled in this account for violation of Terms of Service」）。这是账号级封禁，官方 Antigravity 客户端同样无法使用，并非 CrabAgent 的问题。Google 未公开具体触发条件，社区反馈通过第三方客户端高频自动调用是常见诱因；封禁不影响 Google 账号本身（Gmail 等服务照常）。如遇封禁，请通过错误信息中的表单链接申诉。建议为此 provider 使用独立的 Google 账号，并始终保留一个备用 provider。
+
+可选浏览器自动化依赖：
 
 ```bash
 pip install 'crabagent[browser]'
