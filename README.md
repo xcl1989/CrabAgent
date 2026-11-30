@@ -41,12 +41,7 @@ crabagent --serve                 # Web UI: http://localhost:5210
 crabagent "organize this directory"  # single CLI request
 ```
 
-Configure a model provider when prompted, or use Settings for ChatGPT subscription login, Gemini subscription login (Google AI Pro / Ultra via the Antigravity protocol, with weekly and five-hour quota), MCP, and other integrations.
-
-> [!IMPORTANT]
-> **Gemini subscription login uses the same Antigravity backend as the official IDE, which Google may restrict or disable for an account at any time** (HTTP 403 "This service has been disabled in this account for violation of Terms of Service"). This is an account-level ban that also blocks the official Antigravity client, not a CrabAgent bug. Google has not published what triggers it; heavy automated use through third-party clients is a commonly reported factor, and a ban does not affect the Google account itself (Gmail and other services keep working). To appeal, use the form linked in the error message. Consider a dedicated Google account for this provider, and keep a fallback provider configured.
-
-Optional browser automation dependencies:
+Configure a model provider when prompted, or use Settings for ChatGPT subscription login, MCP, and other integrations. For Gemini models, add a provider with a Google AI Studio API key. Optional browser automation dependencies:
 
 ```bash
 pip install 'crabagent[browser]'

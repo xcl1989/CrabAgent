@@ -9,7 +9,6 @@ from typing import Any
 from sqlalchemy import select, update
 
 from crabagent.core.database import ProviderConfig, async_session_factory
-from crabagent.core.gemini_subscription.client import GEMINI_SUBSCRIPTION_MODELS
 
 logger = logging.getLogger(__name__)
 
@@ -130,12 +129,13 @@ PROVIDER_CATALOG: dict[str, dict] = {
         "auth_type": "oauth",
         "models": CHATGPT_MODELS,
     },
-    "gemini-subscription": {
-        "base_url": "https://daily-cloudcode-pa.googleapis.com/v1internal",
-        "display_name": "Gemini 订阅 (Google AI Pro/Ultra)",
-        "auth_type": "oauth",
-        "models": GEMINI_SUBSCRIPTION_MODELS,
-    },
+    # ``gemini-subscription`` was withdrawn from the catalog in 0.19.6. Google's
+    # Antigravity ToS names third-party software using an Antigravity OAuth login
+    # as a breach; accounts doing so receive a 403 "violation of Terms of
+    # Service" and only get one appeal. The implementation in
+    # ``core/gemini_subscription/`` and the API routes are kept so existing
+    # rows keep rendering, but the provider can no longer be created from the
+    # UI. See ``serve/api/provider.py`` for the retired-type set.
     "opencode-go": {"base_url": "https://opencode.ai/zen/go/v1", "display_name": "OpenCode Go"},
     "openai": {"base_url": "https://api.openai.com/v1", "display_name": "OpenAI"},
     "anthropic": {"base_url": "https://api.anthropic.com/v1", "display_name": "Anthropic"},

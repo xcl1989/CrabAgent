@@ -110,7 +110,17 @@ def _to_response(p) -> ProviderResponse:
 # Providers whose credentials are an OAuth token managed outside ProviderConfig.
 # The catalog's ``auth_type`` is the source of truth for *creating* one; this
 # set is what existing rows are checked against.
-_OAUTH_PROVIDER_TYPES = frozenset(name for name, entry in PROVIDER_CATALOG.items() if entry.get("auth_type") == "oauth")
+#
+# ``gemini-subscription`` was withdrawn from the catalog in 0.19.6 (Google's
+# Antigravity ToS forbids third-party software on an Antigravity OAuth login;
+# violating accounts get a 403 and a single appeal). Rows created before the
+# withdrawal must still render as OAuth — not show a masked key — so the type
+# stays in this set even though it can no longer be created.
+_RETIRED_OAUTH_PROVIDER_TYPES = frozenset({"gemini-subscription"})
+_OAUTH_PROVIDER_TYPES = (
+    frozenset(name for name, entry in PROVIDER_CATALOG.items() if entry.get("auth_type") == "oauth")
+    | _RETIRED_OAUTH_PROVIDER_TYPES
+)
 
 
 @router.get("/catalog", response_model=list[CatalogEntry])
@@ -144,11 +154,22 @@ async def create_provider_endpoint(req: CreateProviderRequest, user: User = Depe
         raise HTTPException(status_code=409, detail="Provider already exists")
 
     catalog = PROVIDER_CATALOG.get(req.type)
+    if catalog is None:
+        if req.type in _RETIRED_OAUTH_PROVIDER_TYPES:
+            raise HTTPException(
+                status_code=410,
+                detail=(
+                    "This provider has been withdrawn: Google's Antigravity Terms of Service prohibit "
+                    "third-party software on an Antigravity OAuth login and accounts are suspended for it. "
+                    "Use a Gemini API key provider instead."
+                ),
+            )
+        raise HTTPException(status_code=400, detail=f"Unknown provider type: {req.type}")
     variant_url = resolve_catalog_variant(req.type, req.variant_id)
-    base_url = req.base_url or variant_url or (catalog.get("base_url", "") if catalog else "")
+    base_url = req.base_url or variant_url or catalog.get("base_url", "")
 
     # OAuth-based providers (e.g., chatgpt) don't need an api_key
-    auth_type = catalog.get("auth_type", "api_key") if catalog else "api_key"
+    auth_type = catalog.get("auth_type", "api_key")
     if auth_type == "oauth":
         api_key = req.api_key or "oauth-managed"  # placeholder; auth handled externally
     else:
@@ -156,7 +177,7 @@ async def create_provider_endpoint(req: CreateProviderRequest, user: User = Depe
             raise HTTPException(status_code=400, detail="API key is required")
         api_key = req.api_key
 
-    display_name = req.display_name or (catalog["display_name"] if catalog else req.name)
+    display_name = req.display_name or catalog["display_name"]
 
     p = await create_provider(
         name=req.name,

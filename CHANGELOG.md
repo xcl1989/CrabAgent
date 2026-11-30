@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.19.6] — Gemini Subscription Provider Withdrawn (2026-11-30)
+
+### Removed
+
+- **The Gemini subscription provider can no longer be added.** Google's Antigravity Terms of Service name "using third party software, tools, or services to access the Service … with Antigravity OAuth" as a breach of agreement, and Google began enforcing it against individual accounts in November 2026 (HTTP 403 "This service has been disabled in this account for violation of Terms of Service"). The suspension is account-level — the official Antigravity IDE is blocked as well — and Google grants each account a single appeal; a second suspension is permanent. A fresh install of the official Antigravity IDE reproduced the same 403 on the account that had only been used through CrabAgent, which confirmed the cause. The provider is therefore withdrawn from the catalog: it no longer appears in the "add provider" list and `POST /api/providers` answers 410 for it. The implementation (`core/gemini_subscription/`, the `/api/gemini/*` routes, the `loop.py` dispatch and the settings-panel OAuth block) is kept in place so that rows created by earlier versions keep rendering and can still be deleted. Use a Google AI Studio API key provider for Gemini models instead; that is the path Google itself recommends in the appeal form.
+
+### Changed
+
+- `POST /api/providers` now rejects provider types that are not in the catalog with a 400 instead of silently creating an API-key provider with the given name.
+
+---
+
 ## [0.19.5] — Gemini Subscription Provider (Antigravity), Weekly Quota (2026-11-29)
 
 ### Added

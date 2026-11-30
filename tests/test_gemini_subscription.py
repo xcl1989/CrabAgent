@@ -28,6 +28,12 @@ from crabagent.core.provider_store import (
 
 # ── helpers ──────────────────────────────────────────────────────────────
 
+# Withdrawn from ``PROVIDER_CATALOG`` in 0.19.6 (Google's Antigravity ToS
+# forbids third-party clients on an Antigravity OAuth login). Rows created by
+# earlier versions carry this base_url in the database, which is what these
+# tests model.
+_GEMINI_SUBSCRIPTION_BASE_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal"
+
 
 def _provider() -> ProviderInfo:
     return ProviderInfo(
@@ -35,11 +41,21 @@ def _provider() -> ProviderInfo:
         display_name="Gemini 订阅",
         provider_type="gemini-subscription",
         api_key="oauth-managed",
-        base_url=PROVIDER_CATALOG["gemini-subscription"]["base_url"],
+        base_url=_GEMINI_SUBSCRIPTION_BASE_URL,
         is_default=False,
         enabled=True,
         extra={},
     )
+
+
+def test_gemini_subscription_withdrawn_from_catalog_but_still_oauth() -> None:
+    """0.19.6: the provider can no longer be created, yet existing rows keep
+    rendering as OAuth (no masked key, OAuth badge)."""
+    from crabagent.serve.api.provider import _OAUTH_PROVIDER_TYPES, _RETIRED_OAUTH_PROVIDER_TYPES
+
+    assert "gemini-subscription" not in PROVIDER_CATALOG
+    assert "gemini-subscription" in _RETIRED_OAUTH_PROVIDER_TYPES
+    assert "gemini-subscription" in _OAUTH_PROVIDER_TYPES
 
 
 async def _collect(agen) -> list[Chunk]:
@@ -49,15 +65,16 @@ async def _collect(agen) -> list[Chunk]:
 # ── provider catalog / litellm bypass ────────────────────────────────────
 
 
-def test_catalog_entry_is_oauth_with_antigravity_models():
-    entry = PROVIDER_CATALOG["gemini-subscription"]
-    assert entry["auth_type"] == "oauth"
+def test_gemini_subscription_not_in_catalog_but_model_registry_intact():
+    """0.19.6 withdrew the provider from the catalog; the model registry the
+    implementation (and existing rows' model picker) relies on stays intact."""
+    assert "gemini-subscription" not in PROVIDER_CATALOG
     # Antigravity serves consumers from the "daily" host, not the CLI one.
-    assert entry["base_url"].startswith("https://daily-cloudcode-pa.googleapis.com/")
-    assert "gemini-4-neon" in entry["models"]
-    assert "gemini-3.8-flash" in entry["models"]
-    assert "claude-opus-5-5" in entry["models"]  # third-party models ship with AI Pro
-    assert not any(m.endswith(("-high", "-xhigh")) for m in entry["models"])  # levels are not model names
+    assert _GEMINI_SUBSCRIPTION_BASE_URL.startswith("https://daily-cloudcode-pa.googleapis.com/")
+    assert "gemini-4-neon" in GEMINI_SUBSCRIPTION_MODELS
+    assert "gemini-3.8-flash" in GEMINI_SUBSCRIPTION_MODELS
+    assert "claude-opus-5-5" in GEMINI_SUBSCRIPTION_MODELS  # third-party models ship with AI Pro
+    assert not any(m.endswith(("-high", "-xhigh")) for m in GEMINI_SUBSCRIPTION_MODELS)  # levels are not model names
 
 
 def test_build_litellm_params_is_empty_for_gemini_subscription():

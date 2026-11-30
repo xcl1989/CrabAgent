@@ -8,6 +8,18 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.19.6] — 下线 Gemini 订阅 Provider（2026-11-30）
+
+### 移除
+
+- **不再允许添加 Gemini 订阅 Provider。** Google Antigravity 服务条款明确将「使用第三方软件、工具或服务……通过 Antigravity OAuth 访问本服务」列为违约，并自 2026 年 11 月起对个人账号执行（HTTP 403「This service has been disabled in this account for violation of Terms of Service」）。封禁是账号级的——官方 Antigravity IDE 同样被拒——且每个账号只有一次申诉机会，第二次封禁为永久。在一个仅通过 CrabAgent 使用过的账号上全新安装官方 Antigravity IDE 复现了同一 403，从而确认了原因。因此该 provider 从目录中下线：不再出现在「添加提供商」列表中，`POST /api/providers` 对其返回 410。实现代码（`core/gemini_subscription/`、`/api/gemini/*` 路由、`loop.py` 分流与设置面板的 OAuth 区块）保留，使早期版本创建的行仍能正常显示并删除。Gemini 模型请改用 Google AI Studio API key 添加提供商——这也是 Google 在申诉表单中自己推荐的路径。
+
+### 变更
+
+- `POST /api/providers` 对不在目录中的 provider 类型返回 400，不再静默创建一个以该类型命名的 API key 提供商。
+
+---
+
 ## [0.19.5] — Gemini 订阅 Provider（Antigravity 协议）与周额度（2026-11-29）
 
 ### 新增
