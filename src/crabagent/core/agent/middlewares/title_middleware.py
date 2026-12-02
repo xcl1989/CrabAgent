@@ -74,13 +74,19 @@ class TitleMiddleware:
 
             async with async_session_factory() as db:
                 row = await db.execute(
-                    select(Conversation.title, Conversation.auto_titled).where(Conversation.session_id == session_id)
+                    select(
+                        Conversation.title, Conversation.auto_titled, Conversation.title_source
+                    ).where(Conversation.session_id == session_id)
                 )
                 existing = row.first()
                 if not existing:
                     return
-                current_title, auto_titled = existing
+                current_title, auto_titled, title_source = existing
                 if auto_titled:
+                    return
+                # The user renamed this session; never replace their title even if
+                # it happens to look like a default/first-message title.
+                if title_source == "manual":
                     return
                 if current_title and not _is_default_title(current_title):
                     return

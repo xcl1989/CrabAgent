@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.19.7] — Session Menu: Rename / Pin / Archive / Duplicate (2026-12-02)
+
+### Added
+- **Per-session rename, pin, archive and duplicate.** Each sidebar row now collapses into a single "…" menu (rename, pin/unpin, archive/unarchive, duplicate, history-search toggle, delete) instead of several side-by-side hover icons; double-clicking the title enters inline rename (Enter commits, Escape cancels), and a manually chosen title is never overwritten by the automatic title generator. Pinned sessions always sort to the top with a pin marker; archived sessions are hidden from the list by default and surface in a collapsed "Archived" section at the bottom of the sidebar where they can be restored or deleted; archiving the currently open session moves you to the next one.
+- **Duplicate a session** (`POST /sessions/{id}/duplicate`): copies the session settings (model, agent, workspace, system prompt) and clones every message of the **active branch** into a new session — `branch_id` is reset to `main`, the `parent_id` chain is rebuilt against the new message ids, and memory-injection anchors/snapshots follow along; the source session is untouched. With `deep=false` only the settings are copied.
+- **Ordering and filtering are owned by the server**: `pinned DESC, updated_at DESC`, and `GET /sessions?include_archived=true` includes archived rows. The CLI gets the same ordering and archived-hiding without any change.
+
+### Changed
+- `conversations` gains `pinned`, `archived` and `title_source` (`""` / `auto` / `manual`) columns; `init_db()` migrates automatically and legacy rows with `title_source=""` behave as auto.
+- `PATCH /sessions/{id}` accepts `pinned` and `archived`; titles are validated (empty or over 200 characters → 400, surrounding whitespace trimmed).
+- `update_conversation` refuses automatic `title` writes (first-message fallback and the title middleware alike) once `title_source="manual"`; `title_middleware` additionally guards on `title_source`.
+- The memory-anchor copy routine from `branch.py` moves to `serve/services/session_copy.py` and is shared by branch forking and cross-session duplication.
+
+---
+
 ## [0.19.6] — Gemini Subscription Provider Withdrawn (2026-11-30)
 
 ### Removed

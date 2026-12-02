@@ -8,6 +8,21 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.19.7] — 会话菜单：重命名 / 置顶 / 归档 / 复制（2026-12-02）
+
+### 新增
+- **会话级重命名、置顶、归档、复制。** 侧边栏每个会话行收拢为一个「…」菜单（重命名、置顶/取消置顶、归档/取消归档、复制会话、历史检索开关、删除），hover 不再并排多个图标；双击标题可直接进入行内重命名（Enter 确认、Esc 取消），手动命名的标题不会再被自动标题覆盖。置顶会话始终排在列表最前并带图钉标记；归档会话默认从列表隐藏，在侧边栏底部的「已归档」折叠区按需展开，可恢复或删除；归档当前打开的会话时自动切到下一个会话。
+- **复制会话**（`POST /sessions/{id}/duplicate`）：复制会话设置（模型、Agent、工作区、系统提示词）并克隆**当前活跃分支**的全部消息到新会话——`branch_id` 统一重置为 `main`、`parent_id` 链按新消息 id 重建、记忆注入锚点与快照跟随复制；原会话不受影响。`deep=false` 时只复制设置不带历史。
+- **列表排序与过滤由服务端统一决定**：`pinned DESC, updated_at DESC`，`GET /sessions?include_archived=true` 可包含归档。CLI（`crabagent` 交互模式）无需改动即获得同样的排序和归档隐藏。
+
+### 变更
+- `conversations` 表新增 `pinned`、`archived`、`title_source`（`""` / `auto` / `manual`）三列，`init_db()` 自动迁移，老数据的 `title_source=""` 按 auto 处理。
+- `PATCH /sessions/{id}` 新增 `pinned`、`archived` 字段；标题校验：空串或超过 200 字符返回 400，前后空白被裁剪。
+- `update_conversation` 对 `title_source="manual"` 的会话拒绝自动写入 `title`（首句回退、标题中间件均受此约束）；`title_middleware` 额外按 `title_source` 守门。
+- `branch.py` 的记忆锚点复制逻辑抽到 `serve/services/session_copy.py`，供分支分叉与跨会话复制共用。
+
+---
+
 ## [0.19.6] — 下线 Gemini 订阅 Provider（2026-11-30）
 
 ### 移除

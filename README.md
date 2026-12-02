@@ -8,7 +8,7 @@ CrabAgent brings AI chat, task execution, and a live workspace together. Ask an 
 
 ## Highlights
 
-- **Chat and workspace**: multiple conversations and workspaces, with Markdown, code editing, document preview, and prototypes. Responses can include Mermaid diagrams, charts, and KPI cards.
+- **Chat and workspace**: multiple conversations and workspaces, with Markdown, code editing, document preview, and prototypes. Responses can include Mermaid diagrams, charts, and KPI cards. Sessions can be renamed, pinned, archived, or duplicated together with the active branch history.
 - **Agent team and project memory**: delegate research, analysis, coding, or writing when useful; run parallel tasks or pipelines, hand off work, and retain project knowledge and preferences across sessions.
 - **Goals and tasks**: track objectives, acceptance criteria, and progress alongside tasks, calendars, scheduled jobs, and meeting action items.
 - **Files and documents**: work with local files and create, edit, or preview Word, Excel, and PowerPoint documents. Snapshots support rollback.

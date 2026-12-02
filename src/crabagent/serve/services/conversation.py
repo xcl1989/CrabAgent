@@ -20,6 +20,9 @@ async def create_conversation(
         session_id=session_id,
         user_id=user_id,
         title=title,
+        # A title supplied at creation time is the user's own; keep automatic
+        # writers from replacing it later.
+        title_source="manual" if title else "",
         workspace=workspace,
         model=model,
     )
@@ -39,11 +42,23 @@ async def list_conversations(
     user_id: int,
     limit: int = 30,
     workspace: str | None = None,
+    *,
+    include_archived: bool = False,
 ) -> list[Conversation]:
+    """Pinned sessions first, then most recently updated.
+
+    Archived sessions are hidden unless ``include_archived`` is set. CLI callers
+    rely on the default, so archived sessions disappear there too with no code
+    change on their side.
+    """
     q = select(Conversation).where(Conversation.user_id == user_id)
     if workspace is not None:
         q = q.where(Conversation.workspace == workspace)
-    result = await db.execute(q.order_by(Conversation.updated_at.desc()).limit(limit))
+    if not include_archived:
+        q = q.where(Conversation.archived.is_(False))
+    result = await db.execute(
+        q.order_by(Conversation.pinned.desc(), Conversation.updated_at.desc()).limit(limit)
+    )
     return list(result.scalars().all())
 
 
@@ -51,6 +66,11 @@ async def update_conversation(db: AsyncSession, session_id: str, **kwargs) -> Co
     conv = await get_conversation(db, session_id)
     if not conv:
         return None
+    # A manual title is sticky: automatic writers (title middleware, first
+    # message fallback) must not replace what the user typed. Callers that set
+    # title_source="manual" themselves are the explicit rename path and pass.
+    if "title" in kwargs and kwargs.get("title_source") != "manual" and conv.title_source == "manual":
+        kwargs = {k: v for k, v in kwargs.items() if k != "title"}
     for key, value in kwargs.items():
         if hasattr(conv, key):
             setattr(conv, key, value)

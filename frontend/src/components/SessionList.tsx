@@ -5,6 +5,8 @@ import {
   Eye,
   EyeOff,
   ChevronLeft,
+  ChevronDown,
+  ChevronRight,
   Search,
   Plug,
   Clock,
@@ -20,9 +22,17 @@ import {
   Inbox,
   Sparkles,
   Loader2,
+  Pin,
+  PinOff,
+  Pencil,
+  Archive,
+  ArchiveRestore,
+  Copy,
+  MoreHorizontal,
+  Check,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Session, SearchResult, searchSessions } from "../api/sessions";
+import { Session, SessionUpdate, SearchResult, listSessions, searchSessions } from "../api/sessions";
 import { AgentMonitorInfo } from "../api/monitor";
 import { formatDate } from "../api/time";
 import { Button, EmptyState, ConfirmDialog } from "./ui";
@@ -36,6 +46,10 @@ interface Props {
   onNew: () => void;
   onDelete: (sessionId: string) => void;
   onToggleHistorySearchable: (session: Session) => void;
+  /** Rename / pin / archive — the parent applies the patch and refreshes its list. */
+  onUpdateSession: (session: Session, patch: SessionUpdate) => Promise<void>;
+  /** Duplicate a session (active branch history included). */
+  onDuplicateSession: (session: Session) => Promise<void>;
   onOpenProviders: () => void;
   onOpenMcpServers: () => void;
   onOpenScheduledTasks: () => void;
@@ -56,6 +70,8 @@ export default function SessionList({
   onNew,
   onDelete,
   onToggleHistorySearchable,
+  onUpdateSession,
+  onDuplicateSession,
   onOpenProviders,
   onOpenMcpServers,
   onOpenScheduledTasks,
@@ -77,6 +93,23 @@ export default function SessionList({
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
   const quickMenuRef = useRef<HTMLDivElement>(null);
   const quickMenuPanelRef = useRef<HTMLDivElement>(null);
+
+  // Per-row "..." menu (one open at a time; anchored to the hovered row's button).
+  const [menuSession, setMenuSession] = useState<Session | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
+  const menuAnchorRef = useRef<HTMLElement | null>(null);
+  const menuPanelRef = useRef<HTMLDivElement>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Inline rename: the session being renamed and the draft text.
+  const [renaming, setRenaming] = useState<Session | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const renameInputRef = useRef<HTMLInputElement>(null);
+
+  // Archived sessions are loaded on demand when the user expands the section.
+  const [showArchived, setShowArchived] = useState(false);
+  const [archivedSessions, setArchivedSessions] = useState<Session[]>([]);
+  const [archivedLoading, setArchivedLoading] = useState(false);
 
   // Set of session_ids that are currently running
   const runningIds = useMemo(() => {
@@ -101,8 +134,44 @@ export default function SessionList({
   // Close quick menu when the mobile drawer hides this list (portal menu would
   // otherwise keep floating above the page like the old clipped absolute menu)
   useEffect(() => {
-    if (!mobileOpen) setQuickMenuOpen(false);
+    if (!mobileOpen) {
+      setQuickMenuOpen(false);
+      setMenuSession(null);
+    }
   }, [mobileOpen]);
+
+  // Close the row "..." menu on outside click / Escape (portal menu needs the panel ref)
+  useEffect(() => {
+    if (!menuSession) return;
+    const handler = (e: MouseEvent) => {
+      if (menuAnchorRef.current && !menuAnchorRef.current.contains(e.target as Node)
+        && menuPanelRef.current && !menuPanelRef.current.contains(e.target as Node)) {
+        setMenuSession(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuSession(null);
+    };
+    document.addEventListener("mousedown", handler);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", handler);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuSession]);
+
+  useEffect(() => {
+    if (renaming) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [renaming]);
+
+  // Workspace changes invalidate the cached archived list.
+  useEffect(() => {
+    setArchivedSessions([]);
+    setShowArchived(false);
+  }, [workspace]);
 
   // Close quick menu on outside click
   useEffect(() => {
@@ -164,6 +233,66 @@ export default function SessionList({
     if (deleteTarget) onDelete(deleteTarget.session_id);
     setDeleteTarget(null);
   };
+
+  const openRowMenu = (s: Session, anchor: HTMLElement) => {
+    menuAnchorRef.current = anchor;
+    setMenuAnchor(anchor);
+    setMenuSession((cur) => (cur?.session_id === s.session_id ? null : s));
+  };
+
+  const applyPatch = async (s: Session, patch: SessionUpdate) => {
+    setMenuSession(null);
+    setBusyId(s.session_id);
+    try {
+      await onUpdateSession(s, patch);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const startRename = (s: Session) => {
+    setMenuSession(null);
+    setRenameDraft(s.title || "");
+    setRenaming(s);
+  };
+
+  const commitRename = async () => {
+    const s = renaming;
+    if (!s) return;
+    const next = renameDraft.trim();
+    setRenaming(null);
+    if (!next || next === s.title) return;
+    await applyPatch(s, { title: next });
+  };
+
+  const cancelRename = () => setRenaming(null);
+
+  const handleDuplicate = async (s: Session) => {
+    setMenuSession(null);
+    setBusyId(s.session_id);
+    try {
+      await onDuplicateSession(s);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleArchivedSection = async () => {
+    const next = !showArchived;
+    setShowArchived(next);
+    if (!next) return;
+    setArchivedLoading(true);
+    try {
+      const all = await listSessions(workspace, false, undefined, true);
+      setArchivedSessions(all.filter((s) => s.archived));
+    } catch {
+      setArchivedSessions([]);
+    } finally {
+      setArchivedLoading(false);
+    }
+  };
+
+  const unarchive = (s: Session) => applyPatch(s, { archived: false });
 
   if (collapsed) {
     const ToolButton = ({
@@ -316,6 +445,9 @@ export default function SessionList({
                         active_branch: "main",
                         prompt_locale: "",
                         history_searchable: true,
+                        pinned: false,
+                        archived: false,
+                        title_source: "",
                         created_at: null,
                         updated_at: r.updated_at,
                       });
@@ -378,6 +510,39 @@ export default function SessionList({
                     : "border-l-transparent hover:bg-[var(--bg-tertiary)]/60",
                 )}
               >
+                {renaming?.session_id === s.session_id ? (
+                  /* Inline rename: Enter/blur commits, Escape cancels. */
+                  <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                    <input
+                      ref={renameInputRef}
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void commitRename();
+                        else if (e.key === "Escape") cancelRename();
+                      }}
+                      onBlur={() => void commitRename()}
+                      maxLength={200}
+                      className="flex-1 min-w-0 px-1.5 py-0.5 text-sm rounded border border-[var(--brand)] bg-[var(--bg-primary)] text-[var(--text-primary)] outline-none"
+                    />
+                    <button
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void commitRename()}
+                      title={t("common.save")}
+                      className="shrink-0 p-1 rounded text-[var(--brand)] hover:bg-[var(--brand-bg)]"
+                    >
+                      <Check size={13} />
+                    </button>
+                    <button
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={cancelRename}
+                      title={t("common.cancel")}
+                      className="shrink-0 p-1 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]"
+                    >
+                      <XIcon size={13} />
+                    </button>
+                  </div>
+                ) : (
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div
@@ -388,16 +553,32 @@ export default function SessionList({
                           : "text-[var(--text-secondary)]",
                       )}
                     >
-                      {runningIds.has(s.session_id) && (
+                      {busyId === s.session_id ? (
+                        <Loader2 size={11} className="shrink-0 animate-spin text-[var(--text-tertiary)]" />
+                      ) : runningIds.has(s.session_id) ? (
                         <span
                           className="inline-block w-1.5 h-1.5 rounded-full shrink-0 animate-pulse"
                           style={{ background: "var(--success)" }}
                           title="运行中"
                         />
+                      ) : null}
+                      {s.pinned && (
+                        <Pin size={11} className="shrink-0 text-[var(--brand)]" />
                       )}
-                      <span className="truncate">
+                      <span className="truncate" onDoubleClick={(e) => { e.stopPropagation(); startRename(s); }}>
                         {s.title || `(${t("session.untitled")})`}
                       </span>
+                      {/* The toggle lives in the "..." menu; keep a small always-on
+                          marker so a restricted session is still recognisable. */}
+                      {!s.history_searchable && (
+                        <EyeOff
+                          size={11}
+                          className="shrink-0 text-[var(--warning)]"
+                          aria-label={t("session.historySearchOff")}
+                        >
+                          <title>{t("session.historySearchOff")}</title>
+                        </EyeOff>
+                      )}
                       {s.active_branch && s.active_branch !== "main" && (
                         <span className="inline-flex items-center gap-0.5 text-[9px] px-1 py-px rounded font-mono bg-[var(--warning-bg)] text-[var(--warning)] shrink-0">
                           <GitBranch size={9} />
@@ -413,38 +594,121 @@ export default function SessionList({
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        onToggleHistorySearchable(s);
+                        openRowMenu(s, e.currentTarget);
                       }}
-                      title={s.history_searchable ? "允许历史检索" : "已禁止历史检索"}
+                      title={t("common.more")}
                       className={cn(
-                        "shrink-0 p-1 rounded transition-all opacity-0 group-hover:opacity-100",
-                        s.history_searchable
-                          ? "text-[var(--text-tertiary)] hover:text-[var(--brand)] hover:bg-[var(--bg-tertiary)]"
-                          : "text-[var(--warning)] opacity-100 hover:bg-[var(--warning-bg)]",
+                        "shrink-0 p-1 rounded transition-all",
+                        menuSession?.session_id === s.session_id
+                          ? "opacity-100 text-[var(--text-primary)] bg-[var(--bg-tertiary)]"
+                          : "opacity-0 group-hover:opacity-100 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
                       )}
                     >
-                      {s.history_searchable ? <Eye size={12} /> : <EyeOff size={12} />}
+                      <MoreHorizontal size={13} />
+                    </button>
+                  </div>
+                </div>
+                )}
+              </div>
+            );
+          })
+        )}
+        {menuSession && menuAnchor && (
+          <FloatingMenu
+            open
+            anchorRef={menuAnchorRef}
+            menuRef={menuPanelRef}
+            placement="bottom-end"
+            gap={4}
+            className="w-44 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[var(--shadow-lg)] py-1 animate-scale-in"
+          >
+            <MenuItem icon={<Pencil size={13} />} label={t("session.rename")} onClick={() => startRename(menuSession)} />
+            <MenuItem
+              icon={menuSession.pinned ? <PinOff size={13} /> : <Pin size={13} />}
+              label={menuSession.pinned ? t("session.unpin") : t("session.pin")}
+              onClick={() => void applyPatch(menuSession, { pinned: !menuSession.pinned })}
+            />
+            <MenuItem
+              icon={menuSession.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+              label={menuSession.archived ? t("session.unarchive") : t("session.archive")}
+              onClick={() => void applyPatch(menuSession, { archived: !menuSession.archived })}
+            />
+            <MenuItem icon={<Copy size={13} />} label={t("session.duplicate")} onClick={() => void handleDuplicate(menuSession)} />
+            <MenuItem
+              icon={menuSession.history_searchable ? <Eye size={13} /> : <EyeOff size={13} />}
+              label={menuSession.history_searchable ? t("session.historySearchOn") : t("session.historySearchOff")}
+              onClick={() => { setMenuSession(null); onToggleHistorySearchable(menuSession); }}
+            />
+            <div className="my-1 border-t border-[var(--border-subtle)]" />
+            <MenuItem
+              icon={<Trash2 size={13} />}
+              label={t("session.deleteSession")}
+              danger
+              onClick={() => { setMenuSession(null); setDeleteTarget(menuSession); }}
+            />
+          </FloatingMenu>
+        )}
+        {/* Archived sessions — collapsed by default; load on expand. */}
+        <div className="border-t border-[var(--border-subtle)]">
+          <button
+            onClick={() => void toggleArchivedSection()}
+            className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]/60 transition-colors"
+          >
+            {showArchived ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            <Archive size={12} />
+            {t("session.archivedSection")}
+            {showArchived && archivedSessions.length > 0 && (
+              <span className="ml-auto text-[10px] font-mono">{archivedSessions.length}</span>
+            )}
+          </button>
+          {showArchived && (
+            archivedLoading ? (
+              <div className="px-3 py-2 text-[11px] text-[var(--text-tertiary)] flex items-center gap-1.5">
+                <Loader2 size={11} className="animate-spin" /> {t("common.loading")}
+              </div>
+            ) : archivedSessions.length === 0 ? (
+              <div className="px-3 py-2 text-[11px] text-[var(--text-tertiary)]">{t("session.noArchived")}</div>
+            ) : (
+              archivedSessions.map((s) => (
+                <div
+                  key={s.session_id}
+                  onClick={() => handleSelect(s)}
+                  className="group flex items-center justify-between gap-2 px-3 py-1.5 cursor-pointer border-l-2 border-l-transparent hover:bg-[var(--bg-tertiary)]/60 transition-colors"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className={cn(
+                      "truncate text-sm flex items-center gap-1.5",
+                      activeId === s.session_id ? "text-[var(--text-primary)] font-medium" : "text-[var(--text-tertiary)]",
+                    )}>
+                      {s.pinned && <Pin size={11} className="shrink-0 text-[var(--brand)]" />}
+                      <span className="truncate">{s.title || `(${t("session.untitled")})`}</span>
+                    </div>
+                    <div className="text-[10px] mt-0.5 text-[var(--text-tertiary)] font-mono">
+                      {formatDate(s.updated_at)}
+                    </div>
+                  </div>
+                  {/* Archived rows: restore or delete only — no pin/rename here. */}
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      onClick={(e) => { e.stopPropagation(); void unarchive(s); }}
+                      title={t("session.unarchive")}
+                      className="shrink-0 p-1 rounded text-[var(--text-tertiary)] hover:text-[var(--brand)] hover:bg-[var(--bg-tertiary)]"
+                    >
+                      <ArchiveRestore size={12} />
                     </button>
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDeleteTarget(s);
-                      }}
+                      onClick={(e) => { e.stopPropagation(); setDeleteTarget(s); }}
                       title={t("session.deleteSession")}
-                      className={cn(
-                      "shrink-0 p-1 rounded transition-all",
-                      "opacity-0 group-hover:opacity-100",
-                      "text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-bg)]",
-                    )}
+                      className="shrink-0 p-1 rounded text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-bg)]"
                     >
                       <Trash2 size={12} />
                     </button>
                   </div>
                 </div>
-              </div>
-            );
-          })
-        )}
+              ))
+            )
+          )}
+        </div>
       </div>
 
       {/* Footer toolbar */}
@@ -578,5 +842,33 @@ export default function SessionList({
         </>
       )}
     </>
+  );
+}
+
+/** One entry in the per-row "..." menu. */
+function MenuItem({
+  icon,
+  label,
+  onClick,
+  danger,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={cn(
+        "w-full flex items-center gap-2 px-3 py-1.5 text-xs transition-colors text-left",
+        danger
+          ? "text-[var(--danger)] hover:bg-[var(--danger-bg)]"
+          : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]",
+      )}
+    >
+      <span className="shrink-0">{icon}</span>
+      {label}
+    </button>
   );
 }

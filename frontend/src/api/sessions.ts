@@ -11,6 +11,10 @@ export interface Session {
   prompt_locale: string;
   history_searchable: boolean;
   collaboration_disabled?: boolean;
+  pinned: boolean;
+  archived: boolean;
+  /** "" (legacy) | "auto" | "manual" — manual titles are never auto-regenerated. */
+  title_source: string;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -64,10 +68,16 @@ export interface WorkspacePreferenceUpdate {
   current_workspace?: string;
 }
 
-export function listSessions(workspace?: string, browserOnly = false, signal?: AbortSignal): Promise<Session[]> {
+export function listSessions(
+  workspace?: string,
+  browserOnly = false,
+  signal?: AbortSignal,
+  includeArchived = false,
+): Promise<Session[]> {
   const params: Record<string, string> = {};
   if (workspace) params.workspace = workspace;
   if (browserOnly) params.browser_only = "true";
+  if (includeArchived) params.include_archived = "true";
   return api.get("/sessions", Object.keys(params).length ? params : undefined, signal);
 }
 
@@ -95,8 +105,20 @@ export function getSession(sessionId: string): Promise<Session> {
   return api.get(`/sessions/${sessionId}`);
 }
 
-export function updateSession(sessionId: string, update: { title?: string; history_searchable?: boolean }): Promise<Session> {
+export interface SessionUpdate {
+  title?: string;
+  history_searchable?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export function updateSession(sessionId: string, update: SessionUpdate): Promise<Session> {
   return api.patch(`/sessions/${sessionId}`, update);
+}
+
+/** Copy a session: settings always, active-branch messages unless `deep` is false. */
+export function duplicateSession(sessionId: string, deep = true): Promise<Session> {
+  return api.post(`/sessions/${sessionId}/duplicate`, { deep });
 }
 
 export function deleteSession(sessionId: string): Promise<void> {

@@ -33,6 +33,7 @@
     "enabled": "已启用",
     "disabled": "已禁用",
     "noResults": "暂无结果",
+    "more": "更多",
     "settings": "设置",
     "saved": "已保存"
   },
@@ -289,6 +290,16 @@
     "thisWeek": "本周",
     "older": "更早",
     "collapseSidebar": "收起侧边栏",
+    "rename": "重命名",
+    "pin": "置顶",
+    "unpin": "取消置顶",
+    "archive": "归档",
+    "unarchive": "取消归档",
+    "duplicate": "复制会话",
+    "archivedSection": "已归档",
+    "noArchived": "没有已归档的会话",
+    "historySearchOn": "允许历史检索（点击关闭）",
+    "historySearchOff": "已禁止历史检索（点击开启）",
     "expandSidebar": "展开侧边栏"
   },
   "molt": {

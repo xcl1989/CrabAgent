@@ -717,6 +717,43 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     [selectSessionById, selectedModel, models, setSelectedModel],
   );
 
+  // ── Session menu: rename / pin / archive ─────────────────────
+  // The server owns the ordering (pinned first, then updated_at), so a plain
+  // re-fetch keeps the list consistent instead of re-sorting on the client.
+  const handleUpdateSession = useCallback(
+    async (session: Session, patch: sessionsApi.SessionUpdate) => {
+      const updated = await sessionsApi.updateSession(session.session_id, patch);
+      const ws = session.workspace || workspace || "";
+      sessionsApi.listSessions(ws).then(setSessions).catch(() => {
+        setSessions((cur) => cur.map((x) => x.session_id === updated.session_id ? updated : x));
+      });
+      if (activeSession?.session_id === updated.session_id) {
+        if (patch.archived) {
+          // Archiving the open session moves the user off it: pick the next
+          // visible session, or start a fresh one when nothing is left.
+          setActiveSession(null);
+          setMessages([]);
+          sessionsApi.listSessions(ws).then((rest) => {
+            if (rest.length > 0) void onSelectSession(rest[0]);
+            else void onNewSession();
+          }).catch(() => {});
+        } else {
+          setActiveSession(updated);
+        }
+      }
+    },
+    [activeSession, workspace, setSessions, setActiveSession, setMessages, onSelectSession, onNewSession],
+  );
+
+  const handleDuplicateSession = useCallback(
+    async (session: Session) => {
+      const copy = await sessionsApi.duplicateSession(session.session_id);
+      setSessions((cur) => [copy, ...cur.filter((x) => x.session_id !== copy.session_id)]);
+      void onSelectSession(copy);
+    },
+    [setSessions, onSelectSession],
+  );
+
   const _OFFICE_EXTS = [".docx", ".xlsx", ".pptx"];
   const _TEXT_EXTS = [".pdf", ".csv", ".txt", ".md", ".json", ".xml", ".html", ".htm", ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sql", ".r", ".rb", ".php", ".css", ".scss", ".vue", ".svelte"];
 
@@ -1121,6 +1158,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
           onNew={onNewSession}
           onDelete={handleDeleteSession}
           onToggleHistorySearchable={handleToggleHistorySearchable}
+          onUpdateSession={handleUpdateSession}
+          onDuplicateSession={handleDuplicateSession}
           onOpenProviders={() => setShowProviders(true)}
           onOpenMcpServers={() => setShowMcpServers(true)}
           onOpenTasks={() => setShowTasks(true)}

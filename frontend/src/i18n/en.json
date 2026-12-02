@@ -33,6 +33,7 @@
     "enabled": "Enabled",
     "disabled": "Disabled",
     "noResults": "No results",
+    "more": "More",
     "settings": "Settings",
     "saved": "Saved"
   },
@@ -289,7 +290,17 @@
     "thisWeek": "This Week",
     "older": "Older",
     "expandSidebar": "Expand sidebar",
-    "collapseSidebar": "Collapse sidebar"
+    "collapseSidebar": "Collapse sidebar",
+    "rename": "Rename",
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "archive": "Archive",
+    "unarchive": "Unarchive",
+    "duplicate": "Duplicate",
+    "archivedSection": "Archived",
+    "noArchived": "No archived sessions",
+    "historySearchOn": "History search allowed (click to disable)",
+    "historySearchOff": "History search disabled (click to enable)"
   },
   "molt": {
     "title": "Snapshots",

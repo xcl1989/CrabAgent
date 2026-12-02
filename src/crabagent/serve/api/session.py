@@ -29,6 +29,25 @@ class CreateSessionRequest(BaseModel):
 class UpdateSessionRequest(BaseModel):
     title: str | None = None
     history_searchable: bool | None = None
+    pinned: bool | None = None
+    archived: bool | None = None
+
+
+class DuplicateSessionRequest(BaseModel):
+    # Copy the active branch's messages too. False = settings only.
+    deep: bool = True
+
+
+TITLE_MAX_LEN = 200
+
+
+def _normalize_title(raw: str) -> str:
+    title = (raw or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title cannot be empty")
+    if len(title) > TITLE_MAX_LEN:
+        raise HTTPException(status_code=400, detail=f"Title too long (max {TITLE_MAX_LEN} chars)")
+    return title
 
 
 class CompressSessionRequest(BaseModel):
@@ -54,6 +73,9 @@ class SessionResponse(BaseModel):
     prompt_locale: str = ""
     history_searchable: bool = True
     collaboration_disabled: bool = False
+    pinned: bool = False
+    archived: bool = False
+    title_source: str = ""
     created_at: str | None = None
     updated_at: str | None = None
 
@@ -70,6 +92,9 @@ def _conv_to_response(conv) -> SessionResponse:
         prompt_locale=getattr(conv, "prompt_locale", "") or "",
         history_searchable=getattr(conv, "history_searchable", True),
         collaboration_disabled=getattr(conv, "collaboration_disabled", False),
+        pinned=bool(getattr(conv, "pinned", False)),
+        archived=bool(getattr(conv, "archived", False)),
+        title_source=getattr(conv, "title_source", "") or "",
         created_at=conv.created_at.isoformat() if conv.created_at else None,
         updated_at=conv.updated_at.isoformat() if conv.updated_at else None,
     )
@@ -79,10 +104,13 @@ def _conv_to_response(conv) -> SessionResponse:
 async def list_sessions(
     workspace: str | None = Query(None, description="Filter by workspace path"),
     browser_only: bool = Query(False, description="Only sessions with collaboration browser tasks"),
+    include_archived: bool = Query(False, description="Include archived sessions in the list"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    convs = await conv_svc.list_conversations(db, user.id, workspace=workspace)
+    convs = await conv_svc.list_conversations(
+        db, user.id, workspace=workspace, include_archived=include_archived
+    )
     if browser_only:
         task_sessions = await db.execute(
             select(BrowserTask.session_id).where(BrowserTask.user_id == user.id).distinct()
@@ -512,8 +540,38 @@ async def update_session(
 ):
     await get_owned_conversation(db, session_id, user)
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
+    if "title" in updates:
+        updates["title"] = _normalize_title(updates["title"])
+        # Manual titles are sticky; update_conversation lets this rename through.
+        updates["title_source"] = "manual"
+        updates["auto_titled"] = True
     conv = await conv_svc.update_conversation(db, session_id, **updates)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Session not found")
     return _conv_to_response(conv)
+
+
+@router.post("/{session_id}/duplicate", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
+async def duplicate_session(
+    session_id: str,
+    req: DuplicateSessionRequest | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Copy a session: settings always, active-branch messages when ``deep``."""
+    conv = await get_owned_conversation(db, session_id, user)
+    from crabagent.serve.services.session_copy import duplicate_conversation
+
+    new_conv = await duplicate_conversation(db, conv, user.id, deep=(req.deep if req else True))
+    response = _conv_to_response(new_conv)
+    if new_conv.workspace:
+        from crabagent.core.collaboration.auto_binding import ensure_session_binding
+
+        try:
+            await ensure_session_binding(db, user.id, response.session_id)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not bind duplicated session; retry on first prompt")
+    return response
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)

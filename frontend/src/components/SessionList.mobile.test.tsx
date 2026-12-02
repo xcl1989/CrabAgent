@@ -6,13 +6,16 @@ import SessionList from "./SessionList";
 import type { Session } from "../api/sessions";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("../api/sessions", () => ({ searchSessions: vi.fn().mockResolvedValue([]) }));
+vi.mock("../api/sessions", () => ({
+  searchSessions: vi.fn().mockResolvedValue([]),
+  listSessions: vi.fn().mockResolvedValue([]),
+}));
 vi.mock("../api/time", () => ({ formatDate: () => "2025-01-01" }));
 
 const sessions: Session[] = [
-  { session_id: "s1", title: "First chat", workspace: "w", model: "m", provider: "p", agent: "default", active_branch: "main", prompt_locale: "", history_searchable: true, created_at: null, updated_at: "2025-01-01T00:00:00" },
-  { session_id: "s2", title: "Second chat", workspace: "w", model: "m", provider: "p", agent: "default", active_branch: "main", prompt_locale: "", history_searchable: true, created_at: null, updated_at: "2025-01-02T00:00:00" },
-  { session_id: "s3", title: "Third chat", workspace: "w", model: "m", provider: "p", agent: "default", active_branch: "main", prompt_locale: "", history_searchable: true, created_at: null, updated_at: "2025-01-03T00:00:00" },
+  { session_id: "s1", title: "First chat", workspace: "w", model: "m", provider: "p", agent: "default", active_branch: "main", prompt_locale: "", history_searchable: true, pinned: false, archived: false, title_source: "", created_at: null, updated_at: "2025-01-01T00:00:00" },
+  { session_id: "s2", title: "Second chat", workspace: "w", model: "m", provider: "p", agent: "default", active_branch: "main", prompt_locale: "", history_searchable: true, pinned: false, archived: false, title_source: "", created_at: null, updated_at: "2025-01-02T00:00:00" },
+  { session_id: "s3", title: "Third chat", workspace: "w", model: "m", provider: "p", agent: "default", active_branch: "main", prompt_locale: "", history_searchable: true, pinned: false, archived: false, title_source: "", created_at: null, updated_at: "2025-01-03T00:00:00" },
 ];
 
 const baseProps = {
@@ -22,6 +25,8 @@ const baseProps = {
   onNew: vi.fn(),
   onDelete: vi.fn(),
   onToggleHistorySearchable: vi.fn(),
+  onUpdateSession: vi.fn().mockResolvedValue(undefined),
+  onDuplicateSession: vi.fn().mockResolvedValue(undefined),
   onOpenProviders: vi.fn(),
   onOpenMcpServers: vi.fn(),
   onOpenScheduledTasks: vi.fn(),

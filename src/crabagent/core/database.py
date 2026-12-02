@@ -233,6 +233,11 @@ class Conversation(Base):
     workspace_type: Mapped[str] = mapped_column(Text, default="")
     collaboration_disabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
     history_searchable: Mapped[bool] = mapped_column(Boolean, default=True)
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
+    # "" (legacy/unknown) | "auto" | "manual". Manual titles are never overwritten
+    # by the automatic title middleware or first-message fallback.
+    title_source: Mapped[str] = mapped_column(String(10), default="")
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -1121,6 +1126,9 @@ async def init_db() -> None:
         await ensure_column(conn, "conversations", "workspace_type", "TEXT DEFAULT ''")
         await ensure_column(conn, "conversations", "history_searchable", "BOOLEAN DEFAULT 1")
         await ensure_column(conn, "conversations", "collaboration_disabled", "BOOLEAN NOT NULL DEFAULT 0")
+        await ensure_column(conn, "conversations", "pinned", "BOOLEAN NOT NULL DEFAULT 0")
+        await ensure_column(conn, "conversations", "archived", "BOOLEAN NOT NULL DEFAULT 0")
+        await ensure_column(conn, "conversations", "title_source", "VARCHAR(10) DEFAULT ''")
 
         # Goals are created by metadata for new databases. The tables below are
         # intentionally independent so existing user databases only gain data.

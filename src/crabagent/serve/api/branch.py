@@ -7,9 +7,10 @@ from pydantic import BaseModel
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from crabagent.core.database import ConversationMemoryAnchor, ConversationMemoryInjection, Message, User, get_db
+from crabagent.core.database import Message, User, get_db
 from crabagent.serve.deps import get_current_user, get_owned_conversation
 from crabagent.serve.services import conversation as conv_svc
+from crabagent.serve.services.session_copy import copy_memory_batches
 
 router = APIRouter(prefix="/sessions/{session_id}/branches", tags=["branches"])
 
@@ -125,7 +126,7 @@ async def create_branch(
         next_seq += 1
 
     await db.flush()
-    await _copy_memory_batches(db, conv.id, source_branch, new_branch, copied_users)
+    await copy_memory_batches(db, conv.id, source_branch, conv.id, new_branch, copied_users)
     conv.active_branch = new_branch
     await db.commit()
 
@@ -134,41 +135,6 @@ async def create_branch(
         "source_message_id": req.message_id,
         "copied_messages": len(source_msgs),
     }
-
-
-async def _copy_memory_batches(db, conversation_id, source_branch, new_branch, copied_users):
-    anchor_ids = list(copied_users)
-    for offset in range(0, len(anchor_ids), 500):
-        chunk = anchor_ids[offset:offset + 500]
-        anchor = ConversationMemoryAnchor
-        batches = (await db.scalars(select(anchor).where(
-            anchor.conversation_id == conversation_id, anchor.branch_id == source_branch,
-            anchor.anchor_message_id.in_(chunk),
-        ))).all()
-        for batch in batches:
-            db.add(anchor(
-                conversation_id=conversation_id, branch_id=new_branch,
-                anchor_message_id=copied_users[batch.anchor_message_id].id,
-                # Unsent prepared batches close empty in a fork; they cannot be replayed.
-                first_admission_recorded=True,
-            ))
-        admitted_ids = [batch.anchor_message_id for batch in batches if batch.first_admission_recorded]
-        if not admitted_ids:
-            continue
-        snapshot = ConversationMemoryInjection
-        rows = (await db.scalars(select(snapshot).where(
-            snapshot.conversation_id == conversation_id, snapshot.branch_id == source_branch,
-            snapshot.anchor_message_id.in_(admitted_ids), snapshot.admitted.is_(True),
-        ))).all()
-        for row in rows:
-            db.add(snapshot(
-                conversation_id=conversation_id, branch_id=new_branch,
-                anchor_message_id=copied_users[row.anchor_message_id].id,
-                memory_uid=row.memory_uid, content_revision=row.content_revision,
-                visibility_epoch=row.visibility_epoch, ordinal=row.ordinal, render_version=row.render_version,
-                snapshot_payload=row.snapshot_payload, supersedes_revision=row.supersedes_revision,
-                token_count_estimate=row.token_count_estimate, created_at=row.created_at, admitted=True,
-            ))
 
 
 @router.post("/switch")
