@@ -17,6 +17,8 @@ struct RootView: View {
     @State private var ready = false
     @State private var showBriefing = false
     @State private var prefillDraft: String?
+    /// Siri request waiting to be sent; bumped per request.
+    @State private var autoSendToken = 0
 
     enum Tab: Hashable { case today, chat, personal, settings }
 
@@ -32,7 +34,7 @@ struct RootView: View {
                 prefillReminder: todayReminder
             )
             .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
-            ChatView(tab: $tab, ready: ready) { showingConversations = true }
+            ChatView(tab: $tab, ready: ready, autoSendToken: autoSendToken) { showingConversations = true }
                 .sheet(isPresented: $showingConversations) { ConversationListView() }
                 .tabItem { Label("助手", systemImage: "bubble.left.and.bubble.right") }.tag(Tab.chat)
             personalView
@@ -68,6 +70,33 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in handleScene(phase) }
         .onChange(of: prefillDraft) { _, text in if let text { model.draft = text; prefillDraft = nil } }
         .onAppear { suggestions.onOpenSuggestion = { id in openBriefing(id: id) } }
+        .task(id: "siri-inbox") { await drainAssistantInbox() }
+    }
+
+    /// Consume whatever Siri delivered. Cold start: the intent ran before
+    /// the UI existed, so the box is already populated. Foreground: the
+    /// revision bump below wakes this loop.
+    private func drainAssistantInbox() async {
+        while true {
+            // Only take once the model/store are usable, so a cold-start
+            // request is never dropped on the floor before we can act on it.
+            if ready, AssistantInbox.pending != nil, let pending = AssistantInbox.take() {
+                await routeAssistantRequest(pending)
+            }
+            try? await _Concurrency.Task.sleep(for: .milliseconds(200))
+        }
+    }
+
+    private func routeAssistantRequest(_ pending: AssistantInbox.Pending) async {
+        // A Siri request is a new task, not a continuation of whatever
+        // conversation happened to be open.
+        guard !model.isRunning else { return }
+        _ = await model.newConversation()
+        tab = .chat
+        if let request = pending.request {
+            model.draft = request
+            autoSendToken &+= 1
+        }
     }
 
     private func bootstrapIfNeeded() async {

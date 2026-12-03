@@ -7,6 +7,9 @@ struct ChatView: View {
     @Environment(AppModel.self) private var model
     @Binding var tab: RootView.Tab
     let ready: Bool
+    /// Bumped by the owner when a Siri request should be sent as-is.
+    /// The draft is already populated; this only triggers the send.
+    var autoSendToken: Int = 0
     let onConversations: () -> Void
     @State private var turn: _Concurrency.Task<Void, Never>?
     @State private var viewModel: ChatViewModel?
@@ -92,6 +95,14 @@ struct ChatView: View {
             } message: { Text(importError ?? "") }
             .task {
                 if viewModel == nil { viewModel = ChatViewModel(model: model) }
+            }
+            .task(id: autoSendToken) {
+                // Siri handed us a sentence: send it once the model is usable.
+                guard autoSendToken > 0, ready, model.canChat, !model.isRunning else { return }
+                let text = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return }
+                try? await _Concurrency.Task.sleep(for: .milliseconds(250))
+                send()
             }
         }
     }

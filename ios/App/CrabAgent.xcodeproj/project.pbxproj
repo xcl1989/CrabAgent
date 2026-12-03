@@ -13,6 +13,7 @@
 		2BA6022032CB2F7A48F62FCF /* WorkStore in Frameworks */ = {isa = PBXBuildFile; productRef = D9430B8E84C45BB329407D27 /* WorkStore */; };
 		397DC659D0D7B8ABFAB4D4DC /* ConversationListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E571A4D33739501421BA811 /* ConversationListView.swift */; };
 		41469361A733E7763855F665 /* NotificationRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */; };
+		422D5732B69D912C7844E885 /* AssistantIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F2834A921C34009F6CB124D /* AssistantIntents.swift */; };
 		42587852CC891B57731FE350 /* AgentCore in Frameworks */ = {isa = PBXBuildFile; productRef = 4FD56BFC3DFF22FDE3413368 /* AgentCore */; };
 		4D47DE441E6F3BCA6EBE3E53 /* BriefingCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9AAFE18C4FD59663778C094 /* BriefingCard.swift */; };
 		4EDC263B94CA130B933B30AF /* catalog.json in Resources */ = {isa = PBXBuildFile; fileRef = 25641A72A422B280626AB033 /* catalog.json */; };
@@ -65,6 +66,7 @@
 		25641A72A422B280626AB033 /* catalog.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = catalog.json; sourceTree = "<group>"; };
 		273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactPanelView.swift; sourceTree = "<group>"; };
 		2E571A4D33739501421BA811 /* ConversationListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationListView.swift; sourceTree = "<group>"; };
+		3F2834A921C34009F6CB124D /* AssistantIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantIntents.swift; sourceTree = "<group>"; };
 		4B1FE25ACCED172D4504493D /* TodayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayView.swift; sourceTree = "<group>"; };
 		4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryPanelView.swift; sourceTree = "<group>"; };
 		57CEE982DCE5C7A993AF60EE /* ScreenShots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenShots.swift; sourceTree = "<group>"; };
@@ -115,6 +117,7 @@
 			children = (
 				273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */,
 				1975DA798B56D216D1D4FDB5 /* Assets.xcassets */,
+				3F2834A921C34009F6CB124D /* AssistantIntents.swift */,
 				C9AAFE18C4FD59663778C094 /* BriefingCard.swift */,
 				78B123A9C75E942523471470 /* BriefingStore.swift */,
 				DC0B33D8F37072D522BA4255 /* ChatView.swift */,
@@ -337,6 +340,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB1D667530DE61145FBAA667 /* ArtifactPanelView.swift in Sources */,
+				422D5732B69D912C7844E885 /* AssistantIntents.swift in Sources */,
 				4D47DE441E6F3BCA6EBE3E53 /* BriefingCard.swift in Sources */,
 				A80CEC56CBCC80940864D23C /* BriefingStore.swift in Sources */,
 				E2B059D6C8F80CB888A84560 /* ChatView.swift in Sources */,
