@@ -1,0 +1,75 @@
+{
+  "$schema": "crabagent/contracts/stream/tool_calls/v1",
+  "description": "Streamed tool-call fragment sequences. Each case feeds `fragments` in order into the assembler and expects `expected`. `ambiguous: true` means the platform must refuse to execute.",
+  "cases": [
+    {
+      "name": "single_call_split_arguments",
+      "fragments": [
+        {"index": 0, "id": "call_a", "name": "read_document", "arguments": "{\"document_id\":"},
+        {"index": 0, "arguments": "\"doc1\"}"}
+      ],
+      "expected": {"calls": [{"id": "call_a", "name": "read_document", "arguments": "{\"document_id\":\"doc1\"}"}], "ambiguous": false}
+    },
+    {
+      "name": "parallel_calls_interleaved",
+      "fragments": [
+        {"index": 0, "id": "call_a", "name": "read_document", "arguments": "{\"document_id\":"},
+        {"index": 1, "id": "call_b", "name": "search_document", "arguments": "{\"query\":"},
+        {"index": 0, "arguments": "\"doc1\"}"},
+        {"index": 1, "arguments": "\"发票\"}"}
+      ],
+      "expected": {"calls": [
+        {"id": "call_a", "name": "read_document", "arguments": "{\"document_id\":\"doc1\"}"},
+        {"id": "call_b", "name": "search_document", "arguments": "{\"query\":\"发票\"}"}
+      ], "ambiguous": false}
+    },
+    {
+      "name": "declaration_links_earlier_anonymous_index_fragments",
+      "fragments": [
+        {"index": 0, "arguments": "{\"document"},
+        {"index": 0, "id": "call_a", "name": "read_document", "arguments": "_id\":\"doc1\"}"}
+      ],
+      "expected": {"calls": [{"id": "call_a", "name": "read_document", "arguments": "{\"document_id\":\"doc1\"}"}], "ambiguous": false}
+    },
+    {
+      "name": "conflicting_id_same_index_is_ambiguous",
+      "fragments": [
+        {"index": 0, "id": "call_a", "name": "read_document", "arguments": "{}"},
+        {"index": 0, "id": "call_b", "name": "search_document", "arguments": "{}"}
+      ],
+      "expected": {"calls": [], "ambiguous": true}
+    },
+    {
+      "name": "anonymous_arguments_with_two_calls_is_ambiguous",
+      "fragments": [
+        {"index": 0, "id": "call_a", "name": "read_document", "arguments": "{}"},
+        {"index": 1, "id": "call_b", "name": "search_document", "arguments": "{}"},
+        {"arguments": "{\"stray\"}"}
+      ],
+      "expected": {"calls": [], "ambiguous": true}
+    },
+    {
+      "name": "anonymous_arguments_attach_to_single_call",
+      "fragments": [
+        {"index": 0, "id": "call_a", "name": "read_document", "arguments": ""},
+        {"arguments": "{\"document_id\":\"doc1\"}"}
+      ],
+      "expected": {"calls": [{"id": "call_a", "name": "read_document", "arguments": "{\"document_id\":\"doc1\"}"}], "ambiguous": false}
+    },
+    {
+      "name": "missing_name_is_incomplete_not_executed",
+      "fragments": [
+        {"index": 0, "id": "call_a", "arguments": "{\"document_id\":\"doc1\"}"}
+      ],
+      "expected": {"calls": [], "ambiguous": true}
+    },
+    {
+      "name": "unicode_arguments_split_across_fragments",
+      "fragments": [
+        {"index": 0, "id": "call_a", "name": "search_document", "arguments": "{\"query\":\"发"},
+        {"index": 0, "arguments": "票报销\"}"}
+      ],
+      "expected": {"calls": [{"id": "call_a", "name": "search_document", "arguments": "{\"query\":\"发票报销\"}"}], "ambiguous": false}
+    }
+  ]
+}

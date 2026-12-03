@@ -53,3 +53,14 @@ scripts/diag_recall_window.py
 scripts/diag_gemini_*.py
 scripts/shot_gemini_*.py
 *.db.background.lock
+ios/App/build/
+ios/App/CrabAgent.xcodeproj/xcuserdata/
+ios/App/CrabAgent.xcodeproj/project.xcworkspace/xcuserdata/
+ios/**/*.xcuserstate
+ios/Packages/*/.build/
+ios/Packages/*/.swiftpm/
+ios/App/DerivedData/
+.swiftpm/
+
+# iOS docs stay local like docs/ (design notes are not shipped)
+ios/README.md

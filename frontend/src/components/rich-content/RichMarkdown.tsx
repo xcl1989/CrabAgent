@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { markdownImageUrl } from "./markdownImageUrl";
 import remarkGfm from "remark-gfm";
@@ -6,6 +6,20 @@ import rehypeHighlight from "rehype-highlight";
 import { CodeBlock } from "../ui";
 import { ChartBlock, KpiBlock } from "./ChartBlock";
 import { MermaidDiagram } from "./MermaidDiagram";
+import { citationUrl, type WebCitations } from "./webCitations";
+import { WebCitationLink } from "./WebCitationLink";
+
+const CitationContext = createContext<WebCitations | undefined>(undefined);
+
+function MarkdownLink({ children, node: _node, ...props }: any) {
+  const citations = useContext(CitationContext);
+  if (citations && children === "source" && props.href) {
+    const url = citationUrl(props.href);
+    const citation = url && citations.get(url.href);
+    if (citation) return <WebCitationLink source={citation} />;
+  }
+  return <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>;
+}
 
 function extractText(node: any): string {
   if (node == null) return "";
@@ -34,7 +48,7 @@ function StreamingMarkdownPre({ children }: { children?: ReactNode }) {
 }
 
 const components = {
-  a({ children, ...props }: any) { return <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>; },
+  a: MarkdownLink,
   img({ node: _node, ...props }: any) { return <img {...props} loading="lazy" />; },
   pre: MarkdownPre,
 };
@@ -44,8 +58,8 @@ const streamingComponents = {
   pre: StreamingMarkdownPre,
 };
 
-export function RichMarkdown({ children, isStreaming = false }: { children: string; isStreaming?: boolean }) {
+export function RichMarkdown({ children, isStreaming = false, citations }: { children: string; isStreaming?: boolean; citations?: WebCitations }) {
   // Keep component identities stable while text deltas arrive. Recreating the
   // renderer remounts Recharts repeatedly and can trigger React 19 update loops.
-  return <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} urlTransform={(url, key) => key === "src" ? markdownImageUrl(url) : defaultUrlTransform(url)} components={isStreaming ? streamingComponents : components}>{children}</ReactMarkdown>;
+  return <CitationContext.Provider value={citations}><ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} urlTransform={(url, key) => key === "src" ? markdownImageUrl(url) : defaultUrlTransform(url)} components={isStreaming ? streamingComponents : components}>{children}</ReactMarkdown></CitationContext.Provider>;
 }

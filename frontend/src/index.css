@@ -418,6 +418,27 @@ pre code {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+.markdown-body a.web-citation {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: min(100%, 12rem);
+  padding: 2px 7px;
+  margin-inline-start: 0.22em;
+  border-radius: 999px;
+  vertical-align: 0.08em;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 0.74em;
+  line-height: 1.25;
+  text-decoration: none;
+}
+.web-citation svg { flex-shrink: 0; }
+.markdown-body a.web-citation:hover,
+.markdown-body a.web-citation:focus-visible {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
 .markdown-body img {
   max-width: 100%;
   border-radius: 8px;

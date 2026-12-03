@@ -887,7 +887,13 @@ async def _run_agent(
                     )
                     if not rejected and meta["source"] == "builtin":
                         result = attach_images_from_tool_result(result, context)
-                    preview = _preview_result(result)
+                    # Keep all search entries available to the inline citation renderer.
+                    preview_limit = (
+                        _MAX_TOOL_RESULT_CHARS
+                        if meta["source"] == "builtin" and meta["name"] == "web_search"
+                        else 2000
+                    )
+                    preview = _preview_result(result, preview_limit)
                     end_span(
                         _tool_span,
                         summary=preview[:200] if preview else "",

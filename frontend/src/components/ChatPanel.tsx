@@ -10,6 +10,7 @@ import {
 import { Modal } from "./ui";
 import ExecutionTreePanel from "./ExecutionTreePanel";
 import { MessageItem } from "./MessageItem";
+import { citationsByMessage } from "./rich-content/webCitations";
 
 interface ChatMessage {
   id: string;
@@ -287,6 +288,7 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
     // bumps this counter to trigger re-renders during streaming.
     void liveTick;
 
+    const citations = useMemo(() => citationsByMessage(messages), [messages]);
     const grouped = useMemo(() => {
       const result: (ChatMessage | ChatMessage[])[] = [];
       const consumedToolResults = new Set<string>();
@@ -356,6 +358,7 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
             <VisibleMessage key={key} item={item} sessionId={sessionId} onVisibleImage={onVisibleImage}>
             <MessageItem
               item={item}
+              citations={Array.isArray(item) ? undefined : citations.get(item.id)}
               sessionId={sessionId}
               replaying={replaying}
               activeSubAgentId={resolvedSubAgentId}

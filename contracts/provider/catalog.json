@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "providers": [
+    {
+      "type": "anthropic",
+      "display_name": "Anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "variants": [],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "not_verified"
+    },
+    {
+      "type": "bailian",
+      "display_name": "阿里百炼",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "variants": [],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "not_verified"
+    },
+    {
+      "type": "chatgpt",
+      "display_name": "ChatGPT 订阅 (Plus/Pro)",
+      "base_url": "",
+      "variants": [],
+      "auth_type": "oauth",
+      "billing": "subscription",
+      "ios_status": "not_verified"
+    },
+    {
+      "type": "deepseek",
+      "display_name": "DeepSeek",
+      "base_url": "https://api.deepseek.com/v1",
+      "variants": [],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "supported"
+    },
+    {
+      "type": "kimi",
+      "display_name": "Kimi (Moonshot AI)",
+      "base_url": "https://api.moonshot.cn/v1",
+      "variants": [
+        {
+          "id": "standard",
+          "display_name": "Moonshot 开放平台",
+          "base_url": "https://api.moonshot.cn/v1"
+        }
+      ],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "not_verified"
+    },
+    {
+      "type": "minimax",
+      "display_name": "MiniMax",
+      "base_url": "https://api.minimax.chat/v1",
+      "variants": [
+        {
+          "id": "cn",
+          "display_name": "国内版",
+          "base_url": "https://api.minimax.chat/v1"
+        },
+        {
+          "id": "intl",
+          "display_name": "国际版",
+          "base_url": "https://api.minimaxi.com/v1"
+        }
+      ],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "not_verified"
+    },
+    {
+      "type": "openai",
+      "display_name": "OpenAI",
+      "base_url": "https://api.openai.com/v1",
+      "variants": [],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "gateway_required"
+    },
+    {
+      "type": "opencode-go",
+      "display_name": "OpenCode Go",
+      "base_url": "https://opencode.ai/zen/go/v1",
+      "variants": [],
+      "auth_type": "api_key",
+      "billing": "subscription",
+      "ios_status": "supported"
+    },
+    {
+      "type": "stepfun",
+      "display_name": "阶跃星辰 StepFun",
+      "base_url": "https://api.stepfun.com/v1",
+      "variants": [
+        {
+          "id": "cn",
+          "display_name": "国内版",
+          "base_url": "https://api.stepfun.com/v1"
+        },
+        {
+          "id": "global",
+          "display_name": "国际版",
+          "base_url": "https://api.stepfun.ai/v1"
+        },
+        {
+          "id": "plan_cn",
+          "display_name": "Step Plan 订阅 (国内)",
+          "base_url": "https://api.stepfun.com/step_plan/v1"
+        },
+        {
+          "id": "plan_global",
+          "display_name": "Step Plan 订阅 (国际)",
+          "base_url": "https://api.stepfun.ai/step_plan/v1"
+        }
+      ],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "not_verified"
+    },
+    {
+      "type": "volcengine",
+      "display_name": "火山引擎",
+      "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+      "variants": [],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "not_verified"
+    },
+    {
+      "type": "zhipu",
+      "display_name": "智谱 GLM",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "variants": [
+        {
+          "id": "standard",
+          "display_name": "标准版",
+          "base_url": "https://open.bigmodel.cn/api/paas/v4"
+        }
+      ],
+      "auth_type": "api_key",
+      "billing": "usage",
+      "ios_status": "supported"
+    }
+  ]
+}

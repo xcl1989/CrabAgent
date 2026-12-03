@@ -1,0 +1,339 @@
+import Foundation
+import ProviderKit
+import WorkStore
+
+/// What the UI needs to show an L2 approval dialog (design §7): the
+/// action as the model phrased it, a safe preview and the digest the
+/// decision is bound to.
+public struct PendingApproval: Sendable, Equatable {
+    public let requestID: String
+    public let taskID: String
+    public let runID: String
+    public let executionID: String
+    public let toolName: String
+    /// Human-readable summary (format + first line of content for
+    /// artifacts; never the full payload).
+    public let summary: String
+    public let argumentsDigest: String
+    public let expiresAt: Date
+}
+
+/// Decision point for L2 actions. The coordinator calls `decide` *after*
+/// the model's stream has finished (no HTTP request is held open) and
+/// before the tool executes. The UI presents the request and returns the
+/// user's answer; tests script it.
+public protocol ApprovalGate: Sendable {
+    func decide(_ request: PendingApproval) async -> Bool
+}
+
+/// Default gate when the UI did not install one: refuse. A write tool
+/// must never run just because nobody was watching.
+public struct RefusingApprovalGate: ApprovalGate {
+    public init() {}
+    public func decide(_ request: PendingApproval) async -> Bool { false }
+}
+
+/// Orchestrates model turns against the store and the tool registry.
+///
+/// Loop (design §4.1): request → assemble → only on a protocol terminal
+/// frame persist prepared calls → claim each → execute → commit receipt →
+/// feed results back as tool messages → next turn, until the model replies
+/// with text only or the budget is exhausted. Every step is resumable from
+/// the last committed checkpoint.
+public actor RunCoordinator {
+    public struct Budget: Sendable, Equatable {
+        public var maxModelTurns: Int = 8
+        public var maxToolCalls: Int = 12
+        public init(maxModelTurns: Int = 8, maxToolCalls: Int = 12) {
+            self.maxModelTurns = maxModelTurns
+            self.maxToolCalls = maxToolCalls
+        }
+    }
+
+    public enum Step: Sendable, Equatable {
+        case textDelta(String)
+        case reasoningDelta(String)
+        case toolStarted(executionID: String, name: String)
+        case toolFinished(executionID: String, ok: Bool)
+        case turnCompleted
+        /// Emitted right before the coordinator blocks on the approval
+        /// gate so the UI can show the dialog (it also receives the
+        /// request through the gate itself).
+        case approvalRequested(PendingApproval)
+    }
+
+    public enum Outcome: Sendable, Equatable {
+        case completed(text: String)
+        case interrupted(reason: String)
+        case failed(ProviderError)
+    }
+
+    public struct Message: Sendable, Equatable {
+        public enum Role: String, Sendable { case system, user, assistant, tool }
+        public let role: Role
+        public let content: String
+        public let toolCalls: [ToolCallAssembler.AssembledCall]
+        public let toolCallID: String?
+        public let name: String?
+
+        public init(role: Role, content: String, toolCalls: [ToolCallAssembler.AssembledCall] = [], toolCallID: String? = nil, name: String? = nil) {
+            self.role = role
+            self.content = content
+            self.toolCalls = toolCalls
+            self.toolCallID = toolCallID
+            self.name = name
+        }
+
+        public static func system(_ text: String) -> Message { Message(role: .system, content: text) }
+        public static func user(_ text: String) -> Message { Message(role: .user, content: text) }
+        public static func assistant(_ text: String, calls: [ToolCallAssembler.AssembledCall] = []) -> Message {
+            Message(role: .assistant, content: text, toolCalls: calls)
+        }
+        public static func tool(id: String, name: String, content: String) -> Message {
+            Message(role: .tool, content: content, toolCallID: id, name: name)
+        }
+    }
+
+    private let store: any WorkStoreProtocol
+    private let transport: any RunCoordinatorTransport
+    private let tools: ToolRegistry
+    private let budget: Budget
+    private let approvals: any ApprovalGate
+    private let now: @Sendable () -> Date
+
+    public init(
+        store: any WorkStoreProtocol, transport: any RunCoordinatorTransport,
+        tools: ToolRegistry = ToolRegistry(), budget: Budget = Budget(),
+        approvals: (any ApprovalGate)? = nil, now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.store = store
+        self.transport = transport
+        self.tools = tools
+        self.budget = budget
+        self.approvals = approvals ?? RefusingApprovalGate()
+        self.now = now
+    }
+
+    /// Runs the loop for `runID` starting from `history`. Emits steps as
+    /// they happen; returns the terminal outcome.
+    public func run(
+        runID: String, history: [Message], systemPrompt: String, taskID: String? = nil,
+        onStep: @Sendable @escaping (Step) -> Void = { _ in }
+    ) async -> Outcome {
+        var messages = history
+        var turnIndex = 0
+        var toolCallsUsed = 0
+
+        while turnIndex < budget.maxModelTurns {
+            guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
+            turnIndex += 1
+            let turnID = "turn\(turnIndex)"
+            let wire = wireMessages(systemPrompt: systemPrompt, history: messages)
+            let request = RunCoordinatorTurnRequest(runID: runID, turnID: turnID, messages: wire, tools: tools.wireSchemas())
+
+            var assembler = ToolCallAssembler()
+            var text = ""
+            var finishReason: String?
+            var failure: ProviderError?
+
+            do {
+                for try await event in transport.stream(request: request) {
+                    switch event {
+                    case .textDelta(let s):
+                        text += s
+                        onStep(.textDelta(s))
+                    case .reasoningDelta(let s):
+                        onStep(.reasoningDelta(s))
+                    case .toolCallDelta(let fragment):
+                        assembler.add(fragment)
+                    case .usage:
+                        break
+                    case .turnFinished(let reason):
+                        finishReason = reason
+                    case .turnError(let error):
+                        failure = error
+                    }
+                    if failure != nil { break }
+                }
+            } catch {
+                return .failed(ProviderError(category: .network, hint: error.localizedDescription))
+            }
+            guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
+            if let failure { return .failed(failure) }
+            guard finishReason != nil else {
+                return .interrupted(reason: "stream ended before a completion frame")
+            }
+
+            let assembled = assembler.finish()
+            if assembled.ambiguous {
+                return .interrupted(reason: "ambiguous tool-call fragments")
+            }
+
+            if assembled.calls.isEmpty {
+                messages.append(.assistant(text))
+                onStep(.turnCompleted)
+                return .completed(text: text)
+            }
+
+            // Persist complete, schema-valid calls before anything executes.
+            let invalid = assembled.calls.filter { tools.validate(name: $0.name, argumentsJSON: $0.argumentsJSON) != nil }
+            guard invalid.isEmpty else {
+                return .interrupted(reason: "tool call failed schema validation")
+            }
+
+            // L2 gate (design §7): for every call that needs approval, park
+            // the task on a user decision and ask. The model stream is
+            // already finished; nothing is held open while we wait. A
+            // declined call is prepared *without* an approval binding so
+            // it can be committed as a refusal rather than claimed.
+            var approvalByCall: [String: String] = [:]
+            // L2 needs an owning task; without one nothing can be approved.
+            let gatedCalls = assembled.calls.filter { tools.requiresApproval(name: $0.name) }
+            let ownerTaskID = taskID ?? ""
+            if !gatedCalls.isEmpty, ownerTaskID.isEmpty {
+                return .interrupted(reason: "approval requested but the run has no task")
+            }
+            for call in gatedCalls {
+                let digest = (try? Digest.digestArguments(jsonString: call.argumentsJSON)) ?? ""
+                let executionID = "\(runID)/\(turnID)/\(call.id)"
+                let request = TaskRequest(
+                    id: "apr-\(UUID().uuidString.lowercased())", taskID: ownerTaskID, runID: runID, kind: .approval,
+                    actionDigest: digest, summary: Self.approvalSummary(for: call),
+                    expiresAt: now().addingTimeInterval(600)
+                )
+                let pending = PendingApproval(
+                    requestID: request.id, taskID: ownerTaskID, runID: runID, executionID: executionID,
+                    toolName: call.name, summary: request.summary, argumentsDigest: digest, expiresAt: request.expiresAt
+                )
+                guard (try? await store.commit(TaskMutations.requestUser(request, now: now()))) != nil else {
+                    return .interrupted(reason: "could not persist approval request")
+                }
+                onStep(.approvalRequested(pending))
+                let approved = await approvals.decide(pending)
+                let decision = try? await store.commit(TaskMutations.decide(
+                    requestID: request.id, approve: approved && !_Concurrency.Task.isCancelled, now: now()
+                ))
+                guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
+                if decision?.decision == true { approvalByCall[call.id] = request.id }
+            }
+
+            do {
+                _ = try await store.commit(InvocationMutations.prepare(runID: runID, turnID: turnID, calls: assembled.calls.map {
+                    PreparedCall(callID: $0.id, name: $0.name, argumentsJSON: $0.argumentsJSON, approvalID: approvalByCall[$0.id])
+                }))
+            } catch {
+                return .interrupted(reason: "could not persist tool calls")
+            }
+
+            messages.append(.assistant(text, calls: assembled.calls))
+
+            for call in assembled.calls {
+                guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
+                guard toolCallsUsed < budget.maxToolCalls else {
+                    return .interrupted(reason: "tool call budget exhausted")
+                }
+                toolCallsUsed += 1
+                let digest = (try? Digest.digestArguments(jsonString: call.argumentsJSON)) ?? ""
+                let executionID = "\(runID)/\(turnID)/\(call.id)"
+                let receipt: ToolReceipt
+                if tools.requiresApproval(name: call.name), approvalByCall[call.id] == nil {
+                    // Declined (or expired). Commit a refusal receipt so
+                    // the model learns the user said no; never execute.
+                    let refusal = ToolReceipt(ok: false, output: "", error: "用户拒绝了这次操作。不要重试同一个写入；可以解释你需要做什么，或询问用户是否更改内容。")
+                    onStep(.toolStarted(executionID: executionID, name: call.name))
+                    _ = try? await store.commit(InvocationMutations.commit(
+                        executionID: executionID, receipt: refusal, artifacts: [], checks: [], now: now()
+                    ))
+                    onStep(.toolFinished(executionID: executionID, ok: false))
+                    messages.append(.tool(id: call.id, name: call.name, content: encode(refusal)))
+                    continue
+                }
+                do {
+                    let claim = try await store.commit(InvocationMutations.claim(executionID: executionID, expectedDigest: digest, resourceBinding: nil, now: Date()))
+                    switch claim {
+                    case .replay(let json):
+                        receipt = decode(json) ?? ToolReceipt(ok: true, output: json)
+                    case .claimed(let invocation):
+                        guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
+                        onStep(.toolStarted(executionID: executionID, name: invocation.name))
+                        let raw = await tools.execute(name: invocation.name, argumentsJSON: invocation.argumentsJSON)
+                        // Stamp the execution id onto any artifact the tool
+                        // produced so the record ties back to this call.
+                        let stamped = raw.artifacts.map { a in
+                            Artifact(
+                                id: a.id, taskID: a.taskID, executionID: executionID, relativePath: a.relativePath,
+                                contentDigest: a.contentDigest, format: a.format, version: a.version, byteCount: a.byteCount
+                            )
+                        }
+                        receipt = ToolReceipt(ok: raw.ok, output: raw.output, error: raw.error, artifacts: stamped)
+                        _ = try? await store.commit(InvocationMutations.commit(
+                            executionID: executionID, receipt: receipt, artifacts: receipt.artifacts, checks: [], now: Date()
+                        ))
+                        onStep(.toolFinished(executionID: executionID, ok: receipt.ok))
+                    }
+                } catch {
+                    receipt = ToolReceipt(ok: false, output: "", error: "claim refused: \(error)")
+                }
+                messages.append(.tool(id: call.id, name: call.name, content: encode(receipt)))
+            }
+        }
+        return .interrupted(reason: "model turn budget exhausted")
+    }
+
+    /// One-line summary for the approval dialog: the action plus a safe
+    /// preview. Never includes the full payload.
+    static func approvalSummary(for call: ToolCallAssembler.AssembledCall) -> String {
+        guard let data = call.argumentsJSON.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return call.name
+        }
+        if call.name == "create_reminder" {
+            return ReminderDraft.parse(title: dict["title"] as? String, due: dict["due_at"] as? String)?.summary ?? "提醒时间无效，请重新选择。"
+        }
+        if call.name == "create_artifact" {
+            let format = (dict["format"] as? String)?.uppercased() ?? "?"
+            let filename = (dict["filename"] as? String) ?? "untitled"
+            let content = dict["content"] as? String ?? ""
+            let firstLine = content.split(separator: "\n").first.map(String.init) ?? ""
+            let preview = firstLine.count > 60 ? String(firstLine.prefix(60)) + "…" : firstLine
+            return "写入 \(filename).\(format.lowercased())（\(format)，\(content.count) 字）\n\(preview)"
+        }
+        return call.name
+    }
+
+    private func wireMessages(systemPrompt: String, history: [Message]) -> [JSONValue] {
+        var out: [JSONValue] = []
+        if !systemPrompt.isEmpty { out.append(wire(.system(systemPrompt))) }
+        for m in history { out.append(wire(m)) }
+        return out
+    }
+
+    private func wire(_ m: Message) -> JSONValue {
+        var dict: [String: JSONValue] = ["role": .string(m.role.rawValue), "content": .string(m.content)]
+        if !m.toolCalls.isEmpty {
+            dict["tool_calls"] = .array(m.toolCalls.map { call in
+                .object([
+                    "id": .string(call.id),
+                    "type": .string("function"),
+                    "function": .object(["name": .string(call.name), "arguments": .string(call.argumentsJSON)]),
+                ])
+            })
+        }
+        if let id = m.toolCallID {
+            dict["tool_call_id"] = .string(id)
+        }
+        if let name = m.name {
+            dict["name"] = .string(name)
+        }
+        return .object(dict)
+    }
+
+    private func encode(_ receipt: ToolReceipt) -> String {
+        guard let data = try? JSONEncoder.tool.encode(receipt) else { return "{\"ok\":false}" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func decode(_ json: String) -> ToolReceipt? {
+        try? JSONDecoder().decode(ToolReceipt.self, from: Data(json.utf8))
+    }
+}

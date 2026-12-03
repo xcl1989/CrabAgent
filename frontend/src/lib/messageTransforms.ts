@@ -144,6 +144,7 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
       role: "tool_result",
       tool_call_id: callId || undefined,
       content: (event.data.result as string) || "",
+      tool_name: event.data.name as string | undefined,
       source: (event.data.source as "builtin" | "mcp") || "builtin",
       server_name: (event.data.server_name as string) || undefined,
     });
@@ -639,6 +640,7 @@ export function dbMessagesToChat(msgs: Message[]): ChatMessage[] {
         role: "tool_result",
         tool_call_id: m.tool_call_id || undefined,
         content: toolContent,
+        tool_name: m.name,
       };
       const validToolImages = toolImages?.filter(Boolean);
       if (validToolImages?.length) toolResultMsg.images = validToolImages;

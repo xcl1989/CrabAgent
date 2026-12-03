@@ -1,0 +1,257 @@
+import AgentCore
+import SwiftUI
+import UIKit
+import WorkStore
+
+struct TodayView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(SystemSchedule.self) private var schedule
+    let onChat: () -> Void
+    let onContinue: (String) -> Void
+    let onMemories: () -> Void
+    let onSettings: () -> Void
+    @State private var addReminder = false
+    @State private var pending = 0
+    @State private var notice: String?
+    @State private var workError = false
+
+    private var followUps: [Conversation] { model.activeConversations.filter { $0.followUp == true } }
+    private var recent: [Conversation] {
+        Array(model.activeConversations.filter {
+            $0.followUp != true && ($0.lastMessageSeq > 0 || !$0.documentIDs.isEmpty)
+        }.prefix(3))
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(schedule.day.formatted(.dateTime.month().day().weekday(.wide).locale(Locale(identifier: "zh_CN"))))
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                        Text("今天").font(.system(.largeTitle, design: .serif, weight: .bold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text("看看安排，接着做手头的事。").foregroundStyle(.secondary)
+                    }
+                    scheduleCard
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) { shortcuts }
+                        VStack(spacing: 10) { shortcuts }
+                    }
+                    if let notice {
+                        Label(notice, systemImage: "checkmark.circle.fill")
+                            .font(.subheadline).foregroundStyle(.teal)
+                            .accessibilityIdentifier("reminder-saved")
+                    }
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("继续处理").font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                        if followUps.isEmpty && recent.isEmpty {
+                            Text("把需要接着做的对话标记为跟进，就能在这里找到。")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        ForEach(followUps) { item in workRow(item, marked: true) }
+                        if !recent.isEmpty {
+                            if !followUps.isEmpty { Text("最近处理").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
+                            ForEach(recent) { item in workRow(item, marked: false) }
+                        }
+                    }
+                    if pending > 0 {
+                        Button(action: onMemories) {
+                            Label("\(pending) 条记忆待确认", systemImage: "checkmark.bubble")
+                                .frame(minHeight: 44)
+                        }
+                    }
+                }
+                .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 24)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+            }
+            .background {
+                LinearGradient(colors: [.teal.opacity(0.11), Color(uiColor: .systemGroupedBackground)],
+                               startPoint: .topLeading, endPoint: .center).ignoresSafeArea()
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .refreshable { schedule.refresh(); await refreshInbox() }
+            .task(id: model.memoryRevision) { await refreshInbox() }
+            .alert("没有更新跟进状态", isPresented: $workError) { Button("好", role: .cancel) {} }
+            .sheet(isPresented: $addReminder) {
+                ReminderEditor { draft in
+                    notice = "已添加提醒：\(draft.title)"
+                    addReminder = false
+                }
+            }
+        }
+    }
+
+    private func workRow(_ item: Conversation, marked: Bool) -> some View {
+        HStack(spacing: 12) {
+            Button { onContinue(item.id) } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: marked ? "flag.fill" : "arrow.turn.down.right").foregroundStyle(.teal)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        Text(item.lastActiveAt, style: .relative).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !marked { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(model.isRunning && item.id != model.activeConversationID)
+            if marked {
+                Button {
+                    _Concurrency.Task {
+                        if !(await model.setFollowUp(item.id, marked: false)) { workError = true }
+                    }
+                } label: {
+                    Image(systemName: "checkmark.circle").font(.title3).frame(width: 44, height: 44)
+                }.accessibilityLabel("完成跟进：\(item.title)")
+            }
+        }
+    }
+
+    private var shortcuts: some View {
+        Group {
+            shortcut("记个提醒", icon: "bell.badge", action: { notice = nil; addReminder = true })
+            shortcut("交给助手", icon: "bubble.left", action: onChat)
+        }
+    }
+
+    private func shortcut(_ title: LocalizedStringKey, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .padding(.horizontal, 12)
+                .foregroundStyle(.primary)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        }.buttonStyle(.plain).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var scheduleCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("今日日程", systemImage: "calendar").font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                if schedule.state == .ready {
+                    Button("管理", action: onSettings).font(.subheadline)
+                        .frame(minHeight: 44).accessibilityLabel("管理日历显示")
+                }
+            }
+            switch schedule.state {
+            case .unconnected:
+                Text("连接后可以直接看今天的安排。日历内容只在本机显示，不发给 AI。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Button(schedule.requestingCalendar ? "正在连接…" : "连接日历") {
+                    _Concurrency.Task { await schedule.connectCalendar() }
+                }.buttonStyle(.borderedProminent).tint(.teal).disabled(schedule.requestingCalendar)
+            case .blocked:
+                Text("没有日历读取权限。仍然可以记提醒或继续工作。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Button("打开系统设置") { openAppSettings() }.buttonStyle(.bordered)
+            case .ready:
+                if schedule.busy.isEmpty && schedule.entries.isEmpty {
+                    Text(schedule.mode == .basic ? "今天没有忙碌时段。" : "今天没有日程。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                ForEach(schedule.busy.prefix(4), id: \.start) { slot in
+                    Label("\(timeRange(start: slot.start, end: slot.end)) · 忙碌", systemImage: "clock")
+                        .font(.subheadline)
+                }
+                ForEach(schedule.entries.prefix(4)) { event in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(event.title).font(.subheadline.weight(.semibold))
+                        Text(event.isAllDay ? "全天" : timeRange(start: event.start, end: event.end))
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let location = event.location, !location.isEmpty {
+                            Text(location).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if !event.attendees.isEmpty {
+                            Text(event.attendees.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.privacySensitive()
+                }
+                let hidden = max(schedule.busy.count, schedule.entries.count) - 4
+                if hidden > 0 {
+                    Text("另有 \(hidden) 项，请在系统日历查看。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    private func timeRange(start: Date, end: Date) -> String {
+        let format = Date.FormatStyle().hour().minute()
+        let day = Calendar.current.dateInterval(of: .day, for: schedule.day)
+        let startText = day.map { start < $0.start } == true ? "00:00" : start.formatted(format)
+        let endText = day.map { end >= $0.end } == true ? "当日结束" : end.formatted(format)
+        return "\(startText)–\(endText)"
+    }
+
+    private func refreshInbox() async {
+        pending = await model.memories.all().filter { $0.confidence == .pending && !$0.archived }.count
+    }
+}
+
+struct ReminderEditor: View {
+    @Environment(SystemSchedule.self) private var schedule
+    @Environment(\.dismiss) private var dismiss
+    let onSaved: (ReminderDraft) -> Void
+    @State private var title = ""
+    @State private var due = Date.now.addingTimeInterval(3600)
+    @State private var saving = false
+    @State private var errorMessage: String?
+    @State private var needsSettings = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("提醒我做什么", text: $title).accessibilityIdentifier("reminder-title")
+                    DatePicker("提醒时间", selection: $due, in: Date.now..., displayedComponents: [.date, .hourAndMinute])
+                } footer: {
+                    Text("保存到 iPhone「提醒事项」，由系统提醒。不需要配置 AI。")
+                }
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage).foregroundStyle(.red)
+                        if needsSettings { Button("打开系统设置") { openAppSettings() } }
+                    }
+                }
+            }
+            .navigationTitle("记个提醒").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "正在保存…" : "保存") { save() }
+                        .disabled(saving || ReminderDraft(title: title, due: due) == nil)
+                        .accessibilityIdentifier("save-reminder")
+                }
+            }
+        }.interactiveDismissDisabled(saving)
+    }
+
+    private func save() {
+        guard !saving, let draft = ReminderDraft(title: title, due: due) else { return }
+        saving = true
+        errorMessage = nil
+        needsSettings = false
+        _Concurrency.Task {
+            defer { saving = false }
+            do { try await schedule.addReminderFromUI(draft); onSaved(draft) }
+            catch {
+                errorMessage = error.localizedDescription
+                if let failure = error as? SystemSchedule.Failure, case .reminderPermission = failure {
+                    needsSettings = true
+                }
+            }
+        }
+    }
+}
+
+@MainActor func openAppSettings() {
+    guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+    UIApplication.shared.open(url)
+}

@@ -223,3 +223,18 @@ def _async_return(value):
         return value
 
     return inner
+
+
+def test_search_results_preview_keeps_every_entry():
+    """The SSE preview must carry all search entries so the UI can verify citations."""
+    from crabagent.core.agent.loop import _preview_result
+
+    results = [
+        {"title": f"Entry {i}", "url": f"https://example.com/{i}", "snippet": "x" * 200}
+        for i in range(10)
+    ]
+    text = web_module._format_results("q", results, 10)
+
+    # The default 2000-char preview drops the tail of the list.
+    assert "https://example.com/9" not in _preview_result(text)
+    assert "https://example.com/9" in _preview_result(text, 20_000)

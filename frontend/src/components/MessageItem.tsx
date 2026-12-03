@@ -36,6 +36,7 @@ import {
   PackageOpen,
 } from "lucide-react";
 import { RichMarkdown } from "./rich-content/RichMarkdown";
+import type { WebCitations } from "./rich-content/webCitations";
 import ToolResultRender from "./ToolResultRender";
 import { markResultViewed, openTaskArtifact } from "../api/tasks";
 import { SubAgentCard } from "./SubAgentCard";
@@ -875,14 +876,16 @@ const UserMessageItem = memo(function UserMessageItem({
  *  skipped by React's reconciler. */
 const AssistantMessageItem = memo(function AssistantMessageItem({
   msg,
+  citations,
 }: {
   msg: ChatMessage;
+  citations?: WebCitations;
 }) {
   return (
     <div className="mb-4 group/msg relative flex justify-start">
       <div className="max-w-[min(720px,85%)] flex-1">
         <div className="markdown-body">
-          <RichMarkdown isStreaming={msg.isStreaming}>{msg.content || ""}</RichMarkdown>
+          <RichMarkdown isStreaming={msg.isStreaming} citations={citations}>{msg.content || ""}</RichMarkdown>
         </div>
       </div>
     </div>
@@ -1042,6 +1045,7 @@ function UserInputOptions({
 
 export interface MessageItemProps extends MessageCallbacks {
   item: ChatMessage | [ChatMessage, ChatMessage] | ChatMessage[];
+  citations?: WebCitations;
   sessionId?: string | null;
   replaying?: boolean;
   activeSubAgentId?: string | null;
@@ -1063,6 +1067,7 @@ export interface MessageItemProps extends MessageCallbacks {
  */
 function MessageItemBase({
   item,
+  citations,
   sessionId,
   replaying,
   activeSubAgentId,
@@ -1194,7 +1199,7 @@ function MessageItemBase({
 
     default:
       // assistant or unknown text role
-      return <AssistantMessageItem msg={msg} />;
+      return <AssistantMessageItem msg={msg} citations={citations} />;
   }
 }
 

@@ -8,6 +8,26 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.19.8] — iOS 个人助理（今天 / 提醒）、网页引用（2026-12-03）
+
+### 新增
+
+- **CrabAgent iOS——iPhone 上的个人助理 App（`ios/` 首次公开源码）。** 独立的 Swift/SwiftUI 应用：Agent 循环、工具注册、任务/运行/审批状态机和 SQLite 持久化都在手机上运行，模型走与桌面相同的 Provider 目录（API Key 或订阅，不依赖 Mac）。默认首屏是**今天**：当日日历（两档本机隐私模式——仅忙碌时段，或在本机显示标题/地点/参会人并标记隐私敏感）、一键**系统提醒**（EventKit，无需模型即可用）、**继续处理**（标记为跟进的对话，点勾即可完成）。**助手**是需要自然语言时的入口：起点按钮只填草稿、绝不自动发送；个人记忆（画像 / 进行中 / 经历 / 偏好，带待确认收件箱）、带版本与分享导出的成果、多会话列表、PDF/TXT/MD/CSV/JSON 导入，以及真正可用的停止按钮。模型只能调用 `list/read/search_document`（仅当前会话）和 `create_artifact` / `create_reminder`，后两者都要经过 L2 审批弹窗；它看不到日历、提醒、文件路径或其他 App。`contracts/stream/tool_calls.json` 由 Python 与 Swift 两端的工具调用拼接器共同消费，`contracts/provider/catalog.json` 由 `scripts/export_provider_catalog.py` 从 `PROVIDER_CATALOG` 导出（`--check` 接入 CI）。CI：`.github/workflows/ios.yml`（Swift 包测试、契约一致性、模拟器构建）。
+- **对话中的网页引用。** `web_search` 结果不再被 SSE 工具预览截断，前端据此核对模型写下的每个 `[source](url)` 是否真的来自搜索结果；引用渲染为带来源标题与摘要的独特链接，URL 不在结果里的引用不会被装饰成引用。系统提示词加入引用规则。
+- `scripts/export_provider_catalog.py`——把桌面 `PROVIDER_CATALOG` 导出为 iOS 契约文件，带显式的 iOS 准入/计费策略；桌面目录变更而未重导出时 `--check` 让 CI 失败。
+
+### 变更
+
+- iOS `MemoryStore` 改为原子写入受保护的 `memories.json`（此前仅存内存，重启即丢，而提炼游标照常推进，导致记忆永远不会被重新提炼）。写入失败时不推进游标。
+- iOS 个人上下文只注入到当前请求，不再写入持久化对话历史；回放旧历史时剥离旧格式的注入块。
+- iOS `create_reminder` 必须经过明确审批，弹窗显示标题与本机时间；模型路径永远不会触发系统权限申请（改为返回可解释的错误）。
+
+### 已知问题
+
+- `tests/test_background_group.py::test_validation_and_cancel` 不稳定（后台任务组测试里取消与启动的竞争；在未改动的检出上时过时不过）。本版本未处理。
+
+---
+
 ## [0.19.7] — 会话菜单：重命名 / 置顶 / 归档 / 复制（2026-12-02）
 
 ### 新增

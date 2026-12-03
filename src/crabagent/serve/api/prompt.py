@@ -462,6 +462,13 @@ async def _start_prompt(session_id, req, request, user, db, *, automatic=False):
     context.system_prompt += (
         """
 
+## Web citations
+When using facts from web_search or web_scrape, put a citation immediately after the claim
+or paragraph it supports: [source](<https://example.com/article>). Use the literal label
+"source" and copy the exact URL from the tool result. Do not cite unused results, invent
+URLs, or use a search results page in place of the page that supports the claim. Keep
+ordinary links in ordinary Markdown.
+
 ## Rich response visualizations
 When a visualization would improve the answer, use a fenced Markdown code block only.
 - Use ```mermaid for flowcharts, sequence diagrams, state diagrams, ER diagrams,

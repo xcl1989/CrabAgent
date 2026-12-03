@@ -1,0 +1,221 @@
+import Foundation
+
+// MARK: - Conversation mutations
+//
+// Invariants (roadmap §2.2):
+//   1. Message `seq` values are assigned by the store, never by the caller,
+//      and are strictly increasing per conversation.
+//   2. Appending to an archived conversation un-archives it (the user chose
+//      to continue it); the UI may still hide it until the list refreshes.
+//   3. A conversation that owns a task with an active run cannot be deleted.
+//   4. Deleting a conversation removes its transcript and document
+//      bindings in the same transaction; artifact *files* are the caller's
+//      responsibility because the store never touches the file system.
+
+public enum ConversationMutations {
+    public static let titleMaxLength = 40
+
+    /// Create a conversation. Returns the stored row.
+    public static func create(title: String, now: Date) -> WorkMutation<Conversation> {
+        WorkMutation(type: "conversation.created") { state in
+            let trimmed = Self.normalizeTitle(title) ?? "新对话"
+            let conversation = Conversation(title: trimmed, lastActiveAt: now, createdAt: now)
+            state.conversations[conversation.id] = conversation
+            return conversation
+        }
+    }
+
+    /// Create a conversation with a caller-chosen id (migration / tests).
+    /// Throws if the id is already taken.
+    public static func create(id: String, title: String, now: Date) -> WorkMutation<Conversation> {
+        WorkMutation(type: "conversation.created") { state in
+            guard state.conversations[id] == nil else {
+                throw WorkStoreError.invalidTransition("conversation exists")
+            }
+            let trimmed = Self.normalizeTitle(title) ?? "新对话"
+            let conversation = Conversation(id: id, title: trimmed, lastActiveAt: now, createdAt: now)
+            state.conversations[id] = conversation
+            return conversation
+        }
+    }
+
+    /// Append a batch of messages (one user turn plus whatever the loop
+    /// produced). Sequence numbers are assigned here. Returns the stored
+    /// messages in order.
+    public static func append(
+        conversationID: String, messages: [ConversationMessage], now: Date
+    ) -> WorkMutation<[ConversationMessage]> {
+        WorkMutation(type: "conversation.messages_appended") { state in
+            guard var conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            guard !messages.isEmpty else { return [] }
+            var seq = state.messageSeq[conversationID] ?? 0
+            var stored: [ConversationMessage] = []
+            stored.reserveCapacity(messages.count)
+            for message in messages {
+                seq &+= 1
+                stored.append(ConversationMessage(
+                    conversationID: conversationID, seq: seq, role: message.role,
+                    content: message.content, toolCallIDs: message.toolCallIDs,
+                    toolCallID: message.toolCallID, toolName: message.toolName,
+                    createdAt: message.createdAt
+                ))
+            }
+            state.messageSeq[conversationID] = seq
+            state.messages[conversationID, default: []].append(contentsOf: stored)
+            conversation.lastMessageSeq = seq
+            conversation.lastActiveAt = now
+            if conversation.archived { conversation.archived = false }
+            state.conversations[conversationID] = conversation
+            return stored
+        }
+    }
+
+    public static func rename(conversationID: String, title: String) -> WorkMutation<Conversation> {
+        WorkMutation(type: "conversation.renamed") { state in
+            guard var conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            conversation.title = Self.normalizeTitle(title) ?? conversation.title
+            state.conversations[conversationID] = conversation
+            return conversation
+        }
+    }
+
+    public static func setFollowUp(conversationID: String, marked: Bool) -> WorkMutation<Conversation> {
+        WorkMutation(type: "conversation.follow_up_changed") { state in
+            guard var conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            guard !conversation.archived else { throw WorkStoreError.invalidTransition("conversation archived") }
+            conversation.followUp = marked
+            state.conversations[conversationID] = conversation
+            return conversation
+        }
+    }
+
+    public static func setArchived(conversationID: String, archived: Bool) -> WorkMutation<Conversation> {
+        WorkMutation(type: "conversation.archived") { state in
+            guard var conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            conversation.archived = archived
+            if archived { conversation.followUp = false }
+            state.conversations[conversationID] = conversation
+            return conversation
+        }
+    }
+
+    /// Record an imported document and bind it to a conversation.
+    /// Idempotent on document id. The document's own `conversationID` is
+    /// the binding, so one record can never leak into another
+    /// conversation's tool scope.
+    public static func attachDocument(_ document: ImportedDocument) -> WorkMutation<Conversation> {
+        WorkMutation(type: "conversation.document_attached") { state in
+            guard var conversation = state.conversations[document.conversationID] else {
+                throw WorkStoreError.conversationNotFound(document.conversationID)
+            }
+            state.importedDocuments[document.id] = document
+            if !conversation.documentIDs.contains(document.id) {
+                conversation.documentIDs.append(document.id)
+            }
+            state.conversations[document.conversationID] = conversation
+            return conversation
+        }
+    }
+
+    /// Unbind a document from a conversation and drop its record when no
+    /// other conversation references it. Returns the relative path to
+    /// delete when the record was removed, nil when still referenced.
+    public static func detachDocument(conversationID: String, documentID: String) -> WorkMutation<String?> {
+        WorkMutation(type: "conversation.document_detached") { state in
+            guard var conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            conversation.documentIDs.removeAll { $0 == documentID }
+            state.conversations[conversationID] = conversation
+            let stillReferenced = state.conversations.values.contains { $0.documentIDs.contains(documentID) }
+            if stillReferenced { return nil }
+            let path = state.importedDocuments[documentID]?.relativePath
+            state.importedDocuments[documentID] = nil
+            return path
+        }
+    }
+
+    /// Delete the conversation, its transcript and any document record
+    /// that no other conversation references. Refuses when any task in
+    /// this conversation still has a running run. Returns the
+    /// container-relative paths the caller may delete from disk.
+    public static func delete(conversationID: String, now: Date) -> WorkMutation<[String]> {
+        WorkMutation(type: "conversation.deleted") { state in
+            guard let conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            let taskIDs = Set(state.tasks.values.filter { $0.conversationID == conversationID }.map(\.id))
+            for run in state.runs.values where run.taskID.map(taskIDs.contains) == true && run.status == .running {
+                throw WorkStoreError.activeRunExists(run.id)
+            }
+            state.conversations[conversationID] = nil
+            state.messages[conversationID] = nil
+            state.messageSeq[conversationID] = nil
+            var orphaned: [String] = []
+            for documentID in conversation.documentIDs {
+                let stillReferenced = state.conversations.values.contains { $0.documentIDs.contains(documentID) }
+                if !stillReferenced, let document = state.importedDocuments[documentID] {
+                    orphaned.append(document.relativePath)
+                    state.importedDocuments[documentID] = nil
+                }
+            }
+            _ = now
+            return orphaned
+        }
+    }
+
+    /// Advance the memory-extraction cursor. Only moves forward.
+    public static func advanceExtractionCursor(conversationID: String, to seq: UInt64) -> WorkMutation<Void> {
+        WorkMutation(type: "conversation.extraction_cursor_advanced") { state in
+            guard var conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            if seq > conversation.memoryExtractionCursor {
+                conversation.memoryExtractionCursor = seq
+            }
+            state.conversations[conversationID] = conversation
+        }
+    }
+
+    static func normalizeTitle(_ title: String) -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(titleMaxLength))
+    }
+}
+
+// MARK: - Read helpers
+
+extension WorkState {
+    /// Active conversations, most recently active first.
+    public func conversationsSorted(includeArchived: Bool = false) -> [Conversation] {
+        conversations.values
+            .filter { includeArchived || !$0.archived }
+            .sorted { ($0.lastActiveAt, $0.id) > ($1.lastActiveAt, $1.id) }
+    }
+
+    /// Transcript of a conversation in seq order.
+    public func transcript(conversationID: String) -> [ConversationMessage] {
+        (messages[conversationID] ?? []).sorted { $0.seq < $1.seq }
+    }
+
+    /// Messages with `seq` in `(after, ...]`, i.e. not yet mined by the
+    /// extraction pass.
+    public func transcript(conversationID: String, afterSeq: UInt64) -> [ConversationMessage] {
+        transcript(conversationID: conversationID).filter { $0.seq > afterSeq }
+    }
+
+    /// Documents bound to a conversation, in import order.
+    public func documents(conversationID: String) -> [ImportedDocument] {
+        guard let conversation = conversations[conversationID] else { return [] }
+        return conversation.documentIDs.compactMap { importedDocuments[$0] }.sorted { $0.importedAt < $1.importedAt }
+    }
+}

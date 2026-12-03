@@ -1,0 +1,540 @@
+import ContextLayer
+import Foundation
+import Observation
+import PDFKit
+import ProviderKit
+import WorkStore
+
+/// App-wide observable model. Owns stores; views observe projections and
+/// call intent methods. Execution lives in `RunCoordinator`, never here.
+///
+/// Conversations (roadmap §2.2): `conversations` is the list,
+/// `activeConversationID` selects which transcript `transcript` /
+/// `documents` project. Every mutation goes through `WorkStoreProtocol`
+/// so the in-memory and SQLite stores behave identically; the UI never
+/// holds state the store does not.
+@MainActor
+@Observable
+public final class AppModel {
+    public let memories: MemoryStore
+    public let work: any WorkStoreProtocol
+    public let events: WorkEventLog
+    public let providers: ProviderStore
+    public let catalog: ProviderCatalog
+    public let container: AppContainer
+
+    // MARK: Conversation state
+    public private(set) var conversations: [Conversation] = []
+    public private(set) var activeConversationID: String?
+    /// Bumped after every transcript mutation so SwiftUI re-reads the
+    /// derived `transcript` even when the array identity is unchanged.
+    public private(set) var transcriptRevision = 0
+    /// Bumped when `conversations` is reloaded (rename, archive, new).
+    public private(set) var conversationsRevision = 0
+    public var draft: String = ""
+    public var isRunning = false
+    public var lastError: String?
+    public var canChat: Bool { configuredProvider() != nil && !providerNeedsKey }
+    public var reminderWriter: (any ReminderWriting)?
+    private var drafts: [String: String] = [:]
+    private var activationRevision = 0
+    public private(set) var documents: [ImportedDocument] = []
+    /// Bumped whenever `ProviderStore` changes so SwiftUI re-reads computed
+    /// provider labels (the store itself is not observable).
+    public var providerRevision = 0
+    /// L2 approval hook. Set by the UI layer to present a dialog; while
+    /// nil the coordinator refuses every write tool (safe default).
+    public var approvals: (@MainActor @Sendable (PendingApproval) async -> Bool)?
+    /// Transient items for the active conversation that are not persisted
+    /// as transcript messages: streaming assistant bubbles, tool rows,
+    /// system notices. Keyed so the view model can update in place.
+    public private(set) var liveItems: [TranscriptItem] = []
+
+    public struct TranscriptItem: Sendable, Equatable, Identifiable {
+        public enum Kind: Sendable, Equatable {
+            case user(String)
+            case assistant(text: String, reasoning: String)
+            case tool(name: String, ok: Bool)
+            case system(String)
+        }
+        public let id: UUID
+        public var kind: Kind
+        public init(id: UUID = UUID(), kind: Kind) { self.id = id; self.kind = kind }
+    }
+
+    /// Persisted transcript of the active conversation (user/assistant
+    /// text only; tool traffic is collapsed) followed by live items.
+    public var transcript: [TranscriptItem] {
+        _ = transcriptRevision
+        return storedTranscript + liveItems
+    }
+    private var storedTranscript: [TranscriptItem] = []
+
+    public var activeConversation: Conversation? {
+        _ = conversationsRevision
+        guard let id = activeConversationID else { return nil }
+        return conversations.first { $0.id == id }
+    }
+
+    public init(
+        memories: MemoryStore? = nil,
+        work: (any WorkStoreProtocol)? = nil,
+        providers: ProviderStore? = nil,
+        catalog: ProviderCatalog = .empty,
+        container: AppContainer = AppContainer()
+    ) {
+        self.memories = memories ?? MemoryStore(url: container.supportDirectory.appendingPathComponent("memories.json"))
+        if let work {
+            self.work = work
+            self.events = (work as? InMemoryWorkStore)?.events ?? (work as? SQLiteWorkStore)?.eventLog() ?? WorkEventLog()
+        } else if let sqlite = try? SQLiteWorkStore(path: container.workStoreURL.path) {
+            self.work = sqlite
+            self.events = sqlite.eventLog()
+        } else {
+            let memory = InMemoryWorkStore()
+            self.work = memory
+            self.events = memory.events
+        }
+        self.providers = providers ?? ProviderStore(directory: container.supportDirectory)
+        self.catalog = catalog
+        self.container = container
+        // Provider changes are delivered on the main queue; bump a counter
+        // so SwiftUI re-reads `providerLabel` (computed from the store).
+        let store = self.providers
+        store.onChange = { [weak self] in
+          MainActor.assumeIsolated { self?.providerRevision &+= 1 }
+        }
+    }
+
+    // MARK: - Conversations
+
+    /// Load the list and activate the most recent conversation, creating a
+    /// fresh one on first launch. Idempotent; called once at startup.
+    public func bootstrapConversations() async {
+        await reloadConversations()
+        if let first = activeConversations.first {
+            await activate(first.id)
+        } else {
+            await newConversation()
+        }
+    }
+
+    /// Reload the full list (archived included); views filter through the
+    /// `activeConversations` / `archivedConversations` projections.
+    public func reloadConversations() async {
+        let list = (try? await work.read { $0.conversationsSorted(includeArchived: true) }) ?? []
+        conversations = list
+        conversationsRevision &+= 1
+    }
+
+    /// Active (non-archived) conversations, newest first.
+    public var activeConversations: [Conversation] {
+        _ = conversationsRevision
+        return conversations.filter { !$0.archived }
+    }
+
+    public var archivedConversations: [Conversation] {
+        _ = conversationsRevision
+        return conversations.filter { $0.archived }
+    }
+
+    /// Switch to a conversation. Reloads its transcript and documents from
+    /// the store; the view model rebuilds `history` from the same
+    /// messages so a switch never leaks one conversation's context into
+    /// another.
+    public func activate(_ conversationID: String) async {
+        guard !isRunning, conversationID != activeConversationID else { return }
+        await loadActive(conversationID)
+    }
+
+    /// Re-read the active conversation's transcript and documents from the
+    /// store without clearing live items (used after a document is
+    /// unbound, where the transcript did not change).
+    public func reloadActive() async {
+        guard let id = activeConversationID else { return }
+        let state = try? await work.read { state in
+            (transcript: state.transcript(conversationID: id), documents: state.documents(conversationID: id))
+        }
+        guard id == activeConversationID else { return }
+        storedTranscript = Self.project(state?.transcript ?? [])
+        documents = state?.documents ?? []
+        transcriptRevision &+= 1
+    }
+
+    private func loadActive(_ conversationID: String) async {
+        activationRevision &+= 1
+        let revision = activationRevision
+        let state = try? await work.read { state in
+            (transcript: state.transcript(conversationID: conversationID), documents: state.documents(conversationID: conversationID))
+        }
+        guard revision == activationRevision, !isRunning else { return }
+        storedTranscript = Self.project(state?.transcript ?? [])
+        documents = state?.documents ?? []
+        liveItems = []
+        if let current = activeConversationID { drafts[current] = draft }
+        draft = drafts[conversationID] ?? ""
+        activeConversationID = conversationID
+        lastError = nil
+        transcriptRevision &+= 1
+    }
+
+    /// Start a fresh conversation. If an *untouched* one already exists
+    /// (default title, no messages) it is reused instead of piling up empty
+    /// rows — the "新对话 / 新对话" the first P2 build produced.
+    @discardableResult
+    public func newConversation() async -> Conversation? {
+        guard !isRunning else { return nil }
+        let existing = try? await work.read { state -> Conversation? in
+            state.conversationsSorted().first { $0.title == "新对话" && $0.lastMessageSeq == 0 && $0.documentIDs.isEmpty }
+        }
+        if let existing {
+            await activate(existing.id)
+            return existing
+        }
+        let created = try? await work.commit(ConversationMutations.create(title: "", now: Date()))
+        await reloadConversations()
+        if let created { await activate(created.id) }
+        return created
+    }
+
+    public func rename(_ conversationID: String, to title: String) async {
+        _ = try? await work.commit(ConversationMutations.rename(conversationID: conversationID, title: title))
+        await reloadConversations()
+    }
+
+    @discardableResult
+    public func setFollowUp(_ conversationID: String, marked: Bool) async -> Bool {
+        do {
+            _ = try await work.commit(ConversationMutations.setFollowUp(conversationID: conversationID, marked: marked))
+            await reloadConversations()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public func setArchived(_ conversationID: String, _ archived: Bool) async {
+        guard !isRunning else { return }
+        _ = try? await work.commit(ConversationMutations.setArchived(conversationID: conversationID, archived: archived))
+        await reloadConversations()
+        if archived && activeConversationID == conversationID {
+            if let next = activeConversations.first {
+                await activate(next.id)
+            } else {
+                await newConversation()
+            }
+        }
+    }
+
+    /// Delete a conversation. Imported files that no other conversation
+    /// references are removed from the container. Refuses (and surfaces
+    /// the reason) while a task in it is running.
+    public func delete(_ conversationID: String) async {
+        guard !isRunning else { return }
+        do {
+            let orphaned = try await work.commit(ConversationMutations.delete(conversationID: conversationID, now: Date()))
+            container.removeImported(relativePaths: orphaned)
+            drafts[conversationID] = nil
+        } catch WorkStoreError.activeRunExists {
+            lastError = "这个对话还有任务在运行，等它结束再删除。"
+            return
+        } catch {
+            lastError = "删除失败。"
+            return
+        }
+        await reloadConversations()
+        if activeConversationID == conversationID {
+            if let next = activeConversations.first { await activate(next.id) } else { await newConversation() }
+        }
+    }
+
+    // MARK: - Transcript persistence
+
+    /// Persist messages and refresh the projected transcript. Called by
+    /// the view model at turn boundaries (user message sent; assistant
+    /// reply finished) so a crash mid-stream loses at most the in-flight
+    /// assistant message, never the user's.
+    @discardableResult
+    public func persist(_ messages: [ConversationMessage]) async -> Bool {
+        guard let id = messages.first?.conversationID, messages.allSatisfy({ $0.conversationID == id }) else { return false }
+        do {
+            _ = try await work.commit(ConversationMutations.append(conversationID: id, messages: messages, now: .now))
+        } catch { return false }
+        await reloadConversations()
+        if activeConversationID == id { await reloadActive() }
+        return true
+    }
+
+    /// Replace the live (not yet persisted) items.
+    public func setLiveItems(_ items: [TranscriptItem]) {
+        liveItems = items
+        transcriptRevision &+= 1
+    }
+
+    public func appendSystemMessage(_ text: String) {
+        liveItems.append(.init(kind: .system(text)))
+        transcriptRevision &+= 1
+    }
+
+    /// Persisted messages → transcript rows. Only user/assistant text is
+    /// stored (tool traffic is live-only), so this is a straight map.
+    static func project(_ messages: [ConversationMessage]) -> [TranscriptItem] {
+        messages.compactMap { m in
+            switch m.role {
+            case .user:
+                // Strip any legacy P2 context block. New messages are stored verbatim.
+                return .init(kind: .user(ContextRenderer.stripContextBlock(m.content)))
+            case .assistant where !m.content.isEmpty:
+                return .init(kind: .assistant(text: m.content, reasoning: ""))
+            case .assistant, .tool, .system:
+                return nil
+            }
+        }
+    }
+
+    // MARK: - Memory extraction (roadmap §2.1)
+
+    /// Outcome of one background extraction pass, for the UI badge.
+    public struct ExtractionSummary: Sendable, Equatable {
+        public var newCandidates: Int
+        public var modelError: Bool
+        public var storageError = false
+        public init(newCandidates: Int = 0, modelError: Bool = false) {
+            self.newCandidates = newCandidates
+            self.modelError = modelError
+        }
+    }
+
+    /// Bumped after each pass so the memory panel can refresh.
+    public private(set) var extractionRevision = 0
+    public private(set) var memoryRevision = 0
+    private var extractionRunning = false
+    public private(set) var lastExtraction = ExtractionSummary()
+
+    /// Mine every conversation with unmined messages. Uses the configured
+    /// provider for the model layer; without one only the rule layer runs.
+    /// Never throws — this is a side pass.
+    @discardableResult
+    public func runMemoryExtraction() async -> ExtractionSummary {
+        guard !extractionRunning else { return lastExtraction }
+        extractionRunning = true
+        defer { extractionRunning = false }
+        let service = MemoryExtractionService(store: work, memories: memories, transport: makeExtractionTransport())
+        let reports = await service.runAll()
+        var summary = ExtractionSummary()
+        for (_, r) in reports {
+            summary.newCandidates += r.inserted + r.superseded + r.conflictPending
+            if r.modelError != nil { summary.modelError = true }
+            if r.storageError { summary.storageError = true }
+        }
+        lastExtraction = summary
+        extractionRevision &+= 1
+        memoryRevision &+= 1
+        return summary
+    }
+
+    private func makeExtractionTransport() -> (any TextCompletionTransport)? {
+        guard let (instance, _) = configuredProvider(), let secret = providers.secret(for: instance) else { return nil }
+        let baseURL = URL(string: instance.resolvedBaseURL(catalog: catalog)) ?? URL(string: "https://invalid.local/v1")!
+        return HTTPTextTransport(config: .init(
+            baseURL: baseURL, apiKey: secret, model: instance.defaultModel,
+            extraHeaders: HTTPTransport.extraHeaders(catalogType: instance.catalogType, conversationID: "extraction")
+        ))
+    }
+
+    // MARK: - Memory projections
+
+    public struct MemorySection: Sendable, Identifiable {
+        public let id: String
+        public let title: String
+        public let items: [Memory]
+        public init(id: String, title: String, items: [Memory]) {
+            self.id = id
+            self.title = title
+            self.items = items
+        }
+    }
+
+    public func residentCount() async -> Int {
+        let all = await memories.all()
+        return ContextSelector().select(query: "", from: all, now: .now).resident.count
+    }
+
+    public func memorySections(includeUnsent: Bool) async -> [MemorySection] {
+        var all = await memories.all().filter { !$0.archived }
+        if !includeUnsent { all = all.filter { $0.allowsModelSend } }
+        let titles: [MemoryLayer: String] = [.profile: "画像", .state: "正在进行", .episode: "最近的事", .preference: "偏好"]
+        var result: [MemorySection] = []
+        let inbox = all.filter { $0.confidence == .pending }
+        if !inbox.isEmpty { result.append(.init(id: "pending", title: "待确认", items: inbox)) }
+        for layer in MemoryLayer.allCases {
+            let items = all.filter { $0.layer == layer && $0.confidence != .pending }
+            if !items.isEmpty { result.append(.init(id: layer.rawValue, title: titles[layer] ?? "", items: items)) }
+        }
+        return result
+    }
+
+    public func resolveMemory(_ id: UUID, keep: Bool) async -> Bool {
+        let saved = if keep { await memories.confirm(id: id, now: .now) } else { await memories.delete(id: id) }
+        if saved { memoryRevision &+= 1 }
+        return saved
+    }
+
+    // MARK: - Documents
+
+    /// Import into the active conversation. The record is persisted so the
+    /// document list survives a restart.
+    public func importDocument(from url: URL) async throws -> ImportedDocument {
+        guard let conversationID = activeConversationID else { throw ContainerError.noActiveConversation }
+        let doc = try await container.importDocument(from: url, conversationID: conversationID)
+        do { _ = try await work.commit(ConversationMutations.attachDocument(doc)) }
+        catch { container.removeImported(relativePaths: [doc.relativePath]); throw error }
+        await reloadConversations()
+        if activeConversationID == conversationID { await reloadActive() }
+        return doc
+    }
+
+    // MARK: - Provider helpers
+
+    public func configuredProvider() -> (instance: ProviderInstance, entry: ProviderCatalog.Entry)? {
+        guard let instance = providers.defaultInstance, let entry = catalog.entry(instance.catalogType) else { return nil }
+        return (instance, entry)
+    }
+
+    public var providerLabel: String {
+        // Touch the revision so SwiftUI re-evaluates this when the store changes.
+        _ = providerRevision
+        guard let (instance, entry) = configuredProvider() else { return "未配置模型" }
+        let credential = providers.hasSecret(instance) ? "" : " · 需要填 Key"
+        let channel = entry.billing == .subscription ? "订阅" : "按量"
+        return "\(entry.displayName) · \(instance.defaultModel) · \(channel)\(credential)"
+    }
+
+    /// Provider display name from the catalog ("OpenCode Go"); falls back
+    /// to the instance name, then to a placeholder.
+    public var providerName: String {
+        _ = providerRevision
+        guard let (instance, entry) = configuredProvider() else { return "未配置模型" }
+        return entry.displayName.isEmpty ? instance.displayName : entry.displayName
+    }
+
+    /// Model id only — what the request will actually be sent to.
+    public var providerShortLabel: String {
+        _ = providerRevision
+        guard let (instance, _) = configuredProvider() else { return "去设置里选一个" }
+        return instance.defaultModel
+    }
+
+    /// Whether the configured provider has a usable secret. Shown as a
+    /// warning tint on the nav-bar label, not as extra text.
+    public var providerNeedsKey: Bool {
+        _ = providerRevision
+        guard let (instance, _) = configuredProvider() else { return false }
+        return !providers.hasSecret(instance)
+    }
+}
+
+/// Files on disk. Keeps absolute paths out of the model's view. Text
+/// extraction results are cached behind an actor so async callers never
+/// touch a lock directly.
+public final class AppContainer: @unchecked Sendable, DocumentSource {
+    public let supportDirectory: URL
+    public let importsDirectory: URL
+    public let artifactsDirectory: URL
+    public let workStoreURL: URL
+    private let cache = TextCache()
+
+    private actor TextCache {
+        var texts: [String: String] = [:]
+        func get(_ id: String) -> String? { texts[id] }
+        func set(_ id: String, _ text: String) { texts[id] = text }
+        func remove(_ id: String) { texts[id] = nil }
+    }
+
+    /// iOS: protect at rest until first unlock. macOS (tests, CLI): the
+    /// `.completeFileProtection` class is unavailable, so plain atomic.
+    private static var writeOptions: Data.WritingOptions {
+        #if os(iOS)
+        [.atomic, .completeFileProtection]
+        #else
+        [.atomic]
+        #endif
+    }
+
+    public init(root: URL? = nil) {
+        let base = root ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CrabAgent", isDirectory: true)
+        supportDirectory = base
+        importsDirectory = base.appendingPathComponent("Imports", isDirectory: true)
+        artifactsDirectory = base.appendingPathComponent("Artifacts", isDirectory: true)
+        workStoreURL = base.appendingPathComponent("work.sqlite")
+        for dir in [base, importsDirectory, artifactsDirectory] {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+    }
+
+    /// Copies the picked file into the container (releasing security-scoped
+    /// access right after), extracts text, returns the record.
+    public func importDocument(from url: URL, conversationID: String) async throws -> ImportedDocument {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        guard data.count <= 20 * 1024 * 1024 else { throw ContainerError.tooLarge }
+        let id = UUID().uuidString.lowercased()
+        let ext = url.pathExtension.isEmpty ? "bin" : url.pathExtension
+        let dest = importsDirectory.appendingPathComponent("\(id).\(ext)")
+        try data.write(to: dest, options: Self.writeOptions)
+        let text = try await extractText(from: dest)
+        await cache.set(id, text)
+        return ImportedDocument(
+            id: id, conversationID: conversationID, displayName: url.lastPathComponent,
+            relativePath: "Imports/\(id).\(ext)", textDigest: Digest.sha256Hex(text), byteCount: data.count, importedAt: Date()
+        )
+    }
+
+    /// Delete imported copies by container-relative path. Only paths under
+    /// `Imports/` are honoured so a corrupted record can never make this
+    /// delete arbitrary files.
+    public func removeImported(relativePaths: [String]) {
+        for relative in relativePaths {
+            let parts = relative.split(separator: "/").map(String.init)
+            guard parts.first == "Imports", !parts.contains("..") else { continue }
+            let url = supportDirectory.appendingPathComponent(relative)
+            let id = url.deletingPathExtension().lastPathComponent
+            try? FileManager.default.removeItem(at: url)
+            _Concurrency.Task { await cache.remove(id) }
+        }
+    }
+
+    public func text(of document: ImportedDocument) async throws -> String {
+        if let cached = await cache.get(document.id) { return cached }
+        let url = supportDirectory.appendingPathComponent(document.relativePath)
+        let text = try await extractText(from: url)
+        await cache.set(document.id, text)
+        return text
+    }
+
+    /// Text-layer extraction. PDF via PDFKit; plain text as-is. OCR is out
+    /// of scope; a scanned PDF yields "" and the tool reports it.
+    private func extractText(from url: URL) async throws -> String {
+        let ext = url.pathExtension.lowercased()
+        if ext == "pdf" {
+            return try await _Concurrency.Task.detached(priority: .userInitiated) {
+                guard let doc = PDFDocument(url: url) else { throw ContainerError.extractionFailed }
+                return doc.string ?? ""
+            }.value
+        }
+        if ["txt", "md", "markdown", "csv", "json", "log"].contains(ext) || ext.isEmpty {
+            let raw = try Data(contentsOf: url)
+            return String(data: raw, encoding: .utf8) ?? String(decoding: raw, as: UTF8.self)
+        }
+        throw ContainerError.unsupportedType(ext)
+    }
+}
+
+public enum ContainerError: Error, Equatable {
+    case tooLarge
+    case unsupportedType(String)
+    case extractionFailed
+    case noActiveConversation
+}

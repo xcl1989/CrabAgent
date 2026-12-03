@@ -15,6 +15,7 @@ CrabAgent brings AI chat, task execution, and a live workspace together. Ask an 
 - **Browser and macOS control**: the collaboration browser shares login state; opt-in macOS control operates allowlisted native apps. You handle CAPTCHA, MFA, and other human-only steps.
 - **Integrations**: MCP, custom tools, email, WeChat, remote access through Tailscale, and task notifications via Bark or ntfy are available with their respective configuration.
 - **Project collaboration**: editing intentions are advisory; shared files show current intentions and saved changes, while version checks prevent stale saves.
+- **iOS companion (`ios/`)**: a standalone iPhone app built around a **Today** screen — calendar, one-tap system reminders, and conversations flagged for follow-up — with on-device agent execution, approval-gated write tools, and a personal memory you confirm. Calendar data never leaves the device.
 
 ## Two Work Modes
 
@@ -59,6 +60,16 @@ crabagent --build-desktop
 ```
 
 From source, use `make desktop` on macOS or `scripts/build-desktop.ps1` on Windows. The desktop app also includes an optional status pet controlled from the tray or app menu.
+
+## iOS App (Source)
+
+`ios/` contains a standalone personal-assistant app for iPhone (Swift packages + an xcodegen project). It does not need the Mac app at runtime: the agent loop, tools, approvals and storage run on the device, and the model is reached through the same provider catalog as desktop (API key or subscription).
+
+- **Today** is the home screen: the day's calendar (off / busy blocks only / details shown on device — details are privacy-sensitive and never sent to a model), a one-tap **system reminder** saved to iOS Reminders, and **Continue working** for conversations you flagged.
+- **Assistant** is the natural-language entry point. Starter chips only fill the draft. The model can read documents you imported into the current conversation and can create artifacts or reminders only after you approve a dialog that shows what will be written.
+- **Memory** about you is stored on the device, proposed into a pending inbox, and only sent to the model after you confirm it.
+
+Build and test it with `swift test` inside `ios/Packages/CrabAgentCore` and `xcodebuild -project ios/App/CrabAgent.xcodeproj -scheme CrabAgent -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`; the Swift package tests and simulator build also run in `.github/workflows/ios.yml`.
 
 ## Agent Team, Goals, and Memory
 

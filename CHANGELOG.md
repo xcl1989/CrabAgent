@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.19.8] — iOS Companion (Today / Reminders), Web Citations (2026-12-03)
+
+### Added
+
+- **CrabAgent iOS — a personal assistant app for iPhone (first public source drop, `ios/`).** A standalone Swift/SwiftUI app: the agent loop, tool registry, task/run/approval state machine and SQLite persistence run on the device, while the model is reached through the same provider catalog as desktop (API key or subscription; no Mac required). The default screen is **Today**: your calendar for the day (two on-device privacy tiers — busy blocks only, or titles/locations/attendees shown locally and marked privacy-sensitive), a one-tap **system reminder** (EventKit; works without a model), and **Continue working** (conversations you flagged for follow-up, completable with one tap). **Assistant** is the natural-language entry point: starter chips only fill the draft and never auto-send; memory (profile / state / episode / preference, with a pending inbox you confirm), artifacts with versions and share-sheet export, multi-conversation list, import of PDF/TXT/MD/CSV/JSON, and a real stop button. The model can call `list/read/search_document` (current conversation only) and `create_artifact` / `create_reminder`, both behind an L2 approval dialog; it never sees calendar data, reminders, paths, or other apps. `contracts/stream/tool_calls.json` is consumed by both the Python and Swift tool-call assemblers, and `contracts/provider/catalog.json` is exported from `PROVIDER_CATALOG` by `scripts/export_provider_catalog.py` (`--check` runs in CI). CI: `.github/workflows/ios.yml` (Swift package tests, contract parity, simulator build).
+- **Web citations in chat.** `web_search` results are no longer truncated in the SSE tool preview, so the frontend can verify every `[source](url)` the model writes against the actual search results; citations render as a distinct link with the source title and snippet, and a citation whose URL was not in the results is not decorated as one. The system prompt carries the citation rule.
+- `scripts/export_provider_catalog.py` — exports the desktop `PROVIDER_CATALOG` to the iOS contract file with explicit iOS eligibility/billing policy; `--check` fails CI when the desktop catalog changes without re-exporting.
+
+### Changed
+
+- iOS `MemoryStore` persists to an atomically written, protected `memories.json` instead of living in memory (previously a restart lost all memories while the extraction cursor still advanced, so they were never re-mined). A failed save does not advance the cursor.
+- iOS personal context is injected only into the current request and is no longer stored inside the persisted transcript; legacy injected blocks are stripped when an old transcript is replayed.
+- iOS `create_reminder` requires an explicit approval and shows the title plus local time; the model path never triggers a system permission prompt (an explanatory error is returned instead).
+
+### Known issues
+
+- `tests/test_background_group.py::test_validation_and_cancel` is flaky (a cancel-vs-spawn race in the background-group test; passes and fails on an unchanged checkout). Not addressed in this release.
+
+---
+
 ## [0.19.7] — Session Menu: Rename / Pin / Archive / Duplicate (2026-12-02)
 
 ### Added

@@ -1,0 +1,2 @@
+# Relative Xcode arguments can place DerivedData one project path deeper.
+/ios/App/build/

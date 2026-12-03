@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Export ``contracts/provider/catalog.json`` from the desktop catalog.
+
+Desktop ``core/provider_store.py::PROVIDER_CATALOG`` is the source of truth
+for provider *structure* (type, display name, base URL, variants, auth).
+iOS adds two policy fields that desktop does not know about:
+
+* ``billing`` — ``usage`` or ``subscription``. Derived from the catalog's
+  ``auth_type`` (oauth → subscription) with explicit overrides below.
+* ``ios_status`` — the iOS admission gate from ``docs/ios-roadmap.md`` §4.1.
+  This is a *human* decision per provider, not something that can be
+  inferred, so it lives in ``IOS_STATUS`` here and must be edited by hand
+  when a provider's gate changes.
+
+Run after editing ``PROVIDER_CATALOG``::
+
+    python3 scripts/export_provider_catalog.py            # rewrite file
+    python3 scripts/export_provider_catalog.py --check    # exit 1 if stale
+
+``--check`` is what CI runs so the contract never silently drifts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from crabagent.core.provider_store import PROVIDER_CATALOG  # noqa: E402
+
+OUTPUT = ROOT / "contracts" / "provider" / "catalog.json"
+
+# iOS admission policy (roadmap §4.1). Keep this table authoritative; the
+# exporter never guesses a status.
+#
+#   supported       — shipped and verified on a real device
+#   gateway_required— usable only through a user-run trusted gateway
+#   not_verified    — hidden from the iOS picker until its gate passes
+#   retired         — withdrawn (never offered again)
+IOS_STATUS: dict[str, str] = {
+    "chatgpt": "not_verified",       # needs official SIWC callback + commercial agreement
+    "opencode-go": "supported",
+    "openai": "gateway_required",    # user must run their own trusted gateway
+    "anthropic": "not_verified",
+    "zhipu": "supported",            # standard endpoint only; Coding Plan variant stays closed
+    "deepseek": "supported",
+    "minimax": "not_verified",
+    "volcengine": "not_verified",
+    "bailian": "not_verified",
+    "kimi": "not_verified",          # Moonshot open platform; Kimi Code Plan needs vendor approval
+    "stepfun": "not_verified",
+}
+
+# Billing channel overrides. Default: oauth → subscription, api_key → usage.
+BILLING: dict[str, str] = {
+    "chatgpt": "subscription",
+    "opencode-go": "subscription",
+    "zhipu": "usage",
+    "kimi": "usage",
+}
+
+# Variants that must NOT be offered on iOS even when the parent provider
+# is supported (subscription plans that require vendor approval).
+CLOSED_VARIANTS: dict[str, set[str]] = {
+    "zhipu": {"coding"},
+    "kimi": {"coding"},
+}
+
+
+def build() -> dict:
+    providers = []
+    for ptype, entry in sorted(PROVIDER_CATALOG.items()):
+        if IOS_STATUS.get(ptype) == "retired":
+            continue
+        if ptype not in IOS_STATUS:
+            raise SystemExit(
+                f"{ptype} has no ios_status in scripts/export_provider_catalog.py. "
+                "Add an explicit entry (see docs/ios-roadmap.md §4.1) and re-run."
+            )
+        variants = [
+            {
+                "id": v["id"],
+                "display_name": v["display_name"],
+                "base_url": v["base_url"],
+            }
+            for v in entry.get("variants", [])
+            if v["id"] not in CLOSED_VARIANTS.get(ptype, set())
+        ]
+        providers.append(
+            {
+                "type": ptype,
+                "display_name": entry["display_name"],
+                "base_url": entry.get("base_url", ""),
+                "variants": variants,
+                "auth_type": entry.get("auth_type", "api_key"),
+                "billing": BILLING.get(
+                    ptype, "subscription" if entry.get("auth_type") == "oauth" else "usage"
+                ),
+                "ios_status": IOS_STATUS[ptype],
+            }
+        )
+    return {"version": 1, "providers": providers}
+
+
+def render(doc: dict) -> str:
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--check", action="store_true", help="fail if the file is out of date")
+    args = parser.parse_args()
+
+    doc = build()
+    text = render(doc)
+    current = OUTPUT.read_text(encoding="utf-8") if OUTPUT.exists() else ""
+
+    if args.check:
+        if current != text:
+            print(f"stale: {OUTPUT.relative_to(ROOT)} differs from PROVIDER_CATALOG + policy")
+            print("run: python3 scripts/export_provider_catalog.py")
+            return 1
+        print("up to date")
+        return 0
+
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT.write_text(text, encoding="utf-8")
+    print(f"wrote {OUTPUT.relative_to(ROOT)} ({len(doc['providers'])} providers)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

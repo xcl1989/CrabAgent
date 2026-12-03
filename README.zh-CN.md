@@ -15,6 +15,7 @@ CrabAgent 将 AI 对话、任务执行和工作区放在一起。你可以让 Ag
 - **浏览器与 macOS 控制**：协作浏览器共享登录状态；macOS 控制可在授权后操作允许列表中的本机应用。验证码、多因素验证等仍由用户处理。
 - **渠道与扩展**：支持 MCP、自定义工具、邮件、微信、Tailscale 远程访问，以及 Bark / ntfy 任务推送；相关能力需要各自配置。
 - **项目协作**：认领只是编辑意向；同一文件展示在改和已保存的变更，保存时校验版本，避免覆盖。
+- **iOS 端（`ios/`）**：独立的 iPhone 个人助理 App，以**今天**为首屏——日历、一键系统提醒、标记为跟进的对话——Agent 在设备上执行，写入类工具需审批，个人记忆由你确认后才使用。日历数据不出设备。
 
 ## 两种工作模式
 
@@ -59,6 +60,16 @@ crabagent --build-desktop
 ```
 
 从源码构建也可使用 `make desktop`（macOS）或 `scripts/build-desktop.ps1`（Windows）。桌面版包含可通过托盘或菜单显示、隐藏的状态宠物。
+
+## iOS App（源码）
+
+`ios/` 是一个独立的 iPhone 个人助理 App（Swift 包 + xcodegen 工程）。运行时不依赖 Mac：Agent 循环、工具、审批和存储都在手机上，模型走与桌面相同的 Provider 目录（API Key 或订阅）。
+
+- **今天**是首页：当日日历（关闭 / 仅忙碌时段 / 本机显示详情——详情标记为隐私敏感，绝不发给模型）、一键保存到 iOS 提醒事项的**系统提醒**，以及标记为跟进的对话「继续处理」。
+- **助手**是需要自然语言时的入口。起点按钮只填草稿。模型只能读取你在当前会话导入的文档，创建成果或提醒前会弹出对话框展示将要写入的内容，经你确认后才执行。
+- 关于你的**记忆**存在设备上，先进入待确认收件箱，只有你确认后才会发给模型。
+
+在 `ios/Packages/CrabAgentCore` 里运行 `swift test`，用 `xcodebuild -project ios/App/CrabAgent.xcodeproj -scheme CrabAgent -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build` 构建；Swift 包测试与模拟器构建也由 `.github/workflows/ios.yml` 执行。
 
 ## AI 团队、目标与记忆
 

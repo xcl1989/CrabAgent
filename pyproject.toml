@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "crabagent"
-version = "0.19.7"
+version = "0.19.8"
 description = "CrabAgent - AI Agent Platform with dual-mode (CLI + Serve)"
 readme = "README.md"
 license = {text = "Commercial"}
@@ -79,6 +79,13 @@ exclude = [
     "src/crabagent/electron/dist-electron",
     "src/crabagent/electron/resources",
     "*.dmg",
+    # iOS build outputs never belong in a source distribution. hatch's sdist
+    # does not consult .gitignore, so spell the directories out here.
+    "ios/**/.build",
+    "ios/**/DerivedData",
+    "ios/**/build",
+    "ios/**/*.xcuserdata",
+    "ios/**/*.xcuserstate",
 ]
 
 [tool.ruff]

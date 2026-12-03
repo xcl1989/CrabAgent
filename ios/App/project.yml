@@ -1,0 +1,99 @@
+name: CrabAgent
+options:
+  bundleIdPrefix: com.crabagent
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "27.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: 79T8Z636Z6
+    CODE_SIGN_STYLE: Automatic
+packages:
+  CrabAgentCore:
+    path: ../Packages/CrabAgentCore
+targets:
+  CrabAgent:
+    type: application
+    platform: iOS
+    sources:
+      - path: CrabAgent
+      - path: ../../contracts/provider/catalog.json
+        buildPhase: resources
+    dependencies:
+      - package: CrabAgentCore
+        product: AgentCore
+      - package: CrabAgentCore
+        product: ProviderKit
+      - package: CrabAgentCore
+        product: ContextLayer
+      - package: CrabAgentCore
+        product: WorkStore
+    info:
+      path: CrabAgent/Info.plist
+      properties:
+        CFBundleDisplayName: CrabAgent
+        CFBundleName: CrabAgent
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        ITSAppUsesNonExemptEncryption: false
+        NSCalendarsFullAccessUsageDescription: 用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。
+        NSRemindersFullAccessUsageDescription: 用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。
+        CFBundleIcons:
+          CFBundlePrimaryIcon:
+            CFBundleIconName: AppIcon
+            CFBundleIconFiles: [AppIcon]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: false
+        SWIFT_EMIT_LOC_STRINGS: yes
+  CrabAgentTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: CrabAgentTests
+    dependencies:
+      - target: CrabAgent
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios.tests
+  CrabAgentUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: CrabAgentUITests
+    dependencies:
+      - target: CrabAgent
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios.uitests
+        TEST_TARGET_NAME: CrabAgent
+schemes:
+  CrabAgent:
+    build:
+      targets:
+        CrabAgent: all
+        CrabAgentTests: [test]
+        CrabAgentUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CrabAgentTests
+        - CrabAgentUITests
+      gatherCoverageData: true
