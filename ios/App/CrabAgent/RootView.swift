@@ -28,6 +28,7 @@ struct RootView: View {
                 onMemories: { tab = .personal; personalPath = [.memories] },
                 onSettings: { tab = .settings },
                 onOpenSuggestion: { openBriefing(id: $0) },
+                onTellAssistant: { tab = .personal; profileAddingRequested += 1 },
                 prefillReminder: todayReminder
             )
             .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
@@ -110,6 +111,7 @@ struct RootView: View {
     }
 
     @State private var todayReminder: ReminderDraft?
+    @State private var profileAddingRequested = 0
 
     /// Build the local half from data already on the device; the model half
     /// is generated inside the card.
@@ -166,22 +168,14 @@ struct RootView: View {
     }
 
     private var personalView: some View {
-        NavigationStack(path: $personalPath) {
-            List {
-                NavigationLink(value: PersonalPage.memories) {
-                    Label("助手记住的事", systemImage: "person.text.rectangle")
+        NavigationStack {
+            ProfileView(addRequest: profileAddingRequested)
+                .navigationDestination(for: PersonalPage.self) { page in
+                    switch page {
+                    case .memories: MemoryPanelView()
+                    case .artifacts: ArtifactPanelView()
+                    }
                 }
-                NavigationLink(value: PersonalPage.artifacts) {
-                    Label("当前对话的成果", systemImage: "doc.richtext")
-                }
-            }
-            .navigationTitle("我的")
-            .navigationDestination(for: PersonalPage.self) { page in
-                switch page {
-                case .memories: MemoryPanelView()
-                case .artifacts: ArtifactPanelView()
-                }
-            }
         }
     }
 

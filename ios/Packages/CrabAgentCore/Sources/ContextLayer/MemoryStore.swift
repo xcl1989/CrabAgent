@@ -112,7 +112,7 @@ public actor MemoryStore {
     public func all() -> [Memory] { snapshot.memories }
 
     @discardableResult
-    public func load(_ seeds: [Memory]) -> Bool { update { $0.memories = seeds } }
+    public func load(_ seeds: [Memory]) -> Bool { mutate { $0.memories = seeds } }
 
     /// Evaluate against the latest snapshot, not a snapshot taken before an await.
     public func write(_ memory: Memory, userRequestedSensitive: Bool, now: Date) -> MemoryWriter.Outcome? {
@@ -126,7 +126,7 @@ public actor MemoryStore {
 
     @discardableResult
     public func apply(_ outcome: MemoryWriter.Outcome) -> Bool {
-        update { state in
+        mutate { state in
             switch outcome {
             case .inserted(let m):
                 state.memories.removeAll { $0.id == m.id }
@@ -145,7 +145,7 @@ public actor MemoryStore {
 
     @discardableResult
     public func confirm(id: UUID, now: Date) -> Bool {
-        update { state in
+        mutate { state in
             guard let i = state.memories.firstIndex(where: { $0.id == id }) else { return }
             let selected = state.memories[i]
             if let prior = selected.supersedes,
@@ -158,16 +158,38 @@ public actor MemoryStore {
 
     @discardableResult
     public func noteCorrection(id: UUID) -> Bool {
-        update { state in
+        mutate { state in
             guard let i = state.memories.firstIndex(where: { $0.id == id }) else { return }
             let entry = state.memories[i]
             state.memories[i] = MemoryWriter.corrected(entry, corrections: &state.corrections)
         }
     }
 
+    /// Edit the text of an entry in place (user-authored or confirmed).
+    /// Keeps id/layer/source; bumps revision so recall snapshots refresh.
+    /// Re-checks the sensitive list: an edited-in sensitive fact stops being
+    /// sendable until the user re-enables it.
+    @discardableResult
+    public func edit(id: UUID, content: String, now: Date = .now) -> Bool {
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 120 else { return false }
+        return update { state in
+            guard let i = state.memories.firstIndex(where: { $0.id == id }) else { return false }
+            let sensitive = MemoryWriter.sensitivePatterns.contains { p in
+                !p.isEmpty && text.range(of: p, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
+            state.memories[i].content = text
+            state.memories[i].key = ProfileEditor.key(for: text)
+            state.memories[i].revision += 1
+            state.memories[i].lastConfirmedAt = now
+            if sensitive { state.memories[i].allowsModelSend = false }
+            return true
+        }
+    }
+
     @discardableResult
     public func delete(id: UUID) -> Bool {
-        update { state in
+        mutate { state in
             state.memories.removeAll { $0.id == id }
             state.corrections[id] = nil
         }
@@ -175,7 +197,7 @@ public actor MemoryStore {
 
     @discardableResult
     public func setAllowsModelSend(id: UUID, _ allowed: Bool) -> Bool {
-        update { state in
+        mutate { state in
             guard let i = state.memories.firstIndex(where: { $0.id == id }) else { return }
             state.memories[i].allowsModelSend = allowed
             state.memories[i].revision += 1
@@ -184,7 +206,7 @@ public actor MemoryStore {
 
     @discardableResult
     public func setPinned(id: UUID, _ pinned: Bool) -> Bool {
-        update { state in
+        mutate { state in
             guard let i = state.memories.firstIndex(where: { $0.id == id }), state.memories[i].layer == .profile else { return }
             state.memories[i].pinned = pinned
             state.memories[i].revision += 1
@@ -194,16 +216,29 @@ public actor MemoryStore {
     @discardableResult
     public func sweep(now: Date) -> Int {
         let affected = snapshot.memories.indices.filter { snapshot.memories[$0].isArchivedWindow(now: now) && !snapshot.memories[$0].archived }
-        let saved = update { state in
+        let saved = mutate { state in
             for i in affected { state.memories[i].archived = true }
         }
         return saved ? affected.count : 0
     }
 
-    private func update(_ change: (inout Snapshot) -> Void) -> Bool {
+    /// Like `update`, but the closure reports whether it touched anything;
+    /// a miss returns false without writing.
+    private func update(_ change: (inout Snapshot) -> Bool) -> Bool {
+        guard !readFailed else { return false }
+        var next = snapshot
+        guard change(&next) else { return false }
+        return persist(next)
+    }
+
+    private func mutate(_ change: (inout Snapshot) -> Void) -> Bool {
         guard !readFailed else { return false }
         var next = snapshot
         change(&next)
+        return persist(next)
+    }
+
+    private func persist(_ next: Snapshot) -> Bool {
         if let url {
             do {
                 #if os(iOS)

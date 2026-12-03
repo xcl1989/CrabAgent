@@ -22,6 +22,7 @@
 		6C6D21E0448735A752A7999F /* MemoryPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */; };
 		7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EA65F7D17A8963CEB0C93A7 /* RootView.swift */; };
 		7B88479A50EA88C0D21D09FC /* ScreenShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57CEE982DCE5C7A993AF60EE /* ScreenShots.swift */; };
+		7CC42779E409D284F64DDAFA /* ProfileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19333C7BD68AD736A1E7548C /* ProfileView.swift */; };
 		86335EC9AB34FC4FEC2D68DE /* ReminderRoundTrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05C7634E6001D7B6961C3F5D /* ReminderRoundTrip.swift */; };
 		A80CEC56CBCC80940864D23C /* BriefingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78B123A9C75E942523471470 /* BriefingStore.swift */; };
 		B72D8331A2067812701AEB0B /* SuggestionCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F50BC045E77CF7A5B31FB00 /* SuggestionCenterTests.swift */; };
@@ -58,6 +59,7 @@
 		05C7634E6001D7B6961C3F5D /* ReminderRoundTrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReminderRoundTrip.swift; sourceTree = "<group>"; };
 		0F50BC045E77CF7A5B31FB00 /* SuggestionCenterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionCenterTests.swift; sourceTree = "<group>"; };
 		10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderSettingsView.swift; sourceTree = "<group>"; };
+		19333C7BD68AD736A1E7548C /* ProfileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileView.swift; sourceTree = "<group>"; };
 		1975DA798B56D216D1D4FDB5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		1FFE86220E9453E5EE1EC4B1 /* CrabAgentApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrabAgentApp.swift; sourceTree = "<group>"; };
 		25641A72A422B280626AB033 /* catalog.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = catalog.json; sourceTree = "<group>"; };
@@ -121,6 +123,7 @@
 				E8254BE459657A0A4D2728AB /* Info.plist */,
 				4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */,
 				8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */,
+				19333C7BD68AD736A1E7548C /* ProfileView.swift */,
 				10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */,
 				8EA65F7D17A8963CEB0C93A7 /* RootView.swift */,
 				8303483F6F243A4661209332 /* SuggestionCenter.swift */,
@@ -341,6 +344,7 @@
 				566EC2646B2B0D78F31A3C1B /* CrabAgentApp.swift in Sources */,
 				6C6D21E0448735A752A7999F /* MemoryPanelView.swift in Sources */,
 				41469361A733E7763855F665 /* NotificationRouter.swift in Sources */,
+				7CC42779E409D284F64DDAFA /* ProfileView.swift in Sources */,
 				EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */,
 				7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */,
 				CC2FD1818F780A0055C5A642 /* SuggestionCenter.swift in Sources */,

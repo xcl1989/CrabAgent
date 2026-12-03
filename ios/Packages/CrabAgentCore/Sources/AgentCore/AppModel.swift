@@ -375,6 +375,56 @@ public final class AppModel {
         return result
     }
 
+    /// User-authored fact ("告诉助手一件事"). Always asserted; sensitive
+    /// text is kept but starts with sending off.
+    @discardableResult
+    public func addProfileEntry(_ draft: ProfileEditor.Draft) async -> Result<Memory, ProfileEditor.Rejection> {
+        if let rejection = ProfileEditor.validate(draft) { return .failure(rejection) }
+        let existing = await memories.all()
+        let outcome = ProfileEditor.memory(from: draft, existing: existing)
+        guard await memories.apply(outcome) else { return .failure(.empty) }
+        memoryRevision &+= 1
+        switch outcome {
+        case .inserted(let m): return .success(m)
+        case .superseded(_, let new): return .success(new)
+        case .conflictPending(let m): return .success(m)
+        case .rejected: return .failure(.empty)
+        }
+    }
+
+    @discardableResult
+    public func editMemory(_ id: UUID, content: String) async -> Bool {
+        guard await memories.edit(id: id, content: content) else { return false }
+        memoryRevision &+= 1
+        return true
+    }
+
+    @discardableResult
+    public func setMemorySendable(_ id: UUID, _ allowed: Bool) async -> Bool {
+        guard await memories.setAllowsModelSend(id: id, allowed) else { return false }
+        memoryRevision &+= 1
+        return true
+    }
+
+    /// Readable summary for the profile header: what the assistant currently
+    /// believes about the user, confirmed entries only.
+    public struct ProfileSummary: Sendable, Equatable {
+        public var profile: [Memory]
+        public var preferences: [Memory]
+        public var ongoing: [Memory]
+        public var pinnedLine: String?
+    }
+
+    public func profileSummary() async -> ProfileSummary {
+        let all = await memories.all().filter { !$0.archived && $0.confidence == .asserted }
+        let profile = all.filter { $0.layer == .profile }.sorted { ($0.pinned ? 0 : 1, -$0.revision) < ($1.pinned ? 0 : 1, -$1.revision) }
+        let prefs = all.filter { $0.layer == .preference }.sorted { $0.validFrom > $1.validFrom }
+        let ongoing = all.filter { $0.layer == .state && $0.isRecallable(now: .now) }.sorted { $0.validFrom > $1.validFrom }
+        let pinned = profile.first { $0.pinned }
+        return .init(profile: profile, preferences: prefs, ongoing: ongoing,
+                     pinnedLine: pinned.map { "关于我：" + $0.content })
+    }
+
     public func resolveMemory(_ id: UUID, keep: Bool) async -> Bool {
         let saved = if keep { await memories.confirm(id: id, now: .now) } else { await memories.delete(id: id) }
         if saved { memoryRevision &+= 1 }

@@ -12,6 +12,7 @@ struct TodayView: View {
     let onMemories: () -> Void
     let onSettings: () -> Void
     let onOpenSuggestion: (String) -> Void
+    let onTellAssistant: () -> Void
     @State private var addReminder = false
     @State private var pending = 0
     @State private var notice: String?
@@ -178,6 +179,7 @@ struct TodayView: View {
         Group {
             shortcut("记个提醒", icon: "bell.badge", action: { notice = nil; addReminder = true })
             shortcut("交给助手", icon: "bubble.left", action: onChat)
+            shortcut("告诉助手一件事", icon: "person.badge.plus", action: onTellAssistant)
         }
     }
 
