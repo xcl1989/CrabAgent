@@ -49,11 +49,24 @@ final class SystemSchedule: ReminderWriting {
     private(set) var state: CalendarState = .unconnected
     private(set) var busy: [BusyBlock] = []
     private(set) var entries: [Entry] = []
+    /// Events in the next 24 h that carry a title (detailed mode only).
+    private(set) var upcoming: [Entry] = []
+    /// Bumped on every `refresh()` so observers recompute suggestions when
+    /// the calendar data (not just the mode) changes.
+    private(set) var dataRevision = 0
     private(set) var day = Date.now
     private(set) var requestingCalendar = false
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        #if DEBUG
+        if let forced = ProcessInfo.processInfo.environment["UITEST_CALENDAR_MODE"],
+           let forcedMode = Mode(rawValue: forced) {
+            mode = forcedMode
+            defaults.set(forced, forKey: "localCalendarMode")
+            return
+        }
+        #endif
         mode = Mode(rawValue: defaults.string(forKey: "localCalendarMode") ?? "") ?? .off
     }
 
@@ -81,6 +94,8 @@ final class SystemSchedule: ReminderWriting {
         day = now
         busy = []
         entries = []
+        upcoming = []
+        dataRevision &+= 1
         guard mode != .off else { state = .unconnected; return }
         switch EKEventStore.authorizationStatus(for: .event) {
         case .denied, .restricted, .writeOnly: state = .blocked; return
@@ -98,6 +113,14 @@ final class SystemSchedule: ReminderWriting {
                 BusyBlock(start: $0.startDate, end: $0.endDate)
             }, within: interval)
         } else {
+            let horizon = now.addingTimeInterval(24 * 3600)
+            let upcomingPredicate = store.predicateForEvents(withStart: now, end: horizon, calendars: nil)
+            upcoming = store.events(matching: upcomingPredicate)
+                .filter { $0.status != .canceled && $0.endDate > now && !$0.isAllDay }
+                .sorted { $0.startDate < $1.startDate }
+                .map { Entry(id: "\($0.calendarItemIdentifier):\($0.startDate.timeIntervalSinceReferenceDate)",
+                             start: $0.startDate, end: $0.endDate, isAllDay: false,
+                             title: $0.title ?? "未命名日程", location: $0.location, attendees: []) }
             entries = events.sorted { $0.startDate < $1.startDate }.map { event in
                 Entry(id: "\(event.calendarItemIdentifier):\(event.startDate.timeIntervalSinceReferenceDate)",
                       start: event.startDate, end: event.endDate, isAllDay: event.isAllDay,
@@ -134,6 +157,33 @@ final class SystemSchedule: ReminderWriting {
         do { try store.save(reminder, commit: true) }
         catch { throw Failure.saveFailed }
     }
+
+    #if DEBUG
+    /// UI-test hook: clear earlier seeds, then write one event ~40 min out.
+    /// Runs as a single task so cleanup and seed are strictly ordered.
+    func seedDebugEvent(title: String, clearingFirst: Bool) {
+        let eventStore = store
+        Task { @MainActor in
+            if EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+                _ = try? await eventStore.requestFullAccessToEvents()
+            }
+            if clearingFirst {
+                let predicate = eventStore.predicateForEvents(withStart: .now.addingTimeInterval(-86_400), end: .now.addingTimeInterval(3 * 86_400), calendars: nil)
+                for old in eventStore.events(matching: predicate) where old.title?.hasPrefix("评审建议") == true {
+                    _ = try? eventStore.remove(old, span: .thisEvent, commit: true)
+                }
+            }
+            guard let calendar = eventStore.defaultCalendarForNewEvents else { refresh(); return }
+            let ekEvent = EKEvent(eventStore: eventStore)
+            ekEvent.calendar = calendar
+            ekEvent.title = title
+            ekEvent.startDate = .now.addingTimeInterval(40 * 60)
+            ekEvent.endDate = .now.addingTimeInterval(100 * 60)
+            do { try eventStore.save(ekEvent, span: .thisEvent, commit: true) } catch { print("seed failed: \(error)") }
+            refresh()
+        }
+    }
+    #endif
 
     private static var calendarAuthorized: Bool {
         EKEventStore.authorizationStatus(for: .event) == .fullAccess

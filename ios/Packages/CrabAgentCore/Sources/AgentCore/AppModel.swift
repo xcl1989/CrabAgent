@@ -319,7 +319,7 @@ public final class AppModel {
         guard !extractionRunning else { return lastExtraction }
         extractionRunning = true
         defer { extractionRunning = false }
-        let service = MemoryExtractionService(store: work, memories: memories, transport: makeExtractionTransport())
+        let service = MemoryExtractionService(store: work, memories: memories, transport: makeTextTransport())
         let reports = await service.runAll()
         var summary = ExtractionSummary()
         for (_, r) in reports {
@@ -333,7 +333,8 @@ public final class AppModel {
         return summary
     }
 
-    private func makeExtractionTransport() -> (any TextCompletionTransport)? {
+    /// Shared by memory extraction and briefings: same provider, same headers.
+    public func makeTextTransport() -> (any TextCompletionTransport)? {
         guard let (instance, _) = configuredProvider(), let secret = providers.secret(for: instance) else { return nil }
         let baseURL = URL(string: instance.resolvedBaseURL(catalog: catalog)) ?? URL(string: "https://invalid.local/v1")!
         return HTTPTextTransport(config: .init(

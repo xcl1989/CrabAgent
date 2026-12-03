@@ -1,6 +1,7 @@
 import AgentCore
 import ProviderKit
 import SwiftUI
+import UserNotifications
 #if DEBUG
 import WorkStore
 #endif
@@ -9,6 +10,9 @@ import WorkStore
 struct CrabAgentApp: App {
     @State private var model: AppModel
     @State private var schedule: SystemSchedule
+    @State private var suggestions: SuggestionCenter
+    @State private var briefings: BriefingStore
+    private let notificationRouter = NotificationRouter()
 
     init() {
         #if DEBUG
@@ -40,6 +44,23 @@ struct CrabAgentApp: App {
         #endif
         appModel.reminderWriter = schedule
         _schedule = State(initialValue: schedule)
+        #if DEBUG
+        let suggestionCenter = SuggestionCenter(defaults: testRoot.flatMap { UserDefaults(suiteName: $0.lastPathComponent) } ?? .standard)
+        #else
+        let suggestionCenter = SuggestionCenter()
+        #endif
+        _suggestions = State(initialValue: suggestionCenter)
+        let briefingStore = BriefingStore()
+        briefingStore.modelConfigured = appModel.canChat
+        briefingStore.service = BriefingService(transport: appModel.makeTextTransport())
+        briefingStore.memoryProvider = { await appModel.memories.all() }
+        _briefings = State(initialValue: briefingStore)
+        notificationRouter.attach(suggestionCenter)
+        #if DEBUG
+        if let title = env["UITEST_SEED_EVENT"], !title.isEmpty {
+            schedule.seedDebugEvent(title: title, clearingFirst: env["UITEST_CLEAN_EVENTS"] == "1")
+        }
+        #endif
         _model = State(initialValue: appModel)
     }
 
@@ -58,6 +79,8 @@ struct CrabAgentApp: App {
             RootView()
                 .environment(model)
                 .environment(schedule)
+                .environment(suggestions)
+                .environment(briefings)
         }
     }
 }

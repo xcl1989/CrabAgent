@@ -6,14 +6,19 @@ import WorkStore
 struct TodayView: View {
     @Environment(AppModel.self) private var model
     @Environment(SystemSchedule.self) private var schedule
+    @Environment(SuggestionCenter.self) private var suggestions
     let onChat: () -> Void
     let onContinue: (String) -> Void
     let onMemories: () -> Void
     let onSettings: () -> Void
+    let onOpenSuggestion: (String) -> Void
     @State private var addReminder = false
     @State private var pending = 0
     @State private var notice: String?
     @State private var workError = false
+    /// Set by the owner (e.g. from a briefing "加提醒"); consumed once.
+    var prefillReminder: ReminderDraft? = nil
+    @State private var pendingPrefill: ReminderDraft?
 
     private var followUps: [Conversation] { model.activeConversations.filter { $0.followUp == true } }
     private var recent: [Conversation] {
@@ -43,6 +48,7 @@ struct TodayView: View {
                             .font(.subheadline).foregroundStyle(.teal)
                             .accessibilityIdentifier("reminder-saved")
                     }
+                    if !suggestions.current.isEmpty { suggestionList }
                     VStack(alignment: .leading, spacing: 12) {
                         Text("继续处理").font(.title3.bold()).accessibilityAddTraits(.isHeader)
                         if followUps.isEmpty && recent.isEmpty {
@@ -74,8 +80,12 @@ struct TodayView: View {
             .refreshable { schedule.refresh(); await refreshInbox() }
             .task(id: model.memoryRevision) { await refreshInbox() }
             .alert("没有更新跟进状态", isPresented: $workError) { Button("好", role: .cancel) {} }
+            .onChange(of: prefillReminder?.title) { _, _ in
+                if let draft = prefillReminder { pendingPrefill = draft; addReminder = true }
+            }
             .sheet(isPresented: $addReminder) {
-                ReminderEditor { draft in
+                ReminderEditor(initialTitle: pendingPrefill?.title ?? "", initialDue: pendingPrefill?.due ?? .now.addingTimeInterval(3600)) { draft in
+                    pendingPrefill = nil
                     notice = "已添加提醒：\(draft.title)"
                     addReminder = false
                 }
@@ -105,6 +115,62 @@ struct TodayView: View {
                     Image(systemName: "checkmark.circle").font(.title3).frame(width: 44, height: 44)
                 }.accessibilityLabel("完成跟进：\(item.title)")
             }
+        }
+    }
+
+    /// Shows what the engine decided *and* why, so it never reads as the
+    /// assistant guessing. Each row has one obvious action.
+    private var suggestionList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("提醒我").font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            ForEach(suggestions.current.prefix(4)) { item in
+                HStack(spacing: 12) {
+                    Image(systemName: icon(for: item)).foregroundStyle(.orange).frame(width: 22)
+                    Button(action: { onOpenSuggestion(item.id) }) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(primary(item)).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                            Text(secondary(item)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    if case .event = item, suggestions.authorization == .denied {
+                        Button("开通知") { openAppSettings() }.font(.caption.weight(.semibold))
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 4)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                .accessibilityElement(children: .contain)
+            }
+            if suggestions.current.count > 4 {
+                Text("还有 \(suggestions.current.count - 4) 条，在设置里调整提醒方式。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func icon(for item: Suggestion) -> String {
+        switch item {
+        case .event: "calendar.badge.clock"
+        case .followUp: "flag"
+        case .memoryInbox: "checkmark.bubble"
+        }
+    }
+
+    private func primary(_ item: Suggestion) -> String {
+        switch item {
+        case .event(_, let title, let start, _):
+            return "\(title) · \(start.formatted(Date.RelativeFormatStyle(presentation: .named, locale: Locale(identifier: "zh_CN"))))"
+        case .followUp(_, let title, _): return "跟进：\(title)"
+        case .memoryInbox(let count): return "\(count) 条记忆等你确认"
+        }
+    }
+
+    private func secondary(_ item: Suggestion) -> String {
+        switch item {
+        case .event(_, _, _, let location): return location?.isEmpty == false ? location! : "到时会提醒你" + (suggestions.authorization == .denied ? "（通知已关闭）" : "")
+        case .followUp(_, _, let last): return "上次处理是 " + last.formatted(Date.RelativeFormatStyle(presentation: .named, locale: Locale(identifier: "zh_CN"))) + "，接着做吧"
+        case .memoryInbox: return "确认后助手才会记住并使用"
         }
     }
 
@@ -197,10 +263,16 @@ struct TodayView: View {
 
 struct ReminderEditor: View {
     @Environment(SystemSchedule.self) private var schedule
+    @Environment(SuggestionCenter.self) private var suggestions
     @Environment(\.dismiss) private var dismiss
     let onSaved: (ReminderDraft) -> Void
-    @State private var title = ""
-    @State private var due = Date.now.addingTimeInterval(3600)
+    @State private var title: String
+    @State private var due: Date
+    init(initialTitle: String = "", initialDue: Date = .now.addingTimeInterval(3600), onSaved: @escaping (ReminderDraft) -> Void) {
+        self.onSaved = onSaved
+        _title = State(initialValue: initialTitle)
+        _due = State(initialValue: initialDue)
+    }
     @State private var saving = false
     @State private var errorMessage: String?
     @State private var needsSettings = false

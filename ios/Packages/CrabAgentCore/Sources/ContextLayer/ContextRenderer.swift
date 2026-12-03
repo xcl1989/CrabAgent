@@ -49,6 +49,9 @@ public enum ContextRenderer {
     /// switch after selection still blocks the entry.
     public static func maySend(_ memory: Memory) -> Bool {
         memory.allowsModelSend && memory.sensitivity != .private
+            && !MemoryWriter.sensitivePatterns.contains { pattern in
+                !pattern.isEmpty && memory.content.range(of: pattern, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
     }
 
     /// Per-turn dedupe key for the injection snapshot (mirrors desktop's
