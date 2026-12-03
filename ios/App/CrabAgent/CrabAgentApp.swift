@@ -12,6 +12,7 @@ struct CrabAgentApp: App {
     @State private var schedule: SystemSchedule
     @State private var suggestions: SuggestionCenter
     @State private var briefings: BriefingStore
+    @State private var identity: AssistantIdentity
     private let notificationRouter = NotificationRouter()
 
     init() {
@@ -55,6 +56,12 @@ struct CrabAgentApp: App {
         briefingStore.service = BriefingService(transport: appModel.makeTextTransport())
         briefingStore.memoryProvider = { await appModel.memories.all() }
         _briefings = State(initialValue: briefingStore)
+        #if DEBUG
+        let identityStore = AssistantIdentity(defaults: testRoot.flatMap { UserDefaults(suiteName: $0.lastPathComponent) })
+        #else
+        let identityStore = AssistantIdentity()
+        #endif
+        _identity = State(initialValue: identityStore)
         notificationRouter.attach(suggestionCenter)
         #if DEBUG
         if let title = env["UITEST_SEED_EVENT"], !title.isEmpty {
@@ -81,6 +88,7 @@ struct CrabAgentApp: App {
                 .environment(schedule)
                 .environment(suggestions)
                 .environment(briefings)
+                .environment(identity)
         }
     }
 }

@@ -33,6 +33,8 @@ targets:
         product: ContextLayer
       - package: CrabAgentCore
         product: WorkStore
+      - target: CrabAgentWidget
+        embed: true
     info:
       path: CrabAgent/Info.plist
       properties:
@@ -49,18 +51,47 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         ITSAppUsesNonExemptEncryption: false
+        CFBundleURLTypes:
+          - CFBundleURLName: com.crabagent.ios.assistant
+            CFBundleURLSchemes: [crabagent]
         NSCalendarsFullAccessUsageDescription: 用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。
         NSRemindersFullAccessUsageDescription: 用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。
         CFBundleIcons:
           CFBundlePrimaryIcon:
             CFBundleIconName: AppIcon
             CFBundleIconFiles: [AppIcon]
+    entitlements:
+      path: CrabAgent/CrabAgent.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.crabagent.ios]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: false
         SWIFT_EMIT_LOC_STRINGS: yes
+  CrabAgentWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: CrabAgentWidget
+    dependencies:
+      - package: CrabAgentCore
+        product: AgentCore
+    info:
+      path: CrabAgentWidget/Info.plist
+      properties:
+        CFBundleDisplayName: 助理
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: CrabAgentWidget/CrabAgentWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.crabagent.ios]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios.widget
+        TARGETED_DEVICE_FAMILY: "1,2"
   CrabAgentTests:
     type: bundle.unit-test
     platform: iOS

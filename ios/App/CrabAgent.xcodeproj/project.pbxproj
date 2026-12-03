@@ -10,6 +10,8 @@
 		0B71DF024E270E242083A26A /* TodayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B1FE25ACCED172D4504493D /* TodayView.swift */; };
 		0E5926BAF7BEEE219DE5F3D9 /* ContextLayer in Frameworks */ = {isa = PBXBuildFile; productRef = 314C6AE4C105DEEB5D1FEBD9 /* ContextLayer */; };
 		164270A3ADB188A5BD40377F /* ProviderKit in Frameworks */ = {isa = PBXBuildFile; productRef = 9272DBDB2258EE8751352F58 /* ProviderKit */; };
+		24BC544B1BF1FDB75D096D3B /* CrabAgentWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D06860BC60AA0A41AE07F856 /* CrabAgentWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		26DD21A4CB3C7C80246E059E /* AssistantIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80B8E46DB3B49260DB3312F4 /* AssistantIdentity.swift */; };
 		2BA6022032CB2F7A48F62FCF /* WorkStore in Frameworks */ = {isa = PBXBuildFile; productRef = D9430B8E84C45BB329407D27 /* WorkStore */; };
 		397DC659D0D7B8ABFAB4D4DC /* ConversationListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E571A4D33739501421BA811 /* ConversationListView.swift */; };
 		41469361A733E7763855F665 /* NotificationRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */; };
@@ -21,10 +23,13 @@
 		566EC2646B2B0D78F31A3C1B /* CrabAgentApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FFE86220E9453E5EE1EC4B1 /* CrabAgentApp.swift */; };
 		6395C58E88E9D229320F98F0 /* CrabAgentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02EA06B91B48CA562D75AD04 /* CrabAgentTests.swift */; };
 		6C6D21E0448735A752A7999F /* MemoryPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */; };
+		786660A4239FF87BA872E621 /* AssistantWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9473D6D109B3E2F454F41508 /* AssistantWidget.swift */; };
 		7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EA65F7D17A8963CEB0C93A7 /* RootView.swift */; };
 		7B88479A50EA88C0D21D09FC /* ScreenShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57CEE982DCE5C7A993AF60EE /* ScreenShots.swift */; };
 		7CC42779E409D284F64DDAFA /* ProfileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19333C7BD68AD736A1E7548C /* ProfileView.swift */; };
 		86335EC9AB34FC4FEC2D68DE /* ReminderRoundTrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05C7634E6001D7B6961C3F5D /* ReminderRoundTrip.swift */; };
+		88EBB8E9F0655237C50DCB52 /* ShortcutGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72D89677BCCB097E7554BFD9 /* ShortcutGuide.swift */; };
+		919C96F6B832E21161D776FA /* AssistantNameSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE138E5D045520DF2BE3CDB5 /* AssistantNameSection.swift */; };
 		A80CEC56CBCC80940864D23C /* BriefingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78B123A9C75E942523471470 /* BriefingStore.swift */; };
 		B72D8331A2067812701AEB0B /* SuggestionCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F50BC045E77CF7A5B31FB00 /* SuggestionCenterTests.swift */; };
 		BB1D667530DE61145FBAA667 /* ArtifactPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */; };
@@ -34,6 +39,7 @@
 		E29464C8463A111D344BB2F3 /* SystemSchedule.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */; };
 		E2B059D6C8F80CB888A84560 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0B33D8F37072D522BA4255 /* ChatView.swift */; };
 		EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */; };
+		F6C1DB04110FF9DA75075B13 /* AgentCore in Frameworks */ = {isa = PBXBuildFile; productRef = C377350B4EFF8EFB0ED54373 /* AgentCore */; };
 		FB64DA71E579FF9E89D95160 /* SuggestionFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3B5488F5C8560AABF93E25F /* SuggestionFlow.swift */; };
 /* End PBXBuildFile section */
 
@@ -52,7 +58,28 @@
 			remoteGlobalIDString = D781E953C9924915DFEEAB52;
 			remoteInfo = CrabAgent;
 		};
+		FB1639D37C0C43A645CE0A5D /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 57CE683A5635B82DF580BDFC /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8639F98E1A9B372F89BE3C89;
+			remoteInfo = CrabAgentWidget;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		1A39A811773786D3FA2C8A49 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				24BC544B1BF1FDB75D096D3B /* CrabAgentWidget.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		02EA06B91B48CA562D75AD04 /* CrabAgentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrabAgentTests.swift; sourceTree = "<group>"; };
@@ -75,15 +102,23 @@
 		6262DFFD3C5A24E7782DF031 /* CrabAgentCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CrabAgentCore; path = ../Packages/CrabAgentCore; sourceTree = SOURCE_ROOT; };
 		718B265440A5A446447879C1 /* CrabAgentTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CrabAgentTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		71DF36E8CFB0A4F0255566F1 /* CrabAgentUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrabAgentUITests.swift; sourceTree = "<group>"; };
+		72D89677BCCB097E7554BFD9 /* ShortcutGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutGuide.swift; sourceTree = "<group>"; };
 		78B123A9C75E942523471470 /* BriefingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BriefingStore.swift; sourceTree = "<group>"; };
+		7AC669A55826B6493C565382 /* CrabAgent.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgent.entitlements; sourceTree = "<group>"; };
+		80B8E46DB3B49260DB3312F4 /* AssistantIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantIdentity.swift; sourceTree = "<group>"; };
 		8303483F6F243A4661209332 /* SuggestionCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionCenter.swift; sourceTree = "<group>"; };
 		8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationRouter.swift; sourceTree = "<group>"; };
 		8EA65F7D17A8963CEB0C93A7 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		9473D6D109B3E2F454F41508 /* AssistantWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantWidget.swift; sourceTree = "<group>"; };
+		A9D265AA7184F967E65D7A6C /* CrabAgentWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgentWidget.entitlements; sourceTree = "<group>"; };
 		B3B5488F5C8560AABF93E25F /* SuggestionFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionFlow.swift; sourceTree = "<group>"; };
 		C9AAFE18C4FD59663778C094 /* BriefingCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BriefingCard.swift; sourceTree = "<group>"; };
+		D06860BC60AA0A41AE07F856 /* CrabAgentWidget.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = CrabAgentWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		DA41989FE502F70B28284EE4 /* CrabAgentUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CrabAgentUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DC0B33D8F37072D522BA4255 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
+		DE138E5D045520DF2BE3CDB5 /* AssistantNameSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantNameSection.swift; sourceTree = "<group>"; };
 		E8254BE459657A0A4D2728AB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		F3EB81655E5E35C3B7C035F7 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -95,6 +130,14 @@
 				164270A3ADB188A5BD40377F /* ProviderKit in Frameworks */,
 				0E5926BAF7BEEE219DE5F3D9 /* ContextLayer in Frameworks */,
 				2BA6022032CB2F7A48F62FCF /* WorkStore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E9D8B6533F3ECE891EDD073B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F6C1DB04110FF9DA75075B13 /* AgentCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -117,11 +160,14 @@
 			children = (
 				273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */,
 				1975DA798B56D216D1D4FDB5 /* Assets.xcassets */,
+				80B8E46DB3B49260DB3312F4 /* AssistantIdentity.swift */,
 				3F2834A921C34009F6CB124D /* AssistantIntents.swift */,
+				DE138E5D045520DF2BE3CDB5 /* AssistantNameSection.swift */,
 				C9AAFE18C4FD59663778C094 /* BriefingCard.swift */,
 				78B123A9C75E942523471470 /* BriefingStore.swift */,
 				DC0B33D8F37072D522BA4255 /* ChatView.swift */,
 				2E571A4D33739501421BA811 /* ConversationListView.swift */,
+				7AC669A55826B6493C565382 /* CrabAgent.entitlements */,
 				1FFE86220E9453E5EE1EC4B1 /* CrabAgentApp.swift */,
 				E8254BE459657A0A4D2728AB /* Info.plist */,
 				4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */,
@@ -129,6 +175,7 @@
 				19333C7BD68AD736A1E7548C /* ProfileView.swift */,
 				10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */,
 				8EA65F7D17A8963CEB0C93A7 /* RootView.swift */,
+				72D89677BCCB097E7554BFD9 /* ShortcutGuide.swift */,
 				8303483F6F243A4661209332 /* SuggestionCenter.swift */,
 				0577B0CE29287F078A4FFE31 /* SuggestionSettingsSection.swift */,
 				5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */,
@@ -143,6 +190,16 @@
 				5666DE13E2FF8D7AFD28AC78 /* provider */,
 			);
 			path = contracts;
+			sourceTree = "<group>";
+		};
+		55AF0AF5F4D44D836B16F962 /* CrabAgentWidget */ = {
+			isa = PBXGroup;
+			children = (
+				9473D6D109B3E2F454F41508 /* AssistantWidget.swift */,
+				A9D265AA7184F967E65D7A6C /* CrabAgentWidget.entitlements */,
+				F3EB81655E5E35C3B7C035F7 /* Info.plist */,
+			);
+			path = CrabAgentWidget;
 			sourceTree = "<group>";
 		};
 		5666DE13E2FF8D7AFD28AC78 /* provider */ = {
@@ -177,6 +234,7 @@
 				5D38808382D26BEDF968E7C4 /* CrabAgent.app */,
 				718B265440A5A446447879C1 /* CrabAgentTests.xctest */,
 				DA41989FE502F70B28284EE4 /* CrabAgentUITests.xctest */,
+				D06860BC60AA0A41AE07F856 /* CrabAgentWidget.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -196,6 +254,7 @@
 				7B6CD58C4ABB006F6C122CD4 /* CrabAgent */,
 				757CCE03B271F89B1A49973F /* CrabAgentTests */,
 				0519DE0DF79842398DABEDB1 /* CrabAgentUITests */,
+				55AF0AF5F4D44D836B16F962 /* CrabAgentWidget */,
 				AB00E4F40552A393C9EEF422 /* Packages */,
 				7EC930A69FB828DE835F68C3 /* Products */,
 			);
@@ -222,6 +281,25 @@
 			productReference = 718B265440A5A446447879C1 /* CrabAgentTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		8639F98E1A9B372F89BE3C89 /* CrabAgentWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D2CACA11F6F9F7105FDFB9FD /* Build configuration list for PBXNativeTarget "CrabAgentWidget" */;
+			buildPhases = (
+				D0CB705FFAE3FE9C732FEF36 /* Sources */,
+				E9D8B6533F3ECE891EDD073B /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CrabAgentWidget;
+			packageProductDependencies = (
+				C377350B4EFF8EFB0ED54373 /* AgentCore */,
+			);
+			productName = CrabAgentWidget;
+			productReference = D06860BC60AA0A41AE07F856 /* CrabAgentWidget.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		B30D8CF31D1E4D0846D42769 /* CrabAgentUITests */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 177DFB22C8D51FC079CCD5F0 /* Build configuration list for PBXNativeTarget "CrabAgentUITests" */;
@@ -247,10 +325,12 @@
 				2A95851B833076D515F25E73 /* Sources */,
 				B89E3AD2C7902843A2E235D6 /* Resources */,
 				C150C7945B043BCC7CE38C69 /* Frameworks */,
+				1A39A811773786D3FA2C8A49 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				AA435C0B04E98A8B2B98FBA2 /* PBXTargetDependency */,
 			);
 			name = CrabAgent;
 			packageProductDependencies = (
@@ -273,6 +353,10 @@
 				LastUpgradeCheck = 2700;
 				TargetAttributes = {
 					2F5263BBD34F7126756C11BB = {
+						DevelopmentTeam = 79T8Z636Z6;
+						ProvisioningStyle = Automatic;
+					};
+					8639F98E1A9B372F89BE3C89 = {
 						DevelopmentTeam = 79T8Z636Z6;
 						ProvisioningStyle = Automatic;
 					};
@@ -305,6 +389,7 @@
 			projectRoot = "";
 			targets = (
 				D781E953C9924915DFEEAB52 /* CrabAgent */,
+				8639F98E1A9B372F89BE3C89 /* CrabAgentWidget */,
 				2F5263BBD34F7126756C11BB /* CrabAgentTests */,
 				B30D8CF31D1E4D0846D42769 /* CrabAgentUITests */,
 			);
@@ -340,7 +425,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB1D667530DE61145FBAA667 /* ArtifactPanelView.swift in Sources */,
+				26DD21A4CB3C7C80246E059E /* AssistantIdentity.swift in Sources */,
 				422D5732B69D912C7844E885 /* AssistantIntents.swift in Sources */,
+				919C96F6B832E21161D776FA /* AssistantNameSection.swift in Sources */,
 				4D47DE441E6F3BCA6EBE3E53 /* BriefingCard.swift in Sources */,
 				A80CEC56CBCC80940864D23C /* BriefingStore.swift in Sources */,
 				E2B059D6C8F80CB888A84560 /* ChatView.swift in Sources */,
@@ -351,6 +438,7 @@
 				7CC42779E409D284F64DDAFA /* ProfileView.swift in Sources */,
 				EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */,
 				7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */,
+				88EBB8E9F0655237C50DCB52 /* ShortcutGuide.swift in Sources */,
 				CC2FD1818F780A0055C5A642 /* SuggestionCenter.swift in Sources */,
 				DF49DA5563616CACEB573BD9 /* SuggestionSettingsSection.swift in Sources */,
 				E29464C8463A111D344BB2F3 /* SystemSchedule.swift in Sources */,
@@ -367,6 +455,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D0CB705FFAE3FE9C732FEF36 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				786660A4239FF87BA872E621 /* AssistantWidget.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -380,13 +476,35 @@
 			target = D781E953C9924915DFEEAB52 /* CrabAgent */;
 			targetProxy = 1C7D3332404C102C3707EDF6 /* PBXContainerItemProxy */;
 		};
+		AA435C0B04E98A8B2B98FBA2 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8639F98E1A9B372F89BE3C89 /* CrabAgentWidget */;
+			targetProxy = FB1639D37C0C43A645CE0A5D /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		0B447F8465F394EEF3C5B639 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CrabAgentWidget/CrabAgentWidget.entitlements;
+				INFOPLIST_FILE = CrabAgentWidget/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.crabagent.ios.widget;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 		0E85A06FF20A2BB8F906516A /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = CrabAgent/CrabAgent.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CrabAgent/Info.plist;
@@ -505,6 +623,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = CrabAgent/CrabAgent.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CrabAgent/Info.plist;
@@ -534,6 +653,22 @@
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CrabAgent.app/CrabAgent";
 			};
 			name = Debug;
+		};
+		CDC26AAF7CFA25743BFD12DA /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CrabAgentWidget/CrabAgentWidget.entitlements;
+				INFOPLIST_FILE = CrabAgentWidget/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.crabagent.ios.widget;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
 		};
 		D079DA1DCE79815AC3212490 /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -651,6 +786,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		D2CACA11F6F9F7105FDFB9FD /* Build configuration list for PBXNativeTarget "CrabAgentWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0B447F8465F394EEF3C5B639 /* Debug */,
+				CDC26AAF7CFA25743BFD12DA /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -672,6 +816,10 @@
 		9272DBDB2258EE8751352F58 /* ProviderKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = ProviderKit;
+		};
+		C377350B4EFF8EFB0ED54373 /* AgentCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AgentCore;
 		};
 		D9430B8E84C45BB329407D27 /* WorkStore */ = {
 			isa = XCSwiftPackageProductDependency;

@@ -23,6 +23,17 @@ enum AssistantInbox: Sendable {
         pending = .init(request: request, token: revision)
     }
 
+    /// `crabagent://assistant` or `crabagent://assistant?text=…`. Called
+    /// from `onOpenURL` (Shortcuts "Open URL", widget taps).
+    static func handle(url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "assistant" else { return false }
+        let text = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "text" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        submit((text?.isEmpty ?? true) ? nil : text)
+        return true
+    }
+
     static func take() -> Pending? {
         defer { pending = nil }
         return pending

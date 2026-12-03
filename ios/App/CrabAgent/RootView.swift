@@ -8,6 +8,7 @@ struct RootView: View {
     @Environment(SystemSchedule.self) private var schedule
     @Environment(SuggestionCenter.self) private var suggestions
     @Environment(BriefingStore.self) private var briefings
+    @Environment(AssistantIdentity.self) private var identity
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab: Tab = .today
     @State private var bootstrapped = false
@@ -70,6 +71,13 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in handleScene(phase) }
         .onChange(of: prefillDraft) { _, text in if let text { model.draft = text; prefillDraft = nil } }
         .onAppear { suggestions.onOpenSuggestion = { id in openBriefing(id: id) } }
+        .onOpenURL { url in
+            if AssistantInbox.handle(url: url) {
+                // Cold start: the box is consumed by the drain loop once ready.
+                // Warm: wake the loop immediately so it does not wait a tick.
+                AssistantInbox.revision &+= 1
+            }
+        }
         .task(id: "siri-inbox") { await drainAssistantInbox() }
     }
 
@@ -224,6 +232,7 @@ struct RootView: View {
                 } header: { Text("日程与隐私") } footer: {
                     Text("iOS 需要完整日历权限才能读取。基础模式仅使用忙碌时段；详情不写入记忆，也不会发送给 AI。")
                 }
+                AssistantNameSection()
                 SuggestionSettingsSection(schedule: schedule)
                 Section {
                     NavigationLink(destination: ProviderSettingsView()) {
