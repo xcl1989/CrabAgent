@@ -82,7 +82,7 @@ struct VoiceNoteSheet: View {
             }
 
             ScrollView {
-                Text(recorder.transcript.isEmpty ? "按住下面的按钮开始说话" : recorder.transcript)
+                Text(recorder.transcript.isEmpty ? "点下面的按钮开始说话" : recorder.transcript)
                     .font(recorder.transcript.isEmpty ? .body : .body.leading(.tight))
                     .foregroundStyle(recorder.transcript.isEmpty ? .secondary : .primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -96,7 +96,7 @@ struct VoiceNoteSheet: View {
             Button {
                 _Concurrency.Task { await toggleRecording() }
             } label: {
-                Label(recorder.isRecording ? "说完松开" : "按住说话",
+                Label(recorder.isRecording ? "说完，点这里结束" : "点一下开始说话",
                       systemImage: recorder.isRecording ? "stop.circle.fill" : "mic.fill")
                     .font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 54)
@@ -106,7 +106,7 @@ struct VoiceNoteSheet: View {
             .disabled(recorder.phase == .requestingPermission || recorder.phase == .preparingModel)
             .accessibilityIdentifier("voice-toggle")
 
-            Text("说完再点一下，助手会把待办、人名、截止时间整理出来，你确认后才保存。")
+            Text("点一下开始，再点一下结束。助手会把待办、人名、截止时间整理出来，你确认后才保存。")
                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
         .padding(20)

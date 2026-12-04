@@ -173,9 +173,12 @@ final class VoiceRecorder {
         // be a variant (zh_Hans_CN, zh_TW…) that is not literally in its list
         // even though an equivalent is; "unsupported configuration" is what
         // prepareToAnalyze throws in that case.
-        let supported = await DictationTranscriber.supportedLocale(equivalentTo: locale)
+        let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
         let resolved = supported ?? locale
-        let transcriber = DictationTranscriber(locale: resolved, preset: .progressiveLongDictation)
+        // Live mode: volatile results stream while speaking, final ones
+        // accumulate. DictationTranscriber is for bounded "take a note"
+        // segments and waits for an explicit end; this is a conversation.
+        let transcriber = SpeechTranscriber(locale: resolved, preset: .progressiveTranscription)
         phase = .preparingModel
         // On-device model: downloaded once, kept by the system afterwards.
         if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
@@ -236,13 +239,22 @@ final class VoiceRecorder {
         engine = input
 
         phase = .listening
-        task = _Concurrency.Task { [weak self] in
+        // Each result carries one segment, not the whole transcript:
+        // finals append, volatile replaces only the tail shown live.
+        task = _Concurrency.Task { @MainActor [weak self] in
+            var committed = ""
             do {
                 for try await result in transcriber.results {
                     guard let self else { break }
                     let text = String(result.text.characters)
-                    self.transcript = text
-                    self.isVolatile = true
+                    if result.isFinal {
+                        committed += (committed.isEmpty ? "" : " ") + text
+                        self.transcript = committed
+                        self.isVolatile = false
+                    } else {
+                        self.transcript = committed + (committed.isEmpty ? "" : " ") + text
+                        self.isVolatile = true
+                    }
                 }
             } catch is CancellationError {
             } catch {
@@ -261,7 +273,8 @@ final class VoiceRecorder {
         level: @escaping @Sendable (AVAudioPCMBuffer) -> Void, request: SFSpeechAudioBufferRecognitionRequest
     ) {
         // `append` is documented as safe to call from the audio thread.
-        node.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+        let bufferSize = AVAudioFrameCount(max(1024, min(format.sampleRate * 0.2, format.sampleRate * 0.4)))
+        node.installTap(onBus: 0, bufferSize: bufferSize, format: format) { buffer, _ in
             level(buffer)
             request.append(buffer)
         }
@@ -303,7 +316,11 @@ final class VoiceRecorder {
         continuation: AsyncStream<AnalyzerInput>.Continuation
     ) {
         let converter = target.flatMap { AVAudioConverter(from: format, to: $0) }
-        node.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+        // AVAudioNode documents [100, 400] ms as the supported tap size;
+        // a fixed 2048 frames is ~43 ms at 48 kHz and the engine may
+        // silently coalesce or drop.
+        let bufferSize = AVAudioFrameCount(max(1024, min(format.sampleRate * 0.2, format.sampleRate * 0.4)))
+        node.installTap(onBus: 0, bufferSize: bufferSize, format: format) { buffer, _ in
             level(buffer)
             let converted = target.map { VoiceRecorder.convert(buffer, using: converter, to: $0) } ?? buffer
             continuation.yield(AnalyzerInput(buffer: converted))

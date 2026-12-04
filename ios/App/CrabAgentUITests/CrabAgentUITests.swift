@@ -108,7 +108,7 @@ final class CrabAgentUITests: XCTestCase {
         XCTAssertTrue(app.buttons["语音速记"].waitForExistence(timeout: 8))
         app.buttons["语音速记"].tap()
         XCTAssertTrue(app.buttons["voice-toggle"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["按住下面的按钮开始说话"].exists)
+        XCTAssertTrue(app.staticTexts["点下面的按钮开始说话"].exists)
         app.buttons["关闭"].tap()
         XCTAssertTrue(app.staticTexts["今日日程"].waitForExistence(timeout: 5))
     }
