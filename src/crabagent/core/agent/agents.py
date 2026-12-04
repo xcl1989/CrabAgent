@@ -60,6 +60,8 @@ async def load_agent_registry() -> list[dict]:
                     "is_default": r.is_default,
                     "tools": tools_list,
                     "tool_permissions": tool_perms,
+                    "runtime": r.runtime or "llm",
+                    "runtime_config": r.runtime_config or "",
                 }
             )
     _registry_loaded = True
@@ -594,6 +596,80 @@ class BackgroundAgentResult:
     status: str
     result: str
 
+
+async def _spawn_acp_sub_agent(
+    agent_name: str,
+    task: str,
+    parent_context,
+    agent_def: dict,
+    *,
+    include_history: bool = False,
+    pipeline_run_id: int | None = None,
+    pipeline_step_id: str | None = None,
+    background: bool = False,
+    structured_result: bool = False,
+    options: dict | None = None,
+) -> str | BackgroundAgentResult:
+    """``runtime="acp"`` branch of ``spawn_sub_agent``.
+
+    The external agent needs an interactive channel for its permission prompts, so
+    background execution is refused outright (nobody may be watching to approve a
+    shell command). Depth still increments conceptually; the agent cannot delegate
+    further because it never receives CrabAgent's delegation tools.
+    ``options`` overrides model / thinking_level for this call only.
+    """
+    from crabagent.core.agent.agents import _running_sub_agents
+
+    if background:
+        error = f"Error: external agent '{agent_name}' cannot run in the background (permission prompts need a user)"
+        return BackgroundAgentResult("failed", error)
+
+    depth = parent_context.metadata.get("_sub_agent_depth", 0)
+    if depth >= 1:
+        error = "Error: cannot delegate (maximum nesting depth reached)"
+        return BackgroundAgentResult("failed", error) if structured_result else error
+
+    import uuid as _uuid
+
+    sub_id = f"{agent_name}_{_uuid.uuid4().hex[:8]}"
+    session_id = parent_context.metadata.get("session_id", "")
+    display_name = agent_def.get("display_name") or agent_name
+
+    _running_sub_agents[sub_id] = {
+        "session_id": session_id,
+        "agent_name": agent_name,
+        "display_name": display_name,
+        "task": task[:200],
+        "started_at": time.time(),
+        "runtime": "acp",
+    }
+    try:
+        from crabagent.core.acp.manager import run_acp_sub_agent
+
+        outcome = await run_acp_sub_agent(
+            agent_name,
+            task,
+            parent_context,
+            agent_def,
+            sub_id=sub_id,
+            session_id=session_id,
+            pipeline_run_id=pipeline_run_id,
+            pipeline_step_id=pipeline_step_id,
+            structured_result=structured_result,
+            include_history=include_history,
+            options=options,
+        )
+        failed = isinstance(outcome, BackgroundAgentResult) and outcome.status != "succeeded"
+        _running_sub_agents[sub_id].update({"status": "failed" if failed else "done"})
+        return outcome
+    except Exception as exc:
+        logger.exception("External agent %s failed", agent_name)
+        _running_sub_agents[sub_id].update({"status": "failed"})
+        error = f"Error: {exc}"
+        if structured_result:
+            return BackgroundAgentResult("failed", error)
+        return error
+
 async def spawn_sub_agent(
     agent_name: str,
     task: str,
@@ -604,7 +680,14 @@ async def spawn_sub_agent(
     pipeline_step_id: str | None = None,
     background: bool = False,
     structured_result: bool = False,
+    options: dict | None = None,
 ) -> str | BackgroundAgentResult:
+    """Spawn a sub-agent.
+
+    ``options`` is a per-call override bag. For ``runtime="acp"`` agents it accepts
+    ``model`` and ``thinking_level``; LLM sub-agents ignore it (their model comes from
+    the profile / cost-control map).
+    """
     from crabagent.core.agent.context import AgentContext
     from crabagent.core.agent.loop import run_agent
     from crabagent.core.agent.tools.registry import ToolRegistry
@@ -614,6 +697,20 @@ async def spawn_sub_agent(
     if not agent_def:
         error = f"Error: agent '{agent_name}' not found"
         return BackgroundAgentResult("failed", error) if background or structured_result else error
+
+    if agent_def.get("runtime") == "acp":
+        return await _spawn_acp_sub_agent(
+            agent_name,
+            task,
+            parent_context,
+            agent_def,
+            include_history=include_history,
+            pipeline_run_id=pipeline_run_id,
+            pipeline_step_id=pipeline_step_id,
+            background=background,
+            structured_result=structured_result,
+            options=options,
+        )
 
     sub_registry = ToolRegistry()
 

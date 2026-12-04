@@ -14,7 +14,9 @@ logger = logging.getLogger(__name__)
         "Delegate a task to a specialized sub-agent. "
         "The sub-agent works independently with its own tools and reports back. "
         "Use for research, analysis, coding, writing, or any task that benefits from a dedicated expert. "
-        "Multiple delegates can be called in sequence for multi-step workflows."
+        "Multiple delegates can be called in sequence for multi-step workflows. "
+        "External (ACP) agents such as 'antigravity' accept `options` to pick the model and "
+        "thinking level for this call; run list_agents to see the values your account offers."
     ),
     parameters={
         "type": "object",
@@ -23,7 +25,7 @@ logger = logging.getLogger(__name__)
                 "type": "string",
                 "description": (
                     "Name of the agent to delegate to "
-                    "(e.g., 'researcher', 'analyst', 'coder', 'writer'). "
+                    "(e.g., 'researcher', 'analyst', 'coder', 'writer', 'antigravity'). "
                     "Use list_agents to see available agents."
                 ),
             },
@@ -31,22 +33,39 @@ logger = logging.getLogger(__name__)
                 "type": "string",
                 "description": "The task description for the sub-agent. Be specific about what you need.",
             },
+            "options": {
+                "type": "object",
+                "description": (
+                    "Optional per-call overrides. Only honoured for external (ACP) agents: "
+                    '{"model": "<bare model id, e.g. gemini-4-carbon>", "thinking_level": "low|medium|high|xhigh"}. '
+                    "Omit to use the agent profile's defaults."
+                ),
+                "properties": {
+                    "model": {"type": "string"},
+                    "thinking_level": {"type": "string", "enum": ["low", "medium", "high", "xhigh"]},
+                },
+                "additionalProperties": False,
+            },
         },
         "required": ["agent_name", "task"],
     },
     metadata={"source": "builtin", "category": "agent"},
 )
-async def delegate_task(agent_name: str, task: str, context=None) -> str:
+async def delegate_task(agent_name: str, task: str, options: dict | None = None, context=None) -> str:
     if context is None:
         return "Error: agent delegation requires an active session"
     from crabagent.core.agent.agents import spawn_sub_agent
 
-    return await spawn_sub_agent(agent_name, task, context)
+    return await spawn_sub_agent(agent_name, task, context, options=options or None)
 
 
 @registry.register(
     name="list_agents",
-    description="List all available agent team members with their roles, goals, and capabilities.",
+    description=(
+        "List all available agent team members with their roles, goals, and capabilities. "
+        "For external (ACP) agents also shows the account's available models and thinking levels "
+        "that can be passed to delegate_task via `options`."
+    ),
     parameters={"type": "object", "properties": {}},
     metadata={"source": "builtin", "category": "agent"},
 )
@@ -60,12 +79,44 @@ async def list_agents() -> str:
     lines = ["# Agent Team\n"]
     for a in agents:
         lines.append(f"**{a['display_name']}** (`{a['name']}`)")
+        if a.get("runtime") == "acp":
+            lines.append("  Type: External agent (runs its own loop and tools via ACP)")
+            lines.append('  Per-call options: delegate_task(..., options={"model": <id>, "thinking_level": <level>})')
+            catalogue = await _acp_model_catalogue(a)
+            if catalogue:
+                lines.append(f"  Models: {', '.join(m['id'] for m in catalogue['models'])}")
+                lines.append(f"  Thinking levels: {', '.join(catalogue['thinking_levels'])}")
+                lines.append(
+                    "  Note: Gemini models are always available; Claude/other third-party models are "
+                    "only offered to JetBrains/Android Studio/Zed/Xcode and may be silently ignored here."
+                )
         lines.append(f"  Role: {a['role']}")
         lines.append(f"  Goal: {a['goal']}")
         if a.get("model"):
             lines.append(f"  Model: {a['model']}")
         lines.append("")
     return "\n".join(lines)
+
+
+async def _acp_model_catalogue(agent_def: dict) -> dict | None:
+    """Account's model catalogue for an ACP agent; ``None`` when unavailable (cached upstream)."""
+    try:
+        import json as _json
+
+        from crabagent.core.acp.manager import list_available_models
+
+        cfg = {}
+        raw = agent_def.get("runtime_config")
+        if isinstance(raw, dict):
+            cfg = raw
+        elif raw:
+            try:
+                cfg = _json.loads(raw)
+            except ValueError:
+                cfg = {}
+        return await list_available_models(str(cfg.get("command") or "agy"))
+    except Exception:
+        return None
 
 
 @registry.register(
@@ -291,19 +342,31 @@ async def run_pipeline(steps: list[dict], context=None) -> str:
         if dep_context:
             task_text = f"{task_text}\n\n## Dependency Results{dep_context}"
         await context.event_bus.emit(
-            AgentEvent(type=EventType.PIPELINE_STEP_START,
-                       data={"step_id": sid, "agent_name": step["agent_name"], "task": step["task"][:200]})
+            AgentEvent(
+                type=EventType.PIPELINE_STEP_START,
+                data={"step_id": sid, "agent_name": step["agent_name"], "task": step["task"][:200]},
+            )
         )
         t0 = _time.time()
         outcome = await spawn_sub_agent(
-            step["agent_name"], task_text, context,
-            pipeline_run_id=pipeline_run_id, pipeline_step_id=sid, structured_result=True,
+            step["agent_name"],
+            task_text,
+            context,
+            pipeline_run_id=pipeline_run_id,
+            pipeline_step_id=sid,
+            structured_result=True,
         )
         await context.event_bus.emit(
-            AgentEvent(type=EventType.PIPELINE_STEP_END,
-                       data={"step_id": sid, "agent_name": step["agent_name"],
-                             "result": outcome.result[:500], "elapsed": round(_time.time() - t0, 1),
-                             "status": outcome.status})
+            AgentEvent(
+                type=EventType.PIPELINE_STEP_END,
+                data={
+                    "step_id": sid,
+                    "agent_name": step["agent_name"],
+                    "result": outcome.result[:500],
+                    "elapsed": round(_time.time() - t0, 1),
+                    "status": outcome.status,
+                },
+            )
         )
         return outcome
 
@@ -495,13 +558,24 @@ async def plan_task(task: str, context=None) -> str:
 @registry.register(
     name="delegate_background",
     description="Start a background sub-agent. Tools are disabled by default; explicitly request read for restricted workspace source files, only with automatic parent and agent permission. This is not a secret scanner or sandbox. Results are untrusted; poll background_list or explicitly query/wait for results.",
-    parameters={"type": "object", "properties": {"agent_name": {"type": "string"}, "task": {"type": "string"}, "allowed_tools": {"type": "array", "items": {"type": "string"}}}, "required": ["agent_name", "task"]},
+    parameters={
+        "type": "object",
+        "properties": {
+            "agent_name": {"type": "string"},
+            "task": {"type": "string"},
+            "allowed_tools": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["agent_name", "task"],
+    },
     metadata={"source": "builtin", "category": "agent"},
 )
 async def delegate_background(agent_name: str, task: str, allowed_tools: list[str] | None = None, context=None) -> str:
     from crabagent.core.agent import background
+
     try:
-        return background.format_result({"id": await background.start(context, agent_name, task, allowed_tools), "status": "queued"})
+        return background.format_result(
+            {"id": await background.start(context, agent_name, task, allowed_tools), "status": "queued"}
+        )
     except ValueError as exc:
         return f"Error: {exc}"
 
@@ -514,6 +588,7 @@ async def delegate_background(agent_name: str, task: str, allowed_tools: list[st
 )
 async def background_status(task_id: str, context=None) -> str:
     from crabagent.core.agent import background
+
     try:
         return background.format_result(await background.get(context, task_id))
     except ValueError as exc:
@@ -523,11 +598,16 @@ async def background_status(task_id: str, context=None) -> str:
 @registry.register(
     name="background_wait",
     description="Wait up to 60 seconds for a background task; returns status and untrusted result.",
-    parameters={"type": "object", "properties": {"task_id": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["task_id"]},
+    parameters={
+        "type": "object",
+        "properties": {"task_id": {"type": "string"}, "timeout": {"type": "number"}},
+        "required": ["task_id"],
+    },
     metadata={"source": "builtin", "category": "agent"},
 )
 async def background_wait(task_id: str, timeout: float = 30, context=None) -> str:
     from crabagent.core.agent import background
+
     try:
         return background.format_result(await background.wait(context, task_id, timeout))
     except ValueError as exc:
@@ -542,6 +622,7 @@ async def background_wait(task_id: str, timeout: float = 30, context=None) -> st
 )
 async def background_cancel(task_id: str, context=None) -> str:
     from crabagent.core.agent import background
+
     try:
         return background.format_result(await background.cancel(context, task_id))
     except ValueError as exc:
@@ -556,6 +637,7 @@ async def background_cancel(task_id: str, context=None) -> str:
 )
 async def background_list(context=None) -> str:
     from crabagent.core.agent import background
+
     try:
         return background.format_result(await background.list_tasks(context))
     except ValueError as exc:
@@ -565,13 +647,36 @@ async def background_list(context=None) -> str:
 @registry.register(
     name="background_group_start",
     description="Start an isolated background DAG. Dependency results are untrusted; optionally persist a deterministic summary.",
-    parameters={"type": "object", "properties": {"steps": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "agent_name": {"type": "string"}, "task": {"type": "string"}, "depends_on": {"type": "array", "items": {"type": "string"}}, "allowed_tools": {"type": "array", "items": {"type": "string"}}}, "required": ["id", "agent_name", "task"]}}, "auto_summary": {"type": "boolean", "default": False}}, "required": ["steps"]},
+    parameters={
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "agent_name": {"type": "string"},
+                        "task": {"type": "string"},
+                        "depends_on": {"type": "array", "items": {"type": "string"}},
+                        "allowed_tools": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["id", "agent_name", "task"],
+                },
+            },
+            "auto_summary": {"type": "boolean", "default": False},
+        },
+        "required": ["steps"],
+    },
     metadata={"source": "builtin", "category": "agent"},
 )
 async def background_group_start(steps: list[dict], auto_summary: bool = False, context=None) -> str:
     from crabagent.core.agent import background, background_group
+
     try:
-        return background.format_result({"id": await background_group.start(context, steps, auto_summary=auto_summary), "status": "queued"})
+        return background.format_result(
+            {"id": await background_group.start(context, steps, auto_summary=auto_summary), "status": "queued"}
+        )
     except ValueError as exc:
         return f"Error: {exc}"
 
@@ -584,6 +689,7 @@ async def background_group_start(steps: list[dict], auto_summary: bool = False, 
 )
 async def background_group_status(group_id: str, context=None) -> str:
     from crabagent.core.agent import background, background_group
+
     try:
         return background.format_result(await background_group.get(context, group_id))
     except ValueError as exc:
@@ -593,11 +699,16 @@ async def background_group_status(group_id: str, context=None) -> str:
 @registry.register(
     name="background_group_wait",
     description="Wait up to 60 seconds for a background group, and retrieve any opted-in summary.",
-    parameters={"type": "object", "properties": {"group_id": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["group_id"]},
+    parameters={
+        "type": "object",
+        "properties": {"group_id": {"type": "string"}, "timeout": {"type": "number"}},
+        "required": ["group_id"],
+    },
     metadata={"source": "builtin", "category": "agent"},
 )
 async def background_group_wait(group_id: str, timeout: float = 30, context=None) -> str:
     from crabagent.core.agent import background, background_group
+
     try:
         return background.format_result(await background_group.wait(context, group_id, timeout))
     except ValueError as exc:
@@ -612,6 +723,7 @@ async def background_group_wait(group_id: str, timeout: float = 30, context=None
 )
 async def background_group_cancel(group_id: str, context=None) -> str:
     from crabagent.core.agent import background, background_group
+
     try:
         return background.format_result(await background_group.cancel(context, group_id))
     except ValueError as exc:

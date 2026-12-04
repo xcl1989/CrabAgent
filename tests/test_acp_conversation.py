@@ -1,0 +1,432 @@
+"""ACP conversation mode: the external agent owns the whole turn and speaks the *main*
+event vocabulary so persistence / run recorder / frontend work unchanged."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+FAKE_AGENT = str(Path(__file__).parent / "fake_acp_agent.py")
+
+
+class _Bus:
+    def __init__(self):
+        self.events = []
+
+    async def emit(self, event):
+        self.events.append(event)
+
+    def types(self):
+        return [e.type.value for e in self.events]
+
+
+def _Ctx(workspace: Path, confirm_result: bool | None = None):
+    """A *real* AgentContext (so read-only properties behave as in production) with a
+    recording event bus. ``confirm_result=None`` means "no interactive channel"."""
+    from crabagent.core.agent.context import AgentContext
+
+    ctx = AgentContext(workspace=workspace)
+    ctx.event_bus = _Bus()
+    ctx.metadata = {"user_id": 0, "session_id": ""}
+    ctx.confirm_callback = (lambda *a, **k: None) if confirm_result is not None else None
+    ctx._confirm_result = confirm_result
+    ctx.confirmed = []
+
+    async def _confirm(tool_name, args, *extra):
+        ctx.confirmed.append(args)
+        return bool(confirm_result)
+
+    ctx.confirm = _confirm
+    return ctx
+
+
+def _agent_def(**cfg) -> dict:
+    base = {
+        "name": "antigravity",
+        "display_name": "Antigravity",
+        "role": "External coding agent",
+        "goal": "g",
+        "model": "gemini-b",
+        "runtime": "acp",
+        "runtime_config": json.dumps({"command": sys.executable, "args": [FAKE_AGENT], **cfg}),
+    }
+    return base
+
+
+async def test_conversation_turn_emits_main_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"notify": "agent_thought_chunk", "text": "let me think"},
+                {"notify": "tool_call", "title": "view", "kind": "read", "toolCallId": "t1"},
+                {
+                    "notify": "tool_call_update",
+                    "toolCallId": "t1",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "body"}}],
+                },
+                {"notify": "agent_message_chunk", "text": "Hello "},
+                {"notify": "agent_message_chunk", "text": "world"},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    out = await run_acp_turn(ctx, _agent_def(), "say hi")
+    assert out == "Hello world"
+    types = ctx.event_bus.types()
+    assert types[0] == "agent_start"
+    assert "thinking_delta" in types and "text_delta" in types
+    assert "tool_call" in types and "tool_result" in types
+    assert types[-1] == "message_created"
+    assert types.count("text_done") == 1, types
+    assert not any(t.startswith("sub_agent") for t in types), types
+
+    msg = ctx.event_bus.events[-1].data["message"]
+    assert msg["role"] == "assistant" and msg["content"] == "Hello world"
+    assert msg["reasoning_content"] == "let me think"
+    assert msg["runtime"] == "acp" and msg["agent"] == "antigravity"
+    assert ctx.messages[-1] is msg  # appended for follow-up turns
+    assert ctx.metadata["_acp_session_id"] == "fake-session-1"
+    assert ctx.metadata["resolved_provider_type"] == "acp"
+    # Token accounting goes through the base counters; the read-only aggregates follow.
+    assert ctx.accumulated_prompt == 100 and ctx.accumulated_completion == 20
+    assert ctx.accumulated_total == 120
+    assert ctx.accumulated_total_consumed == 120
+    assert ctx.visible_tokens == 0 or ctx.visible_tokens == ctx.accumulated_total
+
+    # Model/mode are applied on the fresh session.
+    sent = [json.loads(line) for line in open(tmp_path / "log", encoding="utf-8") if line.strip()]
+    cfgs = {
+        m["params"]["configId"]: m["params"]["value"] for m in sent if m.get("method") == "session/set_config_option"
+    }
+    assert cfgs == {"model": "gemini-b", "mode": "default"}
+    prompt = [m for m in sent if m.get("method") == "session/prompt"][0]
+    assert prompt["params"]["prompt"][0]["text"] == "say hi"  # no transcript on first turn
+
+
+async def test_text_across_tool_call_closes_each_segment_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: the reply used to render twice at the end of a streamed turn.
+
+    agy streams one flat sequence of ``agent_message_chunk`` across tool calls, but
+    the frontend opens a new assistant bubble after every tool card and expects one
+    ``text_done`` per bubble. We used to emit a single ``text_done`` with the whole
+    concatenated turn, which the frontend applied to *every* open bubble — both then
+    showed the full text until a reload replaced them with the DB copy.
+    """
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"notify": "agent_message_chunk", "text": "calling the tool..."},
+                {"notify": "tool_call", "title": "generate_image", "kind": "other", "toolCallId": "t1"},
+                {
+                    "notify": "tool_call_update",
+                    "toolCallId": "t1",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "done"}}],
+                },
+                {"notify": "agent_message_chunk", "text": "image "},
+                {"notify": "agent_message_chunk", "text": "ready"},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    out = await run_acp_turn(ctx, _agent_def(), "make one")
+    assert out == "calling the tool...image ready"
+
+    events = ctx.event_bus.events
+    done = [e.data["text"] for e in events if e.type.value == "text_done"]
+    # One per bubble, each carrying only its own segment — never the concatenated turn.
+    assert done == ["calling the tool...", "image ready"], done
+    assert all(d != out for d in done)
+    # The first segment is closed *before* the tool card that splits the bubbles.
+    order = [e.type.value for e in events]
+    assert order.index("text_done") < order.index("tool_call")
+    assert order[-1] == "message_created"
+    # DB copy replays the same shape the stream showed: one assistant row per
+    # text segment, the first one declaring the tool call, then the tool result.
+    rows = ctx.messages
+    assert [m["role"] for m in rows] == ["assistant", "tool", "assistant"]
+    assert rows[0]["content"] == "calling the tool..." and rows[0]["tool_calls"][0]["id"] == "t1"
+    assert rows[1]["tool_call_id"] == "t1" and rows[1]["name"] == "other:generate_image"
+    assert rows[2]["content"] == "image ready"
+
+
+async def test_generated_image_path_renders_inline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The image tool reports its output as a bare path; the streamed bubble and the
+    persisted message both carry it as Markdown so the chat shows the picture."""
+    img = tmp_path / ".gemini" / "brain" / "sid" / "earth.jpg"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"\xff\xd8\xff")
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps([{"notify": "agent_message_chunk", "text": f"路径：{img}"}]),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    out = await run_acp_turn(ctx, _agent_def(), "make one")
+    assert f"![earth.jpg]({img})" in out
+    done = [e.data["text"] for e in ctx.event_bus.events if e.type.value == "text_done"]
+    assert done and f"![earth.jpg]({img})" in done[-1]
+    assert ctx.messages[-1]["content"] == out
+
+
+async def test_tool_calls_are_persisted_for_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: tool cards were visible while streaming but gone after a reload.
+
+    TOOL_CALL / TOOL_RESULT events render live only; persistence happens through
+    MESSAGE_CREATED. The turn is now written as one assistant row per text segment
+    (declaring the calls made right after it) followed by one ``role=tool`` row per
+    call — the same shape run_agent produces, so ``dbMessagesToChat`` rebuilds the
+    cards. Mirrors a real quota-check turn: text, three consecutive calls, text.
+    """
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"notify": "agent_message_chunk", "text": "Subscription endpoints are deprecated."},
+                {
+                    "notify": "tool_call",
+                    "title": "File",
+                    "kind": "read",
+                    "toolCallId": "c1",
+                    "rawInput": {"AbsolutePath": "/x/SKILL.md"},
+                },
+                {
+                    "notify": "tool_call_update",
+                    "toolCallId": "c1",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "guide body"}}],
+                },
+                {
+                    "notify": "tool_call",
+                    "title": "search",
+                    "kind": "search",
+                    "toolCallId": "c2",
+                    "rawInput": {"query": "quota"},
+                },
+                {
+                    "notify": "tool_call",
+                    "title": "search",
+                    "kind": "search",
+                    "toolCallId": "c3",
+                    "rawInput": {"query": "limit"},
+                },
+                {
+                    "notify": "tool_call_update",
+                    "toolCallId": "c2",
+                    "status": "completed",
+                    "rawOutput": "3 images / hour",
+                },
+                {"notify": "tool_call_update", "toolCallId": "c3", "status": "failed", "rawOutput": "nothing found"},
+                {"notify": "agent_message_chunk", "text": "每小时 3 张。"},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    out = await run_acp_turn(ctx, _agent_def(), "quota?")
+    assert out == "Subscription endpoints are deprecated.每小时 3 张。"
+
+    rows = ctx.messages
+    # c2/c3 are issued together: both declarations arrive, then both results — the
+    # same order the live stream showed the cards. dbMessagesToChat matches result
+    # rows to declarations by tool_call_id, so this replays correctly.
+    assert [(m["role"], m.get("tool_call_id")) for m in rows] == [
+        ("assistant", None),
+        ("tool", "c1"),
+        ("assistant", None),
+        ("assistant", None),
+        ("tool", "c2"),
+        ("tool", "c3"),
+        ("assistant", None),
+    ]
+    # Each declaration row carries exactly one call, in OpenAI shape.
+    decl = [m for m in rows if m["role"] == "assistant" and m.get("tool_calls")]
+    assert [[tc["id"] for tc in m["tool_calls"]] for m in decl] == [["c1"], ["c2"], ["c3"]]
+    assert decl[0]["content"] == "Subscription endpoints are deprecated."
+    assert decl[1]["content"] == "" and decl[2]["content"] == ""  # no text between the calls
+    assert json.loads(decl[1]["tool_calls"][0]["function"]["arguments"]) == {"query": "quota"}
+    assert decl[1]["tool_calls"][0]["function"]["name"] == "search:search"
+    # Result rows name the tool and keep the terminal payload.
+    tools = {m["tool_call_id"]: m for m in rows if m["role"] == "tool"}
+    assert tools["c1"]["name"] == "read:File" and tools["c1"]["content"] == "guide body"
+    assert tools["c2"]["content"] == "3 images / hour"
+    assert tools["c3"]["content"] == "nothing found"
+    assert rows[-1]["content"] == "每小时 3 张。"
+    # Every row was announced for persistence, in order.
+    created = [e.data["message"] for e in ctx.event_bus.events if e.type.value == "message_created"]
+    assert created == rows
+
+
+async def test_terminal_update_without_tool_call_still_persists_declaration(tmp_path: Path, monkeypatch):
+    """agy may report only the completion of a call; the tool row needs a matching
+    declaration or dbMessagesToChat cannot rebuild the card."""
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [{"notify": "tool_call_update", "toolCallId": "z1", "status": "completed", "title": "view", "kind": "read"}]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    await run_acp_turn(ctx, _agent_def(), "go")
+    roles = [(m["role"], m.get("tool_call_id")) for m in ctx.messages]
+    assert roles == [("assistant", None), ("tool", "z1"), ("assistant", None)]
+    assert ctx.messages[0]["tool_calls"][0]["id"] == "z1"
+
+
+async def test_placeholder_reply_is_streamed_when_nothing_was_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A denied permission makes agy end the turn silently; the placeholder must still
+    reach the frontend via text_done (there was no chunk to carry it)."""
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"permission": {"kind": "execute", "title": "bash", "rawInput": {"CommandLine": "rm -rf x"}}},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path, confirm_result=False)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    out = await run_acp_turn(ctx, _agent_def(), "delete it")
+    done = [e.data["text"] for e in ctx.event_bus.events if e.type.value == "text_done"]
+    assert done == [out] and "拒绝" in out
+
+
+async def test_conversation_denied_permission_yields_honest_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"permission": {"kind": "execute", "title": "bash", "rawInput": {"CommandLine": "rm -rf x"}}},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path, confirm_result=False)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    out = await run_acp_turn(ctx, _agent_def(), "delete it")
+    assert "拒绝" in out
+    assert ctx.confirmed and "rm -rf x" in ctx.confirmed[0]["summary"]
+
+
+async def test_conversation_without_channel_denies_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"permission": {"kind": "edit", "title": "write"}},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path, confirm_result=None)  # no interactive channel
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    await run_acp_turn(ctx, _agent_def(), "edit")
+    sent = [json.loads(line) for line in open(tmp_path / "log", encoding="utf-8") if line.strip()]
+    replies = [m for m in sent if m.get("id") == 100]
+    assert replies and replies[0]["result"]["outcome"]["optionId"] == "reject"
+
+
+async def test_conversation_resume_reloads_session_without_transcript(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A stored session id the agent still knows is resumed: no session/new, no transcript,
+    and the profile's model / mode are re-applied from the resume response's options."""
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "42"}]))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    monkeypatch.setenv("FAKE_ACP_LIST_ALL", "sess-prev")  # agent still has this conversation
+    ctx = _Ctx(tmp_path)
+    ctx.metadata["_acp_session_id"] = "sess-prev"
+    ctx.messages = [{"role": "user", "content": "remember 42"}, {"role": "assistant", "content": "ok"}]
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    out = await run_acp_turn(ctx, _agent_def(), "what was the number?")
+    assert out == "42"
+    sent = [json.loads(line) for line in open(tmp_path / "log", encoding="utf-8") if line.strip()]
+    assert not any(m.get("method") == "session/new" for m in sent)
+    resume = [m for m in sent if m.get("method") == "session/resume"]
+    assert resume and resume[0]["params"]["sessionId"] == "sess-prev"
+    prompt = [m for m in sent if m.get("method") == "session/prompt"][0]
+    assert prompt["params"]["prompt"][0]["text"] == "what was the number?"  # no transcript prefix
+    assert prompt["params"]["sessionId"] == "sess-prev"
+    cfgs = {
+        m["params"]["configId"]: m["params"]["value"] for m in sent if m.get("method") == "session/set_config_option"
+    }
+    assert cfgs == {"model": "gemini-b", "mode": "default"}
+
+
+async def test_conversation_stale_session_falls_back_with_transcript(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """resume fails with -32002 for a dropped session → fresh session + transcript prefix."""
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "ok"}]))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    ctx.metadata["_acp_session_id"] = "sess-gone"  # fake never created it → resume -32002
+    ctx.messages = [{"role": "user", "content": "earlier question"}, {"role": "assistant", "content": "earlier answer"}]
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    await run_acp_turn(ctx, _agent_def(), "follow up")
+    sent = [json.loads(line) for line in open(tmp_path / "log", encoding="utf-8") if line.strip()]
+    assert any(m.get("method") == "session/resume" for m in sent)  # tried first
+    assert any(m.get("method") == "session/new" for m in sent)  # then fell back
+    prompt = [m for m in sent if m.get("method") == "session/prompt"][0]["params"]["prompt"][0]["text"]
+    assert prompt.startswith("## Conversation so far")
+    assert "User: earlier question" in prompt and "## Now\nfollow up" in prompt
+    assert ctx.metadata["_acp_session_id"] == "fake-session-1"
+
+
+async def test_conversation_options_override_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "ok"}]))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    await run_acp_turn(ctx, _agent_def(), "t", options={"model": "gemini-a", "thinking_level": "high"})
+    sent = [json.loads(line) for line in open(tmp_path / "log", encoding="utf-8") if line.strip()]
+    cfgs = {
+        m["params"]["configId"]: m["params"]["value"] for m in sent if m.get("method") == "session/set_config_option"
+    }
+    assert cfgs["model"] == "gemini-a" and cfgs["thought_level"] == "high"
+    assert ctx.metadata["resolved_model"] == "gemini-a"
+
+
+async def test_conversation_auth_required_is_typed_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FAKE_ACP_AUTH_REQUIRED", "1")
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import ACPConversationError, run_acp_turn
+
+    with pytest.raises(ACPConversationError) as exc:
+        await run_acp_turn(ctx, _agent_def(), "t")
+    assert exc.value.code == "acp_auth_required"
+    assert "agy" in str(exc.value)
+
+
+async def test_conversation_missing_binary(tmp_path: Path):
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import ACPConversationError, run_acp_turn
+
+    bad = _agent_def()
+    bad["runtime_config"] = json.dumps({"command": "/nonexistent/agy"})
+    with pytest.raises(ACPConversationError) as exc:
+        await run_acp_turn(ctx, bad, "t")
+    assert exc.value.code == "acp_binary_missing"

@@ -45,6 +45,11 @@ class AgentProfileResponse(BaseModel):
     tools: list[str]
     tool_permissions: dict[str, str]
     created_at: str
+    # ``runtime`` = "llm" (default) | "acp" (external Agent Client Protocol agent).
+    # For ACP agents ``model`` is the default model spec and ``runtime_config`` carries
+    # command/args/thinking_level; tool_permissions do not apply.
+    runtime: str = "llm"
+    runtime_config: dict = {}
 
 
 class CreateAgentRequest(BaseModel):
@@ -69,23 +74,39 @@ class UpdateAgentRequest(BaseModel):
     allow_delegation: bool | None = None
     enabled: bool | None = None
     tool_permissions: dict[str, str] | None = None
+    # Partial override for ACP agents. Only default_model / thinking_level / env are
+    # merged; command and args stay as seeded so the UI cannot redirect the binary.
+    runtime_config: dict | None = None
+
+
+ACP_RUNTIME_CONFIG_EDITABLE = {"default_model", "thinking_level", "env"}
+
+
+def _parse_json_dict(raw: str | None) -> dict:
+    if not raw:
+        return {}
+    try:
+        import json as _json
+
+        value = _json.loads(raw)
+        return value if isinstance(value, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_json_list(raw: str | None) -> list:
+    if not raw:
+        return []
+    try:
+        import json as _json
+
+        value = _json.loads(raw)
+        return value if isinstance(value, list) else []
+    except Exception:
+        return []
 
 
 def _to_response(a: AgentProfile) -> AgentProfileResponse:
-    import json as _json
-
-    tools_list = []
-    if a.tools:
-        try:
-            tools_list = _json.loads(a.tools)
-        except Exception:
-            pass
-    tool_perms = {}
-    if a.tool_permissions:
-        try:
-            tool_perms = _json.loads(a.tool_permissions)
-        except Exception:
-            pass
     return AgentProfileResponse(
         id=a.id,
         name=a.name,
@@ -98,9 +119,11 @@ def _to_response(a: AgentProfile) -> AgentProfileResponse:
         enabled=a.enabled,
         icon=a.icon or "",
         is_default=a.is_default or False,
-        tools=tools_list,
-        tool_permissions=tool_perms,
+        tools=_parse_json_list(a.tools),
+        tool_permissions={k: str(v) for k, v in _parse_json_dict(a.tool_permissions).items()},
         created_at=a.created_at.isoformat() if a.created_at else "",
+        runtime=getattr(a, "runtime", None) or "llm",
+        runtime_config=_parse_json_dict(getattr(a, "runtime_config", None)),
     )
 
 
@@ -182,6 +205,18 @@ async def update_agent_profile(
         import json as _json
 
         profile.tool_permissions = _json.dumps(req.tool_permissions)
+    if req.runtime_config is not None and (getattr(profile, "runtime", None) or "llm") == "acp":
+        import json as _json
+
+        merged = _parse_json_dict(getattr(profile, "runtime_config", None))
+        for key in ACP_RUNTIME_CONFIG_EDITABLE:
+            if key in req.runtime_config:
+                value = req.runtime_config[key]
+                if value in ("", None) and key != "env":
+                    merged.pop(key, None)
+                else:
+                    merged[key] = value
+        profile.runtime_config = _json.dumps(merged)
 
     await db.commit()
     await db.refresh(profile)
@@ -318,11 +353,7 @@ async def monitor_summary(
         # Once a short tool finishes, its visual grace period may expire before
         # another agent event arrives. Normalize it here so the pet resumes
         # thinking instead of remaining in a work pose indefinitely.
-        if (
-            status == "working"
-            and not info.get("pet_tool_active", False)
-            and now >= info.get("pet_tool_min_until", 0)
-        ):
+        if status == "working" and not info.get("pet_tool_active", False) and now >= info.get("pet_tool_min_until", 0):
             status = "thinking"
             info["pet_status"] = status
             info["updated_at"] = now
@@ -411,9 +442,11 @@ async def monitor_agents(
     session_meta: dict[str, dict] = {}
     if sids:
         from crabagent.core.database import Conversation
+
         rows = await db.execute(
-            select(Conversation.session_id, Conversation.workspace, Conversation.title)
-            .where(Conversation.session_id.in_(sids))
+            select(Conversation.session_id, Conversation.workspace, Conversation.title).where(
+                Conversation.session_id.in_(sids)
+            )
         )
         for row in rows.fetchall():
             session_meta[row[0]] = {"workspace": row[1] or "", "title": row[2] or ""}
@@ -495,6 +528,60 @@ async def list_agent_stats(
 ):
     stats = await task_record_stats(user.id, agent_name=agent_name)
     return stats
+
+
+@router.get("/acp/models")
+async def acp_model_catalogue(agent: str = "antigravity", user: User = Depends(get_current_user)):
+    """Models / thinking levels the external ACP agent's account can use.
+
+    Backs the chat header's model + effort pickers when an ACP agent is selected. The
+    listing comes from the official CLI (``agy models``), cached server-side, and costs
+    no prompt tokens. Returns ``{"models": [], "thinking_levels": []}`` plus
+    ``available: false`` when the binary or login is missing so the UI can explain.
+    """
+    from crabagent.core.acp.manager import list_available_models, query_account_usage, runtime_config_of
+    from crabagent.core.agent.agents import get_agent
+
+    result = await get_agent(agent)
+    if not result or result.get("runtime") != "acp":
+        raise HTTPException(status_code=404, detail="Not an external (ACP) agent")
+    cfg = runtime_config_of(result)
+    command = str(cfg.get("command") or "agy")
+    catalogue = await list_available_models(command)
+    if catalogue is None:
+        return {"available": False, "models": [], "thinking_levels": [], "usage": None}
+    # Remaining account quota rides along so the picker can show it without a
+    # second round-trip; it is best-effort (None when `agy usage` fails).
+    usage = await query_account_usage(command)
+    return {
+        "available": True,
+        "models": catalogue["models"],
+        "thinking_levels": catalogue["thinking_levels"],
+        "default_model": str(cfg.get("default_model") or result.get("model") or ""),
+        "default_thinking_level": str(cfg.get("thinking_level") or ""),
+        "usage": usage,
+    }
+
+
+@router.get("/acp/usage")
+async def acp_account_usage(agent: str = "antigravity", user: User = Depends(get_current_user)):
+    """Remaining quota of the external ACP agent's signed-in account.
+
+    Comes from the official CLI (``agy usage``), parsed and cached server-side;
+    CrabAgent never calls a Google endpoint itself. ``available: false`` means the
+    binary is missing or not signed in — the UI says so instead of showing zeros.
+    """
+    from crabagent.core.acp.manager import query_account_usage, runtime_config_of
+    from crabagent.core.agent.agents import get_agent
+
+    result = await get_agent(agent)
+    if not result or result.get("runtime") != "acp":
+        raise HTTPException(status_code=404, detail="Not an external (ACP) agent")
+    cfg = runtime_config_of(result)
+    usage = await query_account_usage(str(cfg.get("command") or "agy"))
+    if usage is None:
+        return {"available": False, "windows": []}
+    return {"available": True, **usage}
 
 
 @router.get("/learning-agents")

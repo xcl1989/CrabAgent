@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import mimetypes
 import os
@@ -270,6 +271,23 @@ async def _start_prompt(session_id, req, request, user, db, *, automatic=False):
 
     # --- Determine effective agent and whether a switch message is needed ---
     effective_agent = req.agent or getattr(conv, "agent", None) or "default"
+
+    # External ACP agents (runtime="acp") own the whole turn instead of running through
+    # run_agent. Resolve the profile once here; everything below keys off this variable.
+    acp_agent_def: dict | None = None
+    acp_saved_state: dict = {}
+    if effective_agent != "default":
+        from crabagent.core.agent.agents import get_agent as _get_agent_for_runtime
+
+        _maybe = await _get_agent_for_runtime(effective_agent)
+        if _maybe and _maybe.get("runtime") == "acp":
+            acp_agent_def = _maybe
+            try:
+                _parsed = json.loads(getattr(conv, "agent_state", "") or "{}")
+            except (TypeError, ValueError):
+                _parsed = {}
+            if isinstance(_parsed, dict):
+                acp_saved_state = {k: _parsed[k] for k in ("_acp_session_id",) if k in _parsed}
 
     last_agent = "default"
     for m in reversed(history_msgs):
@@ -584,6 +602,14 @@ Use ordinary Markdown when a visualization is not helpful.
         if _default_profile:
             tp = _default_profile.get("tool_permissions", {})
             context.tool_permissions = tp if isinstance(tp, dict) else {}
+    elif acp_agent_def is not None:
+        # ACP conversation mode: the external agent brings its own tools and system
+        # prompt, so neither the registry filter nor the profile model applies here.
+        # Restore the external session state so the turn can resume.
+        context.tool_permissions = {}
+        context.metadata.update(acp_saved_state)
+        if acp_agent_def.get("model"):
+            context.model = acp_agent_def["model"]
     else:
         agent_def = await get_agent(effective_agent)
         if agent_def:
@@ -603,7 +629,7 @@ Use ordinary Markdown when a visualization is not helpful.
 
     # Add history messages first (any persisted agent_switch messages are included
     # in their correct positions via message_to_dict which converts them to user role)
-    if settings.memory_auto_recall:
+    if acp_agent_def is None and settings.memory_auto_recall:
         context.metadata["_session_memory"] = SessionMemory(user.id, conv.id, active_branch, str(workspace))
         if not automatic:
             context.metadata["_initial_memory_anchor"] = saved_msg.id
@@ -1088,7 +1114,41 @@ Use ordinary Markdown when a visualization is not helpful.
                 except Exception:
                     pass
             agent_query: str | list[dict] = content_blocks if req.images or local_images else req.message
-            await run_agent(context, agent_query)
+            if acp_agent_def is not None:
+                # External agent (runtime="acp") owns the whole turn: its own loop, tools
+                # and context. We only transport the prompt, render the stream and gate
+                # permissions. Images are not forwarded (promptCapabilities.image is
+                # advertised but our bridge does not encode them yet).
+                from crabagent.core.acp.conversation import ACPConversationError, run_acp_turn
+
+                acp_options: dict = {}
+                if req.model:
+                    acp_options["model"] = req.model
+                if req.reasoning_effort:
+                    acp_options["thinking_level"] = req.reasoning_effort
+                try:
+                    await run_acp_turn(context, acp_agent_def, req.message, options=acp_options or None)
+                except ACPConversationError as exc:
+                    await context.event_bus.emit(
+                        AgentEvent(
+                            type=EventType.AGENT_ERROR,
+                            data={
+                                "error": str(exc),
+                                "error_info": {"code": exc.code, "message": str(exc), "retryable": exc.retryable},
+                            },
+                        )
+                    )
+                    raise
+                # Persist the external session id so the next turn resumes instead of replaying.
+                _state = {k: v for k in ("_acp_session_id",) if (v := context.metadata.get(k))}
+                if _state:
+                    try:
+                        async with async_session_factory() as state_db:
+                            await conv_svc.update_conversation(state_db, session_id, agent_state=json.dumps(_state))
+                    except Exception:
+                        logger.debug("Failed to persist ACP agent_state", exc_info=True)
+            else:
+                await run_agent(context, agent_query)
         except asyncio.CancelledError:
             # The finally block still emits AGENT_END for cleanup and stats.
             # Preserve the abort outcome so lifecycle listeners do not mistake
@@ -1129,8 +1189,6 @@ Use ordinary Markdown when a visualization is not helpful.
                 "total_consumed": context.accumulated_total_consumed,
                 "iterations": context.iteration,
             }
-
-            import json
 
             try:
                 await context.event_bus.emit(

@@ -199,3 +199,85 @@ describe("interactive card origin & recommended", () => {
     expect(out[0]).toMatchObject({ role: "tool_confirm", confirmed: true, origin });
   });
 });
+
+describe("text_done finalises one bubble per segment", () => {
+  const delta = (text: string): SSEEvent => ({ type: "text_delta", timestamp: Date.now(), data: { text } }) as SSEEvent;
+  const toolCall = (id: string): SSEEvent =>
+    ({ type: "tool_call", timestamp: Date.now(), data: { id: id, name: "generate_image", arguments: {} } }) as SSEEvent;
+  const done = (text: string): SSEEvent => ({ type: "text_done", timestamp: Date.now(), data: { text } }) as SSEEvent;
+
+  it("finalises only the last streaming bubble, with its own text", () => {
+    // ACP turn: text → tool card → text, then one text_done per segment.
+    let msgs = sseEventToMessages(delta("正在调用图像生成子 Agent"), []);
+    msgs = sseEventToMessages(toolCall("t1"), msgs);
+    msgs = sseEventToMessages(delta("地球图片已生成"), msgs);
+    msgs = sseEventToMessages(done("地球图片已生成"), msgs);
+
+    const assistant = msgs.filter((m) => m.role === "assistant");
+    expect(assistant.map((m) => m.content)).toEqual(["正在调用图像生成子 Agent", "地球图片已生成"]);
+    // Each bubble is closed by *its own* text_done; this one only closed the last.
+    expect(assistant[0].isStreaming).toBe(true);
+    expect(assistant[1].isStreaming).toBe(false);
+  });
+
+  it("does not overwrite an earlier bubble with a later segment's text", () => {
+    // Regression: the whole-turn text_done used to be applied to *every* open
+    // bubble, so a reply split by a tool card rendered the full text twice.
+    let msgs = sseEventToMessages(delta("A"), []);
+    msgs = sseEventToMessages(toolCall("t1"), msgs);
+    msgs = sseEventToMessages(delta("B"), msgs);
+    msgs = sseEventToMessages(done("A\n\nB"), msgs);
+
+    const assistant = msgs.filter((m) => m.role === "assistant");
+    expect(assistant[0].content).toBe("A");
+    expect(assistant[1].content).toBe("A\n\nB");
+  });
+
+  it("keeps streamed content when text_done is empty", () => {
+    let msgs = sseEventToMessages(delta("hello"), []);
+    msgs = sseEventToMessages(done(""), msgs);
+    expect(msgs[0].content).toBe("hello");
+    expect(msgs[0].isStreaming).toBe(false);
+  });
+
+  it("is a no-op without an open bubble", () => {
+    const msgs = sseEventToMessages(done("x"), []);
+    expect(msgs).toEqual([]);
+  });
+});
+
+describe("ACP bridge rows reload into tool cards", () => {
+  // Rows exactly as core/acp/conversation.py persists a turn: one assistant row per
+  // text segment (declaring the call(s) made right after it), then one role=tool row
+  // per call. Regression for "tool calls visible while streaming, gone after reload".
+  const rows = [
+    { id: 1, role: "assistant", content: "Subscription endpoints are deprecated.", tool_calls: JSON.stringify([{ id: "c1", type: "function", function: { name: "read:File", arguments: "{\"AbsolutePath\":\"/x/SKILL.md\"}" } }]), sequence: 1, created_at: "", branch_id: "main" },
+    { id: 2, role: "tool", content: "guide body", tool_call_id: "c1", name: "read:File", sequence: 2, created_at: "", branch_id: "main" },
+    { id: 3, role: "assistant", content: "", tool_calls: JSON.stringify([{ id: "c2", type: "function", function: { name: "search:search", arguments: "{\"query\":\"quota\"}" } }]), sequence: 3, created_at: "", branch_id: "main" },
+    { id: 4, role: "assistant", content: "", tool_calls: JSON.stringify([{ id: "c3", type: "function", function: { name: "search:search", arguments: "{\"query\":\"limit\"}" } }]), sequence: 4, created_at: "", branch_id: "main" },
+    { id: 5, role: "tool", content: "3 images / hour", tool_call_id: "c2", name: "search:search", sequence: 5, created_at: "", branch_id: "main" },
+    { id: 6, role: "tool", content: "nothing found", tool_call_id: "c3", name: "search:search", sequence: 6, created_at: "", branch_id: "main" },
+    { id: 7, role: "assistant", content: "每小时 3 张。", sequence: 7, created_at: "", branch_id: "main" },
+  ];
+  const shape = (ms: ChatMessage[]) =>
+    ms
+      .filter((m) => ["assistant", "tool_call", "tool_result"].includes(m.role))
+      .map((m) => `${m.role}${m.tool_call_id ? `:${m.tool_call_id}` : ""}`);
+
+  it("rebuilds every tool card and result, without empty assistant bubbles", () => {
+    const out = dbMessagesToChat(rows as never);
+    expect(shape(out)).toEqual([
+      "assistant",
+      "tool_call:c1", "tool_result:c1",
+      // Concurrent calls pair card+result on reload (the live stream shows both
+      // cards first) — same as run_agent's rows; every card and result survives.
+      "tool_call:c2", "tool_result:c2",
+      "tool_call:c3", "tool_result:c3",
+      "assistant",
+    ]);
+    const c2 = out.find((m) => m.role === "tool_call" && m.tool_call_id === "c2")!;
+    expect(JSON.parse(c2.content!)).toMatchObject({ name: "search:search", arguments: { query: "quota" } });
+    expect(out.find((m) => m.role === "tool_result" && m.tool_call_id === "c2")!.content).toBe("3 images / hour");
+    expect(out.filter((m) => m.role === "assistant").every((m) => m.content)).toBe(true);
+  });
+});

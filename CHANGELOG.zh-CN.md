@@ -8,6 +8,27 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.0] — Antigravity 对话模式（ACP）（2026-12-04）
+
+### 新增
+
+- **Antigravity（Gemini）成为可以在聊天顶部直接选择的 agent。** 以子进程方式启动未经修改的官方 `agy acp`（Agent Client Protocol server），走 stdio JSON-RPC，订阅账号因此可以按 Google 条款允许的方式使用（与 Zed / JetBrains / Xcode 同一形态）：CrabAgent 不读取 OAuth token，也不调用任何 Google 端点。新增 agent 配置种类 `runtime="acp"`，既可以像其他 agent 一样被委派（`delegate_task(agent_name="antigravity", options={"model": "gemini-4-carbon", "thinking_level": "low"})`），也**可以在聊天顶部选中**——此时整轮交给外部 agent：它自己流式输出、请求权限、改文件，并跨轮次恢复会话（`session/resume`，会话 id 存在对话上）。顶部的模型和思考强度选择器切换为该 agent 自己的目录（`agy models`），下拉里显示账号剩余额度——按池分周额度 / 5 小时额度，带重置时间——数据来自 `agy usage`。Agents 页面上 `runtime="acp"` 的 agent 带「外部 · ACP」徽章，可编辑默认模型和思考强度。
+- **权限桥。** agent 的 `session/request_permission` 由和其他工具相同的确认卡回答：读取和搜索自动放行，改文件和跑命令询问用户，没有交互通道（后台执行）时直接拒绝。执行模式钉在 `default`，agent 不会跳过询问。
+- agent 生成的图片（`~/.gemini/antigravity-cli/brain/…`）在对话里内联显示：agent 报告的路径被改写成 Markdown 图片，经带鉴权的文件接口提供，数据库里不会出现 base64。
+- `GET /agents/acp/models`（目录 + 额度，供选择器使用）和 `GET /agents/acp/usage`。
+
+### 修复
+
+- **ACP 对话模式：刷新后的落库内容与流式一致。** 三个症状同一个根因——只有 `MESSAGE_CREATED` 会落库，而桥接曾依赖 `TEXT_DONE` / `TOOL_CALL` / `TOOL_RESULT` 事件，它们只负责实时渲染、不写任何东西。现在工具调用和结果按 `run_agent` 同样的行写入（一条 assistant 行声明调用，每次调用一条 `tool` 行），刷新后卡片仍在；文本改为每个气泡一个 `TEXT_DONE`，而不是整轮一个（后者让前端把完整回复画进每一个打开的气泡——即"回复翻倍、刷新后恢复"的 bug）；agent 用反引号包裹的图片路径连同反引号一起解开（第一版把 Markdown 留在了行内代码里，渲染成了字面文本）。`TaskService` 把分段的 assistant 行拼起来，任务摘要仍是整轮。
+- `create_session` / `duplicate_session` 在绑定工作区时（为拿写锁 `BEGIN IMMEDIATE`）回滚了请求的 DB session，让缓存的 `User` 过期，紧接着发第一条消息会报 `DetachedInstanceError`。两处都改走独立 session。回归测试：`tests/test_session_binding_isolation.py`。
+
+### 变更
+
+- `AgentProfile` 新增 `runtime` 和 `runtime_config`（JSON：`command`、`args`、`default_model`、`thinking_level`、`env`）；`conversations.agent_state` 存外部会话 id。均通过 `ensure_column` 添加，无需数据迁移。
+- 首次启动时种入 `antigravity` 配置；找不到 `agy` 可执行文件时为禁用状态（`brew install --cask antigravity-cli`）。
+
+---
+
 ## [0.19.9] — iOS 与桌面联动、分享扩展、OCR（2026-12-04）
 
 ### 新增

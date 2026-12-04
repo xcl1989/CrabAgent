@@ -64,3 +64,4 @@ ios/App/DerivedData/
 
 # iOS docs stay local like docs/ (design notes are not shipped)
 ios/README.md
+scripts/probe_acp_*.py

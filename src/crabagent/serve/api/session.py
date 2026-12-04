@@ -497,6 +497,25 @@ async def get_project_memory(
     }
 
 
+async def _bind_session_in_own_session(user_id: int, session_id: str, what: str) -> None:
+    """Bind a fresh conversation to its workspace project on a *separate* DB session.
+
+    ``ensure_session_binding`` takes over the session it is given — it ``rollback()``s
+    and then runs ``BEGIN IMMEDIATE`` to grab SQLite's writer lock. A rollback expires
+    every object in that session regardless of ``expire_on_commit``, so running it on
+    the request's own session left the cached ``User`` detached *and* expired, and the
+    next request that hit the user cache died with ``DetachedInstanceError``.
+    """
+    from crabagent.core.collaboration.auto_binding import ensure_session_binding
+    from crabagent.core.database import async_session_factory
+
+    try:
+        async with async_session_factory() as binding_db:
+            await ensure_session_binding(binding_db, user_id, session_id)
+    except Exception:
+        logging.getLogger(__name__).exception("Could not bind %s; retry on first prompt", what)
+
+
 @router.post("", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
 async def create_session(
     req: CreateSessionRequest,
@@ -512,12 +531,7 @@ async def create_session(
     )
     response = _conv_to_response(conv)
     if conv.workspace:
-        from crabagent.core.collaboration.auto_binding import ensure_session_binding
-
-        try:
-            await ensure_session_binding(db, user.id, response.session_id)
-        except Exception:
-            logging.getLogger(__name__).exception("Could not bind new project session; retry on first prompt")
+        await _bind_session_in_own_session(user.id, response.session_id, "new project session")
     return response
 
 
@@ -565,12 +579,7 @@ async def duplicate_session(
     new_conv = await duplicate_conversation(db, conv, user.id, deep=(req.deep if req else True))
     response = _conv_to_response(new_conv)
     if new_conv.workspace:
-        from crabagent.core.collaboration.auto_binding import ensure_session_binding
-
-        try:
-            await ensure_session_binding(db, user.id, response.session_id)
-        except Exception:
-            logging.getLogger(__name__).exception("Could not bind duplicated session; retry on first prompt")
+        await _bind_session_in_own_session(user.id, response.session_id, "duplicated session")
     return response
 
 

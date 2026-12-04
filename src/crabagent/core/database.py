@@ -238,6 +238,10 @@ class Conversation(Base):
     # "" (legacy/unknown) | "auto" | "manual". Manual titles are never overwritten
     # by the automatic title middleware or first-message fallback.
     title_source: Mapped[str] = mapped_column(String(10), default="")
+    # Runtime-owned state for the conversation's agent, as a JSON blob. ACP agents use it
+    # to remember the external session id / option vocabulary so follow-up turns resume
+    # instead of replaying a transcript. Opaque to everything else.
+    agent_state: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -469,6 +473,12 @@ class AgentProfile(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     tools: Mapped[str] = mapped_column(Text, default="")
     tool_permissions: Mapped[str] = mapped_column(Text, default="{}")
+    # ``runtime`` selects the execution engine: ``llm`` (default, CrabAgent's own loop
+    # with litellm) or ``acp`` (an external Agent Client Protocol server such as the
+    # official ``agy acp``). ``runtime_config`` is a JSON blob for the latter
+    # ({"command": "agy", "args": [...], "default_model": "...", "thinking_level": "..."}).
+    runtime: Mapped[str] = mapped_column(String(20), default="llm")
+    runtime_config: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -1149,6 +1159,7 @@ async def init_db() -> None:
         await ensure_column(conn, "conversations", "pinned", "BOOLEAN NOT NULL DEFAULT 0")
         await ensure_column(conn, "conversations", "archived", "BOOLEAN NOT NULL DEFAULT 0")
         await ensure_column(conn, "conversations", "title_source", "VARCHAR(10) DEFAULT ''")
+        await ensure_column(conn, "conversations", "agent_state", "TEXT DEFAULT ''")
 
         # Goals are created by metadata for new databases. The tables below are
         # intentionally independent so existing user databases only gain data.
@@ -1227,6 +1238,8 @@ async def init_db() -> None:
         await ensure_column(conn, "agent_profiles", "is_default", "BOOLEAN DEFAULT 0")
         await ensure_column(conn, "agent_profiles", "tools", "TEXT DEFAULT ''")
         await ensure_column(conn, "agent_profiles", "tool_permissions", "TEXT DEFAULT '{}'")
+        await ensure_column(conn, "agent_profiles", "runtime", "VARCHAR(20) DEFAULT 'llm'")
+        await ensure_column(conn, "agent_profiles", "runtime_config", "TEXT DEFAULT ''")
 
         await ensure_column(conn, "pet_packages", "config_json", "TEXT DEFAULT '{}'")
 
@@ -1530,6 +1543,62 @@ async def _ensure_default_agents():
                 )
             )
         await db.commit()
+        await _ensure_antigravity_agent(db, _json)
+
+
+ANTIGRAVITY_AGENT_NAME = "antigravity"
+
+
+async def _ensure_antigravity_agent(db, _json) -> None:
+    """Seed the ACP-backed external agent profile once.
+
+    It is a regular ``AgentProfile`` with ``runtime="acp"`` so the main agent selects it
+    through the ordinary ``delegate_task`` path. The profile is created *disabled* when the
+    ``agy`` binary is missing; re-enabling it is a one-click action in the Agents page
+    once Antigravity CLI is installed. Existing rows are never overwritten.
+    """
+
+    from sqlalchemy import select
+
+    result = await db.execute(select(AgentProfile).where(AgentProfile.name == ANTIGRAVITY_AGENT_NAME))
+    if result.scalar_one_or_none():
+        return
+    # Same lookup the runtime uses (PATH + Homebrew/local fallbacks): a packaged app
+    # started with a bare PATH must not seed the profile as disabled by mistake.
+    from crabagent.core.acp.manager import find_executable
+
+    available = find_executable("agy") is not None
+    db.add(
+        AgentProfile(
+            user_id=1,
+            name=ANTIGRAVITY_AGENT_NAME,
+            display_name="Antigravity",
+            role="External coding agent (Google Antigravity, via ACP)",
+            goal=(
+                "Hand a self-contained engineering task to the official Antigravity agent. "
+                "It runs its own loop and tools on this workspace; file edits and shell "
+                "commands still require user approval."
+            ),
+            backstory=(
+                "Google's Antigravity CLI launched through the Agent Client Protocol, exactly "
+                "as an editor would. CrabAgent only forwards the prompt and renders the stream."
+            ),
+            icon="🛰️",
+            is_default=False,
+            enabled=available,
+            allow_delegation=False,
+            model="",
+            tool_permissions="{}",
+            runtime="acp",
+            runtime_config=_json.dumps(
+                {
+                    "command": "agy",
+                    "args": ["acp", "--stdio", "--process-per-session"],
+                }
+            ),
+        )
+    )
+    await db.commit()
 
 
 async def _ensure_default_permissions_profile():

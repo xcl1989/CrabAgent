@@ -32,6 +32,8 @@ import { McpServer, McpServerStatus } from "../api/mcpServers";
 import { Session } from "../api/sessions";
 import {
   AgentProfile as AgentProfileType,
+  AcpModelCatalogue,
+  getAcpModelCatalogue,
   listAgentProfiles,
 } from "../api/agents";
 import SessionList from "../components/SessionList";
@@ -54,6 +56,7 @@ import { DelegateModal } from "../components/DelegateModal";
 import { ResultCompare } from "../components/ResultCompare";
 import WorkspaceSwitcher from "../components/WorkspaceSwitcher";
 import ModelSelector from "../components/ModelSelector";
+import AcpModelPicker from "../components/AcpModelPicker";
 import { Modal, Button } from "../components/ui";
 import { useChatState } from "../hooks/useChatState";
 import { useAgentRunBoard } from "../hooks/useAgentRunBoard";
@@ -110,7 +113,14 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     refreshProviders,
   } = useModelSelector();
 
-  const effortOptions = reasoningOptions(providerModels, providers, selectedProvider, selectedModel);
+  const [agentProfiles, setAgentProfiles] = useState<AgentProfileType[]>([]);
+  const acpAgent = agentProfiles.find((a) => a.name === selectedAgent && a.runtime === "acp") ?? null;
+  const [acpCatalogue, setAcpCatalogue] = useState<AcpModelCatalogue | null>(null);
+  // ACP agents expose their own thinking levels (low/medium/high/xhigh) and ignore the
+  // provider-based reasoning options, which are keyed on litellm model metadata.
+  const effortOptions = acpAgent
+    ? acpCatalogue?.thinking_levels ?? []
+    : reasoningOptions(providerModels, providers, selectedProvider, selectedModel);
   const activeEffort = effectiveEffort(reasoningEffort, effortOptions);
 
   const onAutoLoadSession = useCallback((session: Session) => {
@@ -554,6 +564,17 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     [syncGoalExecution],
   );
 
+  // ACP agents: the model is a bare id from the agent's own catalogue, not a litellm
+  // provider model, so there is no provider to pair with it.
+  const handleAcpModelChange = useCallback(
+    (modelId: string) => {
+      setSelectedModel(modelId);
+      setSelectedProvider(null);
+      void syncGoalExecution({ execution_model: modelId, execution_provider: "" });
+    },
+    [setSelectedModel, setSelectedProvider, syncGoalExecution],
+  );
+
   const [showProviders, setShowProviders] = useState(false);
   const [showCompression, setShowCompression] = useState(false);
   const [compressionModel, setCompressionModel] = useState("");
@@ -586,7 +607,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const [showWorkFiles, setShowWorkFiles] = useState(false);
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [pendingFiles, setPendingFiles] = useState<{ name: string; path: string; size: number }[]>([]);
-  const [agentProfiles, setAgentProfiles] = useState<AgentProfileType[]>([]);
+  // When an external (ACP) agent is selected it owns the whole turn, so the header's
+  // model + effort pickers must offer *its* models rather than the litellm providers'.
   const [agentOpen, setAgentOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
   // 工作模式侧栏与主聊天区各渲染一份 Agent/Effort 工具栏，分别持有锚点 ref；
@@ -608,6 +630,33 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     mcpServersApi.getMcpStatus().then(setMcpStatus);
     listAgentProfiles().then(setAgentProfiles).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!acpAgent) {
+      setAcpCatalogue(null);
+      return;
+    }
+    let cancelled = false;
+    getAcpModelCatalogue(acpAgent.name)
+      .then((c) => {
+        if (cancelled) return;
+        setAcpCatalogue(c);
+        // Default the pickers to the profile's defaults on first selection so the user
+        // sees what will actually run, not whatever litellm model was selected before.
+        if (c.available) {
+          const defModel = c.default_model || "";
+          if (defModel) setSelectedModel(defModel);
+          if (c.default_thinking_level) setReasoningEffort(c.default_thinking_level);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAcpCatalogue({ available: false, models: [], thinking_levels: [], default_model: "", default_thinking_level: "", usage: null });
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [acpAgent?.name]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -1302,7 +1351,9 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                           )}
                         </div>
                       )}
-                      {modelsLoading ? (
+                      {acpAgent ? (
+                        <AcpModelPicker catalogue={acpCatalogue} value={selectedModel} onChange={handleAcpModelChange} label={t("chatPage.model")} />
+                      ) : modelsLoading ? (
                         <div className="flex items-center gap-1.5">
                           <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
                           <span className="text-[11px] text-[var(--text-tertiary)]">Loading…</span>
@@ -1833,7 +1884,9 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     )}
                   </div>
                 )}
-                {modelsLoading ? (
+                {acpAgent ? (
+                  <AcpModelPicker catalogue={acpCatalogue} value={selectedModel} onChange={handleAcpModelChange} label={t("chatPage.model")} />
+                ) : modelsLoading ? (
                   <div className="flex items-center gap-1.5">
                     <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
                     <span className="text-[11px] text-[var(--text-tertiary)]">Loading models…</span>

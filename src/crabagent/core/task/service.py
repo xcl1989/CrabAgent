@@ -275,10 +275,7 @@ async def finish_agent_run(
     if final_task:
         # Same duplicate-card guard as the verdict path: skip the broadcast
         # when the run left an already-closed task unchanged.
-        unchanged_closed = (
-            final_task["status"] == task.get("status")
-            and final_task["status"] in CLOSED_TASK_STATUSES
-        )
+        unchanged_closed = final_task["status"] == task.get("status") and final_task["status"] in CLOSED_TASK_STATUSES
         if not unchanged_closed:
             broadcast_task_event(
                 "task_updated",
@@ -312,6 +309,7 @@ class TaskLifecycleLinker:
         self._session_id = session_id
         self.run_ids: list[int] = []
         self._last_reply: str = ""
+        self._reply_from_messages: str = ""
 
     async def _start_linked_run(self, task_id: int, title: str = "") -> None:
         from crabagent.core.database import async_session_factory
@@ -335,10 +333,26 @@ class TaskLifecycleLinker:
             # Reading it from the DB at AGENT_END races with the persistence
             # listener's 0.3s flush buffer, which left result_summary empty
             # and made no-file tasks judge as failed.
-            self._last_reply = str(event.data.get("text") or "")
+            # Only a fallback: MESSAGE_CREATED (always emitted first by run_agent
+            # and by the ACP bridge) carries the authoritative, segment-joined text.
+            if not self._reply_from_messages:
+                self._last_reply = str(event.data.get("text") or "")
+
+        elif event.type == EventType.MESSAGE_CREATED:
+            msg = event.data.get("message") or {}
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                content = str(msg.get("content") or "")
+                if content:
+                    # A turn is persisted as one row per text segment (text → tool
+                    # → text); join them so the summary is the whole turn.
+                    self._reply_from_messages = "\n\n".join(
+                        part for part in (self._reply_from_messages, content) if part
+                    )
+                    self._last_reply = self._reply_from_messages
 
         elif event.type == EventType.AGENT_START:
             self._last_reply = ""
+            self._reply_from_messages = ""
             self.run_ids.clear()
             try:
                 from crabagent.core.database import Task as TaskRow
@@ -446,6 +460,7 @@ class TaskLifecycleLinker:
             except Exception:
                 logger.warning("task lifecycle finish failed (non-fatal)", exc_info=True)
             self._last_reply = ""
+            self._reply_from_messages = ""
 
 
 async def cancel_task(

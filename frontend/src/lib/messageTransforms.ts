@@ -111,8 +111,17 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
 
   if (event.type === "text_done") {
     const fullText = (event.data.text as string) || "";
-    return updated.map((m) =>
-      m.isStreaming ? { ...m, content: fullText || m.content, isStreaming: false } : m
+    // Finalise only the *last* streaming bubble. A turn may contain several
+    // assistant bubbles (text → tool card → text); each receives its own
+    // text_done carrying just its own text. Blanket-replacing every streaming
+    // bubble with that text rendered the reply twice.
+    let lastStreaming = -1;
+    for (let i = updated.length - 1; i >= 0; i -= 1) {
+      if (updated[i].isStreaming) { lastStreaming = i; break; }
+    }
+    if (lastStreaming < 0) return updated;
+    return updated.map((m, idx) =>
+      idx === lastStreaming ? { ...m, content: fullText || m.content, isStreaming: false } : m,
     );
   }
 

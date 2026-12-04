@@ -72,6 +72,10 @@ type FormState = {
   model: string;
   icon: string;
   tool_permissions: Record<string, Permission>;
+  /** "acp" for external agents; those ignore tool_permissions and use the two fields below. */
+  runtime: string;
+  default_model: string;
+  thinking_level: string;
 };
 
 const emptyForm: FormState = {
@@ -82,7 +86,12 @@ const emptyForm: FormState = {
   model: "",
   icon: "🤖",
   tool_permissions: {},
+  runtime: "llm",
+  default_model: "",
+  thinking_level: "",
 };
+
+const ACP_THINKING_LEVELS = ["", "low", "medium", "high", "xhigh"] as const;
 
 const PERM_LABELS: Record<Permission, string> = { auto: "Auto", confirm: "Confirm", deny: "Deny" };
 const PERM_COLORS: Record<Permission, string> = {
@@ -184,6 +193,8 @@ export default function AgentsPage() {
 
   const startEdit = () => {
     if (!selected) return;
+    const rc = (selected.runtime_config || {}) as Record<string, string>;
+    const isAcp = selected.runtime === "acp";
     setForm({
       display_name: selected.display_name,
       role: selected.role,
@@ -192,6 +203,10 @@ export default function AgentsPage() {
       model: selected.model || "",
       icon: selected.icon || "🤖",
       tool_permissions: (selected.tool_permissions || {}) as Record<string, Permission>,
+      runtime: isAcp ? "acp" : "llm",
+      // For ACP agents the default model lives in runtime_config (profile.model is the fallback).
+      default_model: isAcp ? rc.default_model || selected.model || "" : "",
+      thinking_level: isAcp ? rc.thinking_level || "" : "",
     });
     setEditing(true);
     setError("");
@@ -210,7 +225,17 @@ export default function AgentsPage() {
     setSaving(true);
     setError("");
     try {
-      await updateAgentProfile(selected.name, form);
+      const { runtime: _runtime, default_model, thinking_level, ...base } = form;
+      const payload: Parameters<typeof updateAgentProfile>[1] = { ...base };
+      if (selected.runtime === "acp") {
+        // External agent: model/thinking level go through runtime_config; the agent's own
+        // tools are not governed by tool_permissions, so do not send that block.
+        delete payload.tool_permissions;
+        // Keep profile.model in sync so list_agents / run metadata show the effective default.
+        payload.model = default_model;
+        payload.runtime_config = { default_model, thinking_level };
+      }
+      await updateAgentProfile(selected.name, payload);
       toast.success(tr("agents.saved"));
       await fetchAgents();
       setEditing(false);
@@ -243,6 +268,7 @@ export default function AgentsPage() {
         model: form.model,
         icon: form.icon,
         tool_permissions: form.tool_permissions,
+        allow_delegation: true,
       });
       toast.success(tr("agents.created"));
       await fetchAgents();
@@ -371,7 +397,41 @@ export default function AgentsPage() {
         value={form.model}
         onChange={(e) => setForm({ ...form, model: e.target.value })}
         placeholder={tr("agentForm.modelPlaceholder")}
+        disabled={form.runtime === "acp"}
       />
+      {form.runtime === "acp" ? (
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] p-3 space-y-3">
+          <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">{tr("agentForm.acpAgentHint")}</p>
+          <Input
+            label={tr("agentForm.acpDefaultModel")}
+            value={form.default_model}
+            onChange={(e) => setForm({ ...form, default_model: e.target.value })}
+            placeholder={tr("agentForm.acpDefaultModelPlaceholder")}
+          />
+          <div>
+            <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1.5">
+              {tr("agentForm.acpThinkingLevel")}
+            </label>
+            <div className="flex flex-wrap gap-1">
+              {ACP_THINKING_LEVELS.map((lv) => (
+                <button
+                  key={lv || "default"}
+                  type="button"
+                  onClick={() => setForm({ ...form, thinking_level: lv })}
+                  className={cn(
+                    "text-[10px] px-2 py-0.5 rounded font-medium border transition-colors",
+                    form.thinking_level === lv
+                      ? "bg-blue-500/15 text-blue-400 border-blue-500/40"
+                      : "border-[var(--border)] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"
+                  )}
+                >
+                  {lv || tr("agentForm.acpThinkingLevelAgent")}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : (
       <div>
         <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1.5">
           {tr("agentForm.toolPermissions")}
@@ -416,6 +476,7 @@ export default function AgentsPage() {
           })}
         </div>
       </div>
+      )}
       <div className="flex gap-2 pt-1">
         <Button
           variant="brand"
@@ -497,6 +558,11 @@ export default function AgentsPage() {
                   <div className="flex-1 min-w-0">
                     <div className="text-[13px] font-medium text-[var(--text-primary)] truncate">
                       {a.display_name}
+                      {a.runtime === "acp" && (
+                        <span className="ml-1.5 text-[9px] px-1 py-px rounded align-middle bg-violet-500/15 text-violet-400 border border-violet-500/30">
+                          {tr("agentForm.acpBadges")}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[10px] font-mono text-[var(--text-tertiary)] truncate">
                       {a.name}
@@ -666,6 +732,11 @@ export default function AgentsPage() {
                         <code className="text-[11px] font-mono text-[var(--text-tertiary)] bg-[var(--bg-tertiary)] px-1.5 py-0.5 rounded">
                           {selected.name}
                         </code>
+                        {selected.runtime === "acp" && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded font-medium bg-violet-500/15 text-violet-400 border border-violet-500/30">
+                            {tr("agentForm.acpBadges")}
+                          </span>
+                        )}
                         {selected.model && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded font-mono bg-[var(--accent-bg)] text-[var(--accent)]">
                             {selected.model}

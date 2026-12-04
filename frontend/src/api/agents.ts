@@ -15,6 +15,10 @@ export interface AgentProfile {
   tools: string[];
   tool_permissions: Record<string, string>;
   created_at: string;
+  /** "llm" (default) | "acp" — external Agent Client Protocol agent (e.g. Antigravity). */
+  runtime?: string;
+  /** For ACP agents: { command, args, default_model?, thinking_level?, env? }. */
+  runtime_config?: Record<string, unknown>;
 }
 
 export interface CreateAgentRequest {
@@ -39,6 +43,33 @@ export interface UpdateAgentRequest {
   allow_delegation?: boolean;
   enabled?: boolean;
   tool_permissions?: Record<string, string>;
+  /** ACP agents only: partial merge of { default_model?, thinking_level?, env? }. */
+  runtime_config?: Record<string, unknown>;
+}
+
+/** One quota window as printed by `agy usage` (weekly / five-hour pools). */
+export interface AcpUsageWindow {
+  pool: string;
+  label: string;
+  kind: "weekly" | "five_hour" | "other";
+  remaining_percent: number;
+  /** ISO timestamp of the next reset; null when none is scheduled. */
+  resets_at: string | null;
+}
+
+export interface AcpModelCatalogue {
+  available: boolean;
+  models: Array<{ id: string; name: string }>;
+  thinking_levels: string[];
+  default_model: string;
+  default_thinking_level: string;
+  /** Remaining account quota (null when `agy usage` is unavailable). */
+  usage: { windows: AcpUsageWindow[]; fetched_at: number } | null;
+}
+
+/** Models / thinking levels an external (ACP) agent may use for the signed-in account. */
+export function getAcpModelCatalogue(agent = "antigravity"): Promise<AcpModelCatalogue> {
+  return api.get(`/agents/acp/models?agent=${encodeURIComponent(agent)}`);
 }
 
 export function listAgentProfiles(): Promise<AgentProfile[]> {

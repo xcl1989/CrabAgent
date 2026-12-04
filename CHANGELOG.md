@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.0] — Antigravity as a conversational agent (ACP) (2026-12-04)
+
+### Added
+
+- **Antigravity (Gemini) as an agent you can pick in the chat header.** `agy acp` — Google's official Agent Client Protocol server — is launched as an unmodified child process over stdio JSON-RPC, so a subscription account can be used the way Google's terms allow (the same shape as Zed / JetBrains / Xcode): no OAuth token is ever read by CrabAgent and no Google endpoint is called. A new agent profile kind, `runtime="acp"`, can be delegated to like any other agent (`delegate_task(agent_name="antigravity", options={"model": "gemini-4-carbon", "thinking_level": "low"})`) **or selected in the chat header**, in which case the external agent owns the whole turn: it streams, asks for permission, edits files and resumes across turns (`session/resume`; the session id is stored on the conversation). The header's model and effort pickers switch to the agent's own catalogue (`agy models`), and the picker shows the account's remaining quota — weekly and five-hour windows per pool, with reset times — from `agy usage`. Agents marked `runtime="acp"` are badged **External · ACP** on the Agents page, where their default model and thinking level are editable.
+- **Permission bridge.** The agent's `session/request_permission` calls are answered by the same confirmation card as every other tool: reads and searches are auto-allowed, edits and commands ask the user, and with no interactive channel (background execution) they are refused. Execution mode is pinned to `default` so the agent never skips the ask.
+- Images the agent writes (`~/.gemini/antigravity-cli/brain/…`) are shown inline in the conversation: the path the agent reports is rewritten into a Markdown image served through the authenticated file API, so nothing is base64-encoded into the database.
+- `GET /agents/acp/models` (catalogue + usage for the picker) and `GET /agents/acp/usage`.
+
+### Fixed
+
+- **ACP conversation mode: persisted turns now match the live stream.** All three symptoms shared one root cause — only `MESSAGE_CREATED` is persisted, while the bridge used to rely on `TEXT_DONE` / `TOOL_CALL` / `TOOL_RESULT` events, which render live but write nothing. Tool calls and results are now written as the same rows `run_agent` produces (an assistant row declaring the call, then a `tool` row per call), so cards survive a reload; text is closed with one `TEXT_DONE` per bubble instead of one for the whole turn (which made the frontend paint the full reply into every open bubble — the "reply doubles, then looks right after refresh" bug); image paths wrapped in backticks by the agent are unwrapped together with the backticks (the first attempt left the Markdown inside inline code, rendering as literal text). `TaskService` joins the per-segment assistant rows so task summaries still hold the whole turn.
+- `create_session` / `duplicate_session` rolled back the request's DB session while binding a workspace (`BEGIN IMMEDIATE` for the write lock), expiring the cached `User` and making an immediate first prompt fail with `DetachedInstanceError`. Both now bind in their own session. Regression: `tests/test_session_binding_isolation.py`.
+
+### Changed
+
+- `AgentProfile` gains `runtime` and `runtime_config` (JSON: `command`, `args`, `default_model`, `thinking_level`, `env`); `conversations.agent_state` stores the external session id. Both added with `ensure_column`, no data migration.
+- The `antigravity` profile is seeded on first start; it is disabled until the `agy` binary is found (`brew install --cask antigravity-cli`).
+
+---
+
 ## [0.19.9] — iOS ↔ Desktop Link, Share Extension, OCR (2026-12-04)
 
 ### Added
