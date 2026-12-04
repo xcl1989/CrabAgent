@@ -169,15 +169,35 @@ final class VoiceRecorder {
 
     @available(iOS 26, *)
     private func startAnalyzer() async throws {
-        let transcriber = DictationTranscriber(locale: locale, preset: .progressiveLongDictation)
+        // The transcriber wants a locale it knows. `autoupdatingCurrent` can
+        // be a variant (zh_Hans_CN, zh_TW…) that is not literally in its list
+        // even though an equivalent is; "unsupported configuration" is what
+        // prepareToAnalyze throws in that case.
+        let supported = await DictationTranscriber.supportedLocale(equivalentTo: locale)
+        let resolved = supported ?? locale
+        let transcriber = DictationTranscriber(locale: resolved, preset: .progressiveLongDictation)
         phase = .preparingModel
         // On-device model: downloaded once, kept by the system afterwards.
         if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
             try await request.downloadAndInstall()
         }
         let analyzer = SpeechAnalyzer(modules: [transcriber])
+        // Let the analyzer pick its own format when it has a preference;
+        // pass nil rather than a hardware format it may not accept.
         let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
-        try await analyzer.prepareToAnalyze(in: format)
+        do {
+            try await analyzer.prepareToAnalyze(in: format)
+        } catch {
+            // Surface enough to diagnose from a screenshot: locale, asset
+            // status and the format the analyzer was offered.
+            let status = await AssetInventory.status(forModules: [transcriber])
+            throw VoiceError.analyzerConfig(
+                locale: locale.identifier, resolved: resolved.identifier,
+                supported: supported != nil, status: "\(status)",
+                format: format.map { "\($0.sampleRate)Hz/\($0.channelCount)ch" } ?? "nil",
+                reason: error.localizedDescription
+            )
+        }
 
         let input = AVAudioEngine()
         let inputNode = input.inputNode
@@ -186,7 +206,9 @@ final class VoiceRecorder {
             input.reset()
             throw VoiceError.noInput
         }
-        let target = format ?? hw
+        // Convert to the analyzer's format only when it named one and it
+        // differs from the hardware; otherwise feed the buffers as-is.
+        let target = format.flatMap { $0 == hw ? nil : $0 }
 
         // Buffers flow to the analyzer through a stream; the tap only
         // pushes, the analyzer pulls on its own schedule.
@@ -203,13 +225,12 @@ final class VoiceRecorder {
         }
         self.finishInput = { inputContinuation.finish() }
 
-        let converter = AVAudioConverter(from: hw, to: target)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hw) { [weak self] buffer, _ in
-            guard let self else { return }
-            self.publishLevel(buffer)
-            let converted = Self.convert(buffer, using: converter, to: target)
-            inputContinuation.yield(AnalyzerInput(buffer: converted))
-        }
+        let level = makeLevelSink()
+        // The tap block is `NS_SWIFT_NONSENDABLE`, so a closure written
+        // here would inherit this method's main-actor isolation and trap
+        // when AVAudioEngine calls it on its realtime queue. Build it in a
+        // nonisolated context instead; only plain values cross.
+        Self.installAnalyzerTap(node: inputNode, format: hw, target: target, level: level, continuation: inputContinuation)
         input.prepare()
         try input.start()
         engine = input
@@ -233,6 +254,19 @@ final class VoiceRecorder {
 
     /// Called from the audio tap: must be nonisolated or the realtime
     /// thread trips the main-actor assertion.
+    /// See `installAnalyzerTap`: the block type is non-Sendable, so the
+    /// closure must be created outside main-actor isolation.
+    private nonisolated static func installLegacyTap(
+        node: AVAudioInputNode, format: AVAudioFormat,
+        level: @escaping @Sendable (AVAudioPCMBuffer) -> Void, request: SFSpeechAudioBufferRecognitionRequest
+    ) {
+        // `append` is documented as safe to call from the audio thread.
+        node.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+            level(buffer)
+            request.append(buffer)
+        }
+    }
+
     private nonisolated static func convert(_ buffer: AVAudioPCMBuffer, using converter: AVAudioConverter?, to format: AVAudioFormat) -> AVAudioPCMBuffer {
         guard let converter, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(format.sampleRate) * 2) else { return buffer }
         var error: NSError?
@@ -258,10 +292,34 @@ final class VoiceRecorder {
         return (sum / Float(n)).squareRoot()
     }
 
-    /// Hop to the main actor for the UI-facing level meter.
-    private nonisolated func publishLevel(_ buffer: AVAudioPCMBuffer) {
-        guard let level = Self.rms(buffer) else { return }
-        Task { @MainActor [weak self] in self?.audioLevel = level }
+    /// A sendable sink the audio tap can call without touching `self`.
+    /// The main-actor hop lives inside; the tap never references the
+    /// recorder, so Swift 6 has no isolation to assert on that thread.
+    /// Runs outside any actor so the closure below is inferred nonisolated.
+    @available(iOS 26, *)
+    private nonisolated static func installAnalyzerTap(
+        node: AVAudioInputNode, format: AVAudioFormat, target: AVAudioFormat?,
+        level: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+        continuation: AsyncStream<AnalyzerInput>.Continuation
+    ) {
+        let converter = target.flatMap { AVAudioConverter(from: format, to: $0) }
+        node.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+            level(buffer)
+            let converted = target.map { VoiceRecorder.convert(buffer, using: converter, to: $0) } ?? buffer
+            continuation.yield(AnalyzerInput(buffer: converted))
+        }
+    }
+
+    private func makeLevelSink() -> @Sendable (AVAudioPCMBuffer) -> Void {
+        // The closure captures only a plain function value; the main-actor
+        // hop and the weak reference live inside `MainActor.assumeIsolated`-
+        // free code so the realtime thread has no isolation to assert on.
+        let sink: @Sendable (Float) -> Void = { value in
+            Task { @MainActor [weak self] in self?.audioLevel = value }
+        }
+        return { buffer in
+            if let level = VoiceRecorder.rms(buffer) { sink(level) }
+        }
     }
 
     // MARK: - Older iOS: SFSpeechRecognizer
@@ -285,11 +343,8 @@ final class VoiceRecorder {
         let node = input.inputNode
         let format = node.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else { throw VoiceError.noInput }
-        node.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
-            self.publishLevel(buffer)
-            request.append(buffer)
-        }
+        let level = makeLevelSink()
+        Self.installLegacyTap(node: node, format: format, level: level, request: request)
         input.prepare()
         try input.start()
         engine = input
@@ -317,11 +372,14 @@ final class VoiceRecorder {
 enum VoiceError: LocalizedError {
     case localeUnsupported(String)
     case noInput
+    case analyzerConfig(locale: String, resolved: String, supported: Bool, status: String, format: String, reason: String)
 
     var errorDescription: String? {
         switch self {
         case .localeUnsupported(let id): "当前语言（\(id)）没有可用的语音识别模型。"
         case .noInput: "没有可用的麦克风输入。"
+        case .analyzerConfig(let locale, let resolved, let supported, let status, let format, let reason):
+            "识别器配置被拒绝。\n语言：\(locale) → \(resolved)（支持：\(supported ? "是" : "否")）\n模型状态：\(status)\n音频格式：\(format)\n原因：\(reason)"
         }
     }
 }
