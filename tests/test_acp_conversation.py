@@ -292,6 +292,62 @@ async def test_terminal_update_without_tool_call_still_persists_declaration(tmp_
     assert ctx.messages[0]["tool_calls"][0]["id"] == "z1"
 
 
+async def test_usage_maps_agy_semantics_not_openai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """agy's usage fields are not OpenAI's (probed against the real agent):
+
+    inputTokens        = this turn's *uncached* input
+    cachedReadTokens   = this turn's cached input
+    totalTokens / used = the agent's current context-window occupancy
+
+    Mapping inputTokens onto accumulated_prompt (as if it were prompt_tokens) made
+    ``prompt - cached`` negative and the stats bar jump between unrelated numbers.
+    """
+    monkeypatch.setenv(
+        "FAKE_ACP_USAGE",
+        json.dumps(
+            {
+                "inputTokens": 2162,
+                "outputTokens": 22,
+                "cachedReadTokens": 13573,
+                "thoughtTokens": 20,
+                "totalTokens": 15757,
+            }
+        ),
+    )
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"notify": "usage_update", "usage": {"used": 15757, "size": 1048576}},
+                {"notify": "agent_message_chunk", "text": "two"},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    await run_acp_turn(ctx, _agent_def(), "say two")
+    assert ctx.accumulated_prompt == 2162 + 13573
+    assert ctx.accumulated_cached == 13573
+    assert ctx.accumulated_non_cached == 2162  # never negative
+    assert ctx.accumulated_completion == 22
+    assert ctx.accumulated_total_consumed == 2162 + 22
+    assert ctx.visible_tokens == 15757  # context occupancy, what the stats bar shows
+
+
+async def test_usage_falls_back_when_agy_omits_cached_and_total(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FAKE_ACP_USAGE", json.dumps({"inputTokens": 40, "outputTokens": 5}))
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "x"}]))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    await run_acp_turn(ctx, _agent_def(), "x")
+    assert ctx.accumulated_prompt == 40 and ctx.accumulated_cached == 0
+    assert ctx.visible_tokens == 45  # input + output when agy reported no occupancy
+
+
 async def test_placeholder_reply_is_streamed_when_nothing_was_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A denied permission makes agy end the turn silently; the placeholder must still
     reach the frontend via text_done (there was no chunk to carry it)."""

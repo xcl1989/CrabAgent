@@ -341,12 +341,26 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
         # AgentContext exposes several *read-only* aggregates (accumulated_total,
         # accumulated_total_consumed, ...) computed from the base counters below.
         # Assigning to a property raises AttributeError, so only set the base fields.
+        #
+        # agy's usage fields are NOT OpenAI's (probed 2026-12-04, three turns in one
+        # session): ``inputTokens`` is the *uncached* part of this turn's input,
+        # ``cachedReadTokens`` the cached part, and ``totalTokens`` / usage_update.used
+        # the agent's current context-window occupancy — not the turn's cost. Mapping
+        # inputTokens onto accumulated_prompt made ``prompt - cached`` go negative and
+        # the stats bar oscillate between unrelated numbers.
         detail = usage.get("details") if isinstance(usage.get("details"), dict) else {}
-        context.accumulated_prompt = int(detail.get("inputTokens") or usage.get("used") or 0)
-        context.accumulated_cached = int(detail.get("cachedReadTokens") or 0)
-        context.accumulated_completion = int(detail.get("outputTokens") or 0)
-        context.accumulated_reasoning = int(detail.get("thoughtTokens") or 0)
-        context.visible_tokens = int(usage.get("used") or 0)
+        uncached = max(int(detail.get("inputTokens") or 0), 0)
+        cached = max(int(detail.get("cachedReadTokens") or 0), 0)
+        completion = max(int(detail.get("outputTokens") or 0), 0)
+        reasoning = max(int(detail.get("thoughtTokens") or 0), 0)
+        context.accumulated_prompt = uncached + cached
+        context.accumulated_cached = cached
+        context.accumulated_completion = completion
+        context.accumulated_reasoning = reasoning
+        # Context occupancy as agy reports it; fall back to this turn's input when
+        # agy did not send a total (fake agents / older versions).
+        total = detail.get("totalTokens") or usage.get("used")
+        context.visible_tokens = int(total) if isinstance(total, int) and total > 0 else uncached + cached + completion
 
         # A placeholder (denied permission / silent agent / cancelled) was never
         # streamed, so no segment closed it: emit it here as the only TEXT_DONE.

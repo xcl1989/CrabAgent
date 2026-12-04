@@ -220,7 +220,8 @@ def main():
                 req_id,
                 {
                     "stopReason": os.environ.get("FAKE_ACP_STOP", "end_turn"),
-                    "usage": {
+                    "usage": json.loads(os.environ.get("FAKE_ACP_USAGE") or "null")
+                    or {
                         "inputTokens": 100,
                         "outputTokens": 20,
                         "totalTokens": int(os.environ.get("FAKE_ACP_TOTAL", "0")),
