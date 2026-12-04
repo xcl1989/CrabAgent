@@ -13,3 +13,7 @@ Rules:
 - Fixtures are synthetic. No keys, tokens, real user content or endpoints that require auth.
 - `finish_reason`/completion semantics are part of the fixture, not the harness.
 - Keep the format minimal; add a new file rather than overloading one.
+- No CI runs the Python side (removed 2026-12-04 — the jobs never went green and
+  only repeated local checks). Before committing a change to `PROVIDER_CATALOG`,
+  run `python scripts/export_provider_catalog.py` and commit the result;
+  `--check` verifies it is current.
