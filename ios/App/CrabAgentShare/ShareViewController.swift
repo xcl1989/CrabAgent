@@ -38,7 +38,7 @@ private struct ShareSheet: View {
                 if let error { Text(error).foregroundStyle(.red) }
                 if saving { ProgressView("正在保存…") }
                 Button(saved ? "完成" : "保存") {
-                    if saved { context?.completeRequest(returningItems: nil) }
+                    if saved { Self.finish(context) }
                     else { saving = true; Task { await save() } }
                 }.buttonStyle(.borderedProminent).disabled(saving)
             }
@@ -51,6 +51,19 @@ private struct ShareSheet: View {
                 }
             }
         }.tint(.teal)
+    }
+
+    /// Close the sheet. When the user opted in ("分享后打开 CrabAgent"),
+    /// hand off to the main app via `extensionContext.open` — the only
+    /// route an extension is allowed to use. If the host refuses, we just
+    /// close the sheet; the content is already in the inbox and the app
+    /// picks it up next launch.
+    private static func finish(_ context: NSExtensionContext?) {
+        if ShareOpenPreference.enabled, let url = URL(string: ShareOpenPreference.scheme) {
+            context?.open(url) { _ in context?.completeRequest(returningItems: nil) }
+            return
+        }
+        context?.completeRequest(returningItems: nil)
     }
 
     private func save() async {

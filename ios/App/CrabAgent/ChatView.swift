@@ -19,6 +19,7 @@ struct ChatView: View {
     @State private var viewModel: ChatViewModel?
     @State private var showingImporter = false
     @State private var importError: String?
+    @State private var fetchingPage = false
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -195,6 +196,24 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(spacing: 6) {
+            if let url = HTMLTextExtractor.firstURL(in: model.draft) {
+                HStack {
+                    Label("识别到链接", systemImage: "link").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        _Concurrency.Task { await readPage(url) }
+                    } label: {
+                        Label(fetchingPage ? "正在读取…" : "读取网页", systemImage: "arrow.down.circle")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .disabled(fetchingPage || model.isRunning || model.isImportingShare)
+                    .accessibilityIdentifier("read-web-page")
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(.teal.opacity(0.08), in: Capsule())
+                .padding(.horizontal, 8)
+                .transition(.opacity)
+            }
             if !model.canChat {
                 HStack {
                     Text("聊天需要连接模型；日程和快捷提醒不用。")
@@ -231,6 +250,30 @@ struct ChatView: View {
         ))
         if let path = detached ?? nil { model.container.removeImported(relativePaths: [path]) }
         await model.reloadActive()
+    }
+
+    /// Paste a link → fetch → import as a text document → digest. The URL
+    /// is removed from the draft so a follow-up "总结一下" does not resend
+    /// the link as the question.
+    private func readPage(_ url: URL) async {
+        guard !fetchingPage, model.canChat || true else { return }
+        fetchingPage = true
+        defer { fetchingPage = false }
+        do {
+            let page = try await WebPageFetcher().fetch(url)
+            let doc = try await model.importWebPage(page)
+            model.draft = ""
+            importError = nil
+            _Concurrency.Task { await model.digestDocument(doc) }
+        } catch WebPageFetcher.Failure.http(let code) {
+            importError = "网页返回了 \(code)，可能需要登录或是站内限制。"
+        } catch WebPageFetcher.Failure.unreadable {
+            importError = "这个网页没有可读的正文（可能是图片、视频或需要登录）。"
+        } catch WebPageFetcher.Failure.tooLarge {
+            importError = "网页内容超过 5 MB。"
+        } catch {
+            importError = "读取网页失败：\(error.localizedDescription)"
+        }
     }
 
     private func send() {

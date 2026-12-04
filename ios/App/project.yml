@@ -57,6 +57,22 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.crabagent.ios.assistant
             CFBundleURLSchemes: [crabagent]
+        # "Open in CrabAgent" (tools roadmap §2.1 follow-up): WeChat's
+        # "用其他应用打开" only lists apps that declare the document type.
+        # Declaring PDF / image / text here shortens the path from WeChat
+        # to two taps. `LSHandlerRank: Alternate` keeps the system defaults
+        # (Files, Preview) as the primary handlers.
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: PDF 文档
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [com.adobe.pdf]
+          - CFBundleTypeName: 图片
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.image]
+          - CFBundleTypeName: 文本文件
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.plain-text, public.text, net.daringfireball.markdown, public.json, public.comma-separated-values-text]
+        LSSupportsOpeningDocumentsInPlace: false
         NSCalendarsFullAccessUsageDescription: 用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。
         NSCameraUsageDescription: 用于扫描桌面 CrabAgent 的配对二维码。相机画面只在本机识别，不会保存或上传。
         NSRemindersFullAccessUsageDescription: 用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。

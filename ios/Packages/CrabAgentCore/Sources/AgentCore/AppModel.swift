@@ -578,6 +578,21 @@ public final class AppModel {
         return doc
     }
 
+    /// "Read this link": turn a fetched page into a text document bound to
+    /// the active conversation, so the digest and the document tools treat
+    /// it exactly like a shared file. Returns nil when there is no active
+    /// conversation or the write fails.
+    @discardableResult
+    public func importWebPage(_ page: WebPage) async throws -> ImportedDocument {
+        guard let conversationID = activeConversationID else { throw ContainerError.noActiveConversation }
+        let doc = try await container.importWebPage(page, conversationID: conversationID)
+        do { _ = try await work.commit(ConversationMutations.attachDocument(doc)) }
+        catch { container.removeImported(relativePaths: [doc.relativePath]); throw error }
+        await reloadConversations()
+        if activeConversationID == conversationID { await reloadActive() }
+        return doc
+    }
+
     /// A staged share becomes one atomically bound, independent conversation.
     /// Its inbox ID survives a crash between database commit and inbox removal.
     @discardableResult
@@ -731,6 +746,23 @@ public final class AppContainer: @unchecked Sendable, DocumentSource {
         return ImportedDocument(
             id: id, conversationID: conversationID, displayName: displayName ?? url.lastPathComponent,
             relativePath: "Imports/\(id).\(ext)", textDigest: Digest.sha256Hex(text), byteCount: data.count, importedAt: Date()
+        )
+    }
+
+    /// Write a fetched page as `Imports/<id>.txt`. The URL is kept on the
+    /// first line so the model and the user can see where it came from.
+    fileprivate func importWebPage(_ page: WebPage, conversationID: String) async throws -> ImportedDocument {
+        let id = UUID().uuidString.lowercased()
+        let dest = importsDirectory.appendingPathComponent("\(id).txt")
+        let body = "来源：\(page.url)\n\n\(page.text)"
+        try Data(body.utf8).write(to: dest, options: Self.writeOptions)
+        await cache.set(id, body)
+        let safeTitle = page.title.replacingOccurrences(of: "/", with: "／").replacingOccurrences(of: ":", with: "：")
+        return ImportedDocument(
+            id: id, conversationID: conversationID,
+            displayName: (safeTitle.isEmpty ? "网页" : String(safeTitle.prefix(60))) + ".txt",
+            relativePath: "Imports/\(id).txt", textDigest: Digest.sha256Hex(body),
+            byteCount: body.utf8.count, importedAt: Date()
         )
     }
 

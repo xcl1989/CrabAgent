@@ -87,12 +87,24 @@ struct RootView: View {
         .onChange(of: prefillDraft) { _, text in if let text { model.draft = text; prefillDraft = nil } }
         .onAppear { suggestions.onOpenSuggestion = { id in openBriefing(id: id) } }
         .onOpenURL { url in
-            if DesktopLinkInbox.handle(url: url) {
+            if OpenInInbox.handle(url: url) {
+                // "用其他应用打开" (WeChat → CrabAgent). Cold start: drained
+                // once bootstrapped; warm: import right away.
+                OpenInInbox.revision &+= 1
+                _Concurrency.Task { await drainOpenIn() }
+            } else if DesktopLinkInbox.handle(url: url) {
                 tab = .desktop
             } else if AssistantInbox.handle(url: url) {
                 // Cold start: the box is consumed by the drain loop once ready.
                 // Warm: wake the loop immediately so it does not wait a tick.
                 AssistantInbox.revision &+= 1
+            }
+        }
+        .task(id: "open-in") {
+            // Poll so a URL that arrived during cold start is not lost.
+            while true {
+                if ready { await drainOpenIn() }
+                do { try await _Concurrency.Task.sleep(for: .milliseconds(300)) } catch { return }
             }
         }
         .task(id: "siri-inbox") { await drainAssistantInbox() }
@@ -159,6 +171,42 @@ struct RootView: View {
                 shareError = "暂时无法读取分享收件箱，返回 App 后会重试。"
             }
         }
+    }
+
+    /// Import files the system handed us ("Open in CrabAgent") into the
+    /// active conversation — or a fresh one when none is usable. Mirrors
+    /// the share drain: one at a time, surface the reason, never block.
+    private func drainOpenIn() async {
+        guard ready, !model.isRunning, !model.isImportingShare, !OpenInInbox.pending.isEmpty else { return }
+        guard let url = OpenInInbox.pending.first else { return }
+        do {
+            // An untouched empty conversation is the natural home; otherwise
+            // start a fresh one so the file never lands in an unrelated chat.
+            if !(model.activeConversation?.lastMessageSeq == 0 && model.documents.isEmpty) {
+                _ = try await model.newConversation()
+            }
+            let doc = try await model.importDocument(from: url)
+            _ = OpenInInbox.takeFirst()
+            tab = .chat
+            _Concurrency.Task { await model.digestDocument(doc) }
+        } catch {
+            _ = OpenInInbox.takeFirst()
+            model.lastError = "无法打开这份文件：\(Self.describe(error))"
+        }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        if let failure = error as? ContainerError {
+            switch failure {
+            case .tooLarge: return "超过 20 MB。"
+            case .unsupportedType(let ext): return "不支持的格式（\(ext)）。"
+            case .extractionFailed: return "无法识别内容。"
+            case .noActiveConversation: return "没有可用的对话。"
+            case .busy: return "正在处理其他内容，请稍后再试。"
+            case .storageUnavailable: return "本机存储不可用。"
+            }
+        }
+        return error.localizedDescription
     }
 
     private func discardFailedShares() {
@@ -313,6 +361,7 @@ struct RootView: View {
                 } header: { Text("日程与隐私") } footer: {
                     Text("iOS 需要完整日历权限才能读取。基础模式仅使用忙碌时段；详情不写入记忆，也不会发送给 AI。")
                 }
+                ShareSettingsSection()
                 AssistantNameSection()
                 SuggestionSettingsSection(schedule: schedule)
                 Section {

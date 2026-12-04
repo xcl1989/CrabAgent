@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0078F811D3C71B79190C75A0 /* OpenInInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAC851E0251EBA05A554C778 /* OpenInInbox.swift */; };
 		097ED986449BFD5E69838855 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CB0C162CD2991F340BDBF4A /* ShareViewController.swift */; };
 		09E0D09DE68C1EE0ACC546BE /* CrabAgentShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 822C06260ABF820CE03A5AF4 /* CrabAgentShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		0B71DF024E270E242083A26A /* TodayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B1FE25ACCED172D4504493D /* TodayView.swift */; };
@@ -26,6 +27,7 @@
 		4EDC263B94CA130B933B30AF /* catalog.json in Resources */ = {isa = PBXBuildFile; fileRef = 25641A72A422B280626AB033 /* catalog.json */; };
 		5168C8343CF26AAE50AB2CB6 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1975DA798B56D216D1D4FDB5 /* Assets.xcassets */; };
 		566EC2646B2B0D78F31A3C1B /* CrabAgentApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FFE86220E9453E5EE1EC4B1 /* CrabAgentApp.swift */; };
+		5B88BAC24097DE06B2928FA1 /* ShareSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = E60BD801E425B055828262D6 /* ShareSettingsSection.swift */; };
 		5CECE5BFCD7E621EDFEB5760 /* DesktopSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4756D3649270284399D73FED /* DesktopSettingsView.swift */; };
 		6395C58E88E9D229320F98F0 /* CrabAgentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02EA06B91B48CA562D75AD04 /* CrabAgentTests.swift */; };
 		6C6D21E0448735A752A7999F /* MemoryPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */; };
@@ -40,6 +42,7 @@
 		919C96F6B832E21161D776FA /* AssistantNameSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE138E5D045520DF2BE3CDB5 /* AssistantNameSection.swift */; };
 		9D4CD36763DBA40B81556B28 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75DAE358302B22ABE9E7ACAB /* Theme.swift */; };
 		A80CEC56CBCC80940864D23C /* BriefingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78B123A9C75E942523471470 /* BriefingStore.swift */; };
+		AC83DFF75B00911898DB5F72 /* ShareOpenPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */; };
 		B72D8331A2067812701AEB0B /* SuggestionCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F50BC045E77CF7A5B31FB00 /* SuggestionCenterTests.swift */; };
 		BB1D667530DE61145FBAA667 /* ArtifactPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */; };
 		C578BFFDF2481EA4C6D1D78A /* DesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB17B13A058B622F24792671 /* DesktopView.swift */; };
@@ -50,6 +53,7 @@
 		E29464C8463A111D344BB2F3 /* SystemSchedule.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */; };
 		E2B059D6C8F80CB888A84560 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0B33D8F37072D522BA4255 /* ChatView.swift */; };
 		EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */; };
+		F03BDDF42CE45C3DDC7A6EB2 /* ShareOpenPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */; };
 		F6C1DB04110FF9DA75075B13 /* AgentCore in Frameworks */ = {isa = PBXBuildFile; productRef = C377350B4EFF8EFB0ED54373 /* AgentCore */; };
 		FB64DA71E579FF9E89D95160 /* SuggestionFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3B5488F5C8560AABF93E25F /* SuggestionFlow.swift */; };
 		FCD1ADBF317A1ED94CB314EB /* DesktopLinkFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7F4ADADBD39FDDD5BB56653 /* DesktopLinkFlow.swift */; };
@@ -138,6 +142,7 @@
 		9473D6D109B3E2F454F41508 /* AssistantWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantWidget.swift; sourceTree = "<group>"; };
 		972C52AC4309868994A39E34 /* DesktopTaskView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopTaskView.swift; sourceTree = "<group>"; };
 		A9D265AA7184F967E65D7A6C /* CrabAgentWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgentWidget.entitlements; sourceTree = "<group>"; };
+		AAC851E0251EBA05A554C778 /* OpenInInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenInInbox.swift; sourceTree = "<group>"; };
 		AE65F458DDDE2EA85EBD9B79 /* ShareInboxTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInboxTests.swift; sourceTree = "<group>"; };
 		B3B5488F5C8560AABF93E25F /* SuggestionFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionFlow.swift; sourceTree = "<group>"; };
 		BAA252F1BE2BFD4BEBFEDD62 /* CrabAgentShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgentShare.entitlements; sourceTree = "<group>"; };
@@ -147,6 +152,8 @@
 		DA41989FE502F70B28284EE4 /* CrabAgentUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CrabAgentUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DC0B33D8F37072D522BA4255 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		DE138E5D045520DF2BE3CDB5 /* AssistantNameSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantNameSection.swift; sourceTree = "<group>"; };
+		E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareOpenPreference.swift; sourceTree = "<group>"; };
+		E60BD801E425B055828262D6 /* ShareSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareSettingsSection.swift; sourceTree = "<group>"; };
 		E8254BE459657A0A4D2728AB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		F3EB81655E5E35C3B7C035F7 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		F7F4ADADBD39FDDD5BB56653 /* DesktopLinkFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLinkFlow.swift; sourceTree = "<group>"; };
@@ -209,11 +216,13 @@
 				E8254BE459657A0A4D2728AB /* Info.plist */,
 				4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */,
 				8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */,
+				AAC851E0251EBA05A554C778 /* OpenInInbox.swift */,
 				155E74DE48E9A698F6E2894D /* PairingView.swift */,
 				19333C7BD68AD736A1E7548C /* ProfileView.swift */,
 				10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */,
 				8EA65F7D17A8963CEB0C93A7 /* RootView.swift */,
 				D7783324C2A9C27F834CFCAC /* SearchView.swift */,
+				E60BD801E425B055828262D6 /* ShareSettingsSection.swift */,
 				72D89677BCCB097E7554BFD9 /* ShortcutGuide.swift */,
 				8303483F6F243A4661209332 /* SuggestionCenter.swift */,
 				0577B0CE29287F078A4FFE31 /* SuggestionSettingsSection.swift */,
@@ -318,6 +327,7 @@
 			isa = PBXGroup;
 			children = (
 				42A80EA1CEC70CCAC5A705C6 /* ShareInbox.swift */,
+				E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */,
 			);
 			path = ShareSupport;
 			sourceTree = "<group>";
@@ -524,12 +534,15 @@
 				C578BFFDF2481EA4C6D1D78A /* DesktopView.swift in Sources */,
 				6C6D21E0448735A752A7999F /* MemoryPanelView.swift in Sources */,
 				41469361A733E7763855F665 /* NotificationRouter.swift in Sources */,
+				0078F811D3C71B79190C75A0 /* OpenInInbox.swift in Sources */,
 				E0926D54624496AD12A1968D /* PairingView.swift in Sources */,
 				7CC42779E409D284F64DDAFA /* ProfileView.swift in Sources */,
 				EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */,
 				7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */,
 				7452A01E881AB4CA98FBCDB7 /* SearchView.swift in Sources */,
 				4560B84B1A82F236BD6B87A8 /* ShareInbox.swift in Sources */,
+				AC83DFF75B00911898DB5F72 /* ShareOpenPreference.swift in Sources */,
+				5B88BAC24097DE06B2928FA1 /* ShareSettingsSection.swift in Sources */,
 				88EBB8E9F0655237C50DCB52 /* ShortcutGuide.swift in Sources */,
 				CC2FD1818F780A0055C5A642 /* SuggestionCenter.swift in Sources */,
 				DF49DA5563616CACEB573BD9 /* SuggestionSettingsSection.swift in Sources */,
@@ -544,6 +557,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0F621213907F11F16991223A /* ShareInbox.swift in Sources */,
+				F03BDDF42CE45C3DDC7A6EB2 /* ShareOpenPreference.swift in Sources */,
 				097ED986449BFD5E69838855 /* ShareViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

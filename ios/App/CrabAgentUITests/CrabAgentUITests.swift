@@ -82,6 +82,21 @@ final class CrabAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["助手眼中的我"].waitForExistence(timeout: 5))
     }
 
+    /// "Read this link": pasting a URL into the composer surfaces the
+    /// button; clearing the URL hides it again. The fetch itself needs the
+    /// network and is covered by unit tests, not here.
+    func testPastedLinkOffersReadPage() {
+        app.launch()
+        app.buttons["交给助手"].tap()
+        let field = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("https://mp.weixin.qq.com/s/abc")
+        XCTAssertTrue(app.buttons["read-web-page"].waitForExistence(timeout: 5))
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 34))
+        XCTAssertFalse(app.buttons["read-web-page"].waitForExistence(timeout: 2))
+    }
+
     func testFollowUpCanBeCompletedAndPersistsAfterRelaunch() {
         app.launchEnvironment["UITEST_SEED_FOLLOWUP"] = "1"
         app.launch()
