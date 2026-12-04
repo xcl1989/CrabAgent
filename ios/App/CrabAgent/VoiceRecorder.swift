@@ -55,14 +55,18 @@ final class VoiceRecorder {
 
     // MARK: - Permissions
 
-    enum Permission: Equatable { case granted, denied, speechDenied, micDenied }
+    enum Permission: Equatable, Sendable { case granted, denied, speechDenied, micDenied }
 
-    static func requestPermissions() async -> Permission {
-        let speech: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { c in
-            SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) }
+    /// `nonisolated` on purpose: TCC invokes both completion handlers on its
+    /// own queue. Inside a `@MainActor` type the closures would inherit
+    /// main-actor isolation and trip Swift 6's dispatch assertion the
+    /// moment the system calls back (verified in the device crash log).
+    nonisolated static func requestPermissions() async -> Permission {
+        let speech: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { (c: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+            SFSpeechRecognizer.requestAuthorization { @Sendable status in c.resume(returning: status) }
         }
-        let mic: Bool = await withCheckedContinuation { c in
-            AVAudioApplication.requestRecordPermission { c.resume(returning: $0) }
+        let mic: Bool = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            AVAudioApplication.requestRecordPermission { @Sendable granted in c.resume(returning: granted) }
         }
         switch (speech, mic) {
         case (.authorized, true): return .granted
@@ -227,7 +231,9 @@ final class VoiceRecorder {
         }
     }
 
-    private static func convert(_ buffer: AVAudioPCMBuffer, using converter: AVAudioConverter?, to format: AVAudioFormat) -> AVAudioPCMBuffer {
+    /// Called from the audio tap: must be nonisolated or the realtime
+    /// thread trips the main-actor assertion.
+    private nonisolated static func convert(_ buffer: AVAudioPCMBuffer, using converter: AVAudioConverter?, to format: AVAudioFormat) -> AVAudioPCMBuffer {
         guard let converter, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(format.sampleRate) * 2) else { return buffer }
         var error: NSError?
         var consumed = false
