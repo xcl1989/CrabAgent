@@ -87,14 +87,29 @@ final class VoiceRecorder {
         }
 
         do {
+            try Self.configureAudioSession()
             if #available(iOS 26, *) {
                 try await startAnalyzer()
             } else {
                 try startLegacy()
             }
         } catch {
+            Self.deactivateAudioSession()
             fail("无法开始录音：\(error.localizedDescription)")
         }
+    }
+
+    /// The engine's input node throws (and on some builds crashes) when the
+    /// session category does not allow recording — the default
+    /// `.soloAmbient` does not. Must run after both permissions are granted.
+    private static func configureAudioSession() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+        try session.setActive(true, options: .notifyOthersOnDeactivation)
+    }
+
+    private static func deactivateAudioSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     /// Stop the microphone, let the engine settle the tail, return the
@@ -117,6 +132,7 @@ final class VoiceRecorder {
         request = nil
         phase = .idle
         isVolatile = false
+        Self.deactivateAudioSession()
         return transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -132,6 +148,7 @@ final class VoiceRecorder {
         transcript = ""
         phase = .idle
         isVolatile = false
+        Self.deactivateAudioSession()
     }
 
     private func fail(_ message: String) {
@@ -139,6 +156,9 @@ final class VoiceRecorder {
         phase = .idle
         task?.cancel(); task = nil
         analyzerTask?.cancel(); analyzerTask = nil
+        finishInput?(); finishInput = nil
+        engine?.stop(); engine = nil
+        Self.deactivateAudioSession()
     }
 
     // MARK: - iOS 26+: SpeechAnalyzer
@@ -158,7 +178,10 @@ final class VoiceRecorder {
         let input = AVAudioEngine()
         let inputNode = input.inputNode
         let hw = inputNode.outputFormat(forBus: 0)
-        guard hw.channelCount > 0, hw.sampleRate > 0 else { throw VoiceError.noInput }
+        guard hw.channelCount > 0, hw.sampleRate > 0 else {
+            input.reset()
+            throw VoiceError.noInput
+        }
         let target = format ?? hw
 
         // Buffers flow to the analyzer through a stream; the tap only
@@ -179,7 +202,7 @@ final class VoiceRecorder {
         let converter = AVAudioConverter(from: hw, to: target)
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: hw) { [weak self] buffer, _ in
             guard let self else { return }
-            self.trackLevel(buffer)
+            self.publishLevel(buffer)
             let converted = Self.convert(buffer, using: converter, to: target)
             inputContinuation.yield(AnalyzerInput(buffer: converted))
         }
@@ -218,13 +241,21 @@ final class VoiceRecorder {
         return out
     }
 
-    private func trackLevel(_ buffer: AVAudioPCMBuffer) {
-        guard let channel = buffer.floatChannelData?[0] else { return }
+    /// RMS of the first channel. Pure and nonisolated: the audio tap runs
+    /// on the realtime thread and must not touch actor-isolated state.
+    private nonisolated static func rms(_ buffer: AVAudioPCMBuffer) -> Float? {
+        guard let channel = buffer.floatChannelData?[0] else { return nil }
         let n = Int(buffer.frameLength)
-        guard n > 0 else { return }
+        guard n > 0 else { return nil }
         var sum: Float = 0
         for i in 0..<n { sum += channel[i] * channel[i] }
-        audioLevel = (sum / Float(n)).squareRoot()
+        return (sum / Float(n)).squareRoot()
+    }
+
+    /// Hop to the main actor for the UI-facing level meter.
+    private nonisolated func publishLevel(_ buffer: AVAudioPCMBuffer) {
+        guard let level = Self.rms(buffer) else { return }
+        Task { @MainActor [weak self] in self?.audioLevel = level }
     }
 
     // MARK: - Older iOS: SFSpeechRecognizer
@@ -250,7 +281,7 @@ final class VoiceRecorder {
         guard format.channelCount > 0, format.sampleRate > 0 else { throw VoiceError.noInput }
         node.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
             guard let self else { return }
-            self.trackLevel(buffer)
+            self.publishLevel(buffer)
             request.append(buffer)
         }
         input.prepare()
