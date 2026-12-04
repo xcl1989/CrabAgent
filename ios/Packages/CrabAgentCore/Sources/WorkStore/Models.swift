@@ -272,10 +272,15 @@ public struct ImportedDocument: Codable, Sendable, Equatable, Identifiable {
     public let textDigest: String
     public let byteCount: Int
     public let importedAt: Date
+    /// "Share → conclusion" (tools roadmap §2.1): a few lines the model
+    /// produced when the document was imported, so the user opens the app
+    /// to an answer instead of a file name. Optional so documents imported
+    /// before this field existed decode without migration.
+    public var autoSummary: String?
 
     public init(
         id: String, conversationID: String, displayName: String, relativePath: String,
-        textDigest: String, byteCount: Int, importedAt: Date
+        textDigest: String, byteCount: Int, importedAt: Date, autoSummary: String? = nil
     ) {
         self.id = id
         self.conversationID = conversationID
@@ -284,6 +289,23 @@ public struct ImportedDocument: Codable, Sendable, Equatable, Identifiable {
         self.textDigest = textDigest
         self.byteCount = byteCount
         self.importedAt = importedAt
+        self.autoSummary = autoSummary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, conversationID, displayName, relativePath, textDigest, byteCount, importedAt, autoSummary
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        conversationID = try c.decode(String.self, forKey: .conversationID)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        relativePath = try c.decode(String.self, forKey: .relativePath)
+        textDigest = try c.decode(String.self, forKey: .textDigest)
+        byteCount = try c.decode(Int.self, forKey: .byteCount)
+        importedAt = try c.decode(Date.self, forKey: .importedAt)
+        autoSummary = try c.decodeIfPresent(String.self, forKey: .autoSummary)
     }
 }
 
@@ -300,11 +322,21 @@ public struct Conversation: Codable, Sendable, Equatable, Identifiable {
     /// Optional so conversation rows from P2 decode without migration.
     public var followUp: Bool? = nil
     public var createdAt: Date
+    /// Auto-archive (tools roadmap §2.3): one-line summary and ≤ 5 tags the
+    /// model produced from the transcript. Used by the list and by global
+    /// search; never sent back as chat history.
+    public var summary: String?
+    public var tags: [String]
+    /// Messages with `seq > archiveCursor` have not been summarised yet.
+    /// Separate from `memoryExtractionCursor` on purpose: the two passes
+    /// send different prompts and must not advance each other.
+    public var archiveCursor: UInt64
 
     public init(
         id: String = "conv-\(UUID().uuidString.lowercased())", title: String,
         lastMessageSeq: UInt64 = 0, lastActiveAt: Date, archived: Bool = false,
-        documentIDs: [String] = [], memoryExtractionCursor: UInt64 = 0, createdAt: Date
+        documentIDs: [String] = [], memoryExtractionCursor: UInt64 = 0, createdAt: Date,
+        summary: String? = nil, tags: [String] = [], archiveCursor: UInt64 = 0
     ) {
         self.id = id
         self.title = title
@@ -314,6 +346,30 @@ public struct Conversation: Codable, Sendable, Equatable, Identifiable {
         self.documentIDs = documentIDs
         self.memoryExtractionCursor = memoryExtractionCursor
         self.createdAt = createdAt
+        self.summary = summary
+        self.tags = tags
+        self.archiveCursor = archiveCursor
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, lastMessageSeq, lastActiveAt, archived, documentIDs
+        case memoryExtractionCursor, followUp, createdAt, summary, tags, archiveCursor
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        lastMessageSeq = try c.decode(UInt64.self, forKey: .lastMessageSeq)
+        lastActiveAt = try c.decode(Date.self, forKey: .lastActiveAt)
+        archived = try c.decode(Bool.self, forKey: .archived)
+        documentIDs = try c.decode([String].self, forKey: .documentIDs)
+        memoryExtractionCursor = try c.decode(UInt64.self, forKey: .memoryExtractionCursor)
+        followUp = try c.decodeIfPresent(Bool.self, forKey: .followUp)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        archiveCursor = try c.decodeIfPresent(UInt64.self, forKey: .archiveCursor) ?? 0
     }
 }
 

@@ -13,6 +13,7 @@ struct TodayView: View {
     let onSettings: () -> Void
     let onOpenSuggestion: (String) -> Void
     let onTellAssistant: () -> Void
+    let onSearch: () -> Void
     @State private var addReminder = false
     @State private var pending = 0
     @State private var notice: String?
@@ -27,18 +28,13 @@ struct TodayView: View {
             $0.followUp != true && ($0.lastMessageSeq > 0 || !$0.documentIDs.isEmpty)
         }.prefix(3))
     }
+    private var hasWork: Bool { !followUps.isEmpty || !recent.isEmpty }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(schedule.day.formatted(.dateTime.month().day().weekday(.wide).locale(Locale(identifier: "zh_CN"))))
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                        Text("今天").font(.system(.largeTitle, design: .serif, weight: .bold))
-                            .accessibilityAddTraits(.isHeader)
-                        Text("看看安排，接着做手头的事。").foregroundStyle(.secondary)
-                    }
+                VStack(alignment: .leading, spacing: Theme.sectionSpacing) {
+                    header
                     scheduleCard
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) { shortcuts }
@@ -50,18 +46,7 @@ struct TodayView: View {
                             .accessibilityIdentifier("reminder-saved")
                     }
                     if !suggestions.current.isEmpty { suggestionList }
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("继续处理").font(.title3.bold()).accessibilityAddTraits(.isHeader)
-                        if followUps.isEmpty && recent.isEmpty {
-                            Text("把需要接着做的对话标记为跟进，就能在这里找到。")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        ForEach(followUps) { item in workRow(item, marked: true) }
-                        if !recent.isEmpty {
-                            if !followUps.isEmpty { Text("最近处理").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
-                            ForEach(recent) { item in workRow(item, marked: false) }
-                        }
-                    }
+                    workSection
                     if pending > 0 {
                         Button(action: onMemories) {
                             Label("\(pending) 条记忆待确认", systemImage: "checkmark.bubble")
@@ -94,19 +79,81 @@ struct TodayView: View {
         }
     }
 
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(schedule.day.formatted(.dateTime.month().day().weekday(.wide).locale(Locale(identifier: "zh_CN"))))
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                Text("今天").font(.system(.largeTitle, design: .serif, weight: .bold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("看看安排，接着做手头的事。").foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(action: onSearch) {
+                Image(systemName: "magnifyingglass")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 40, height: 40)
+                    .background(Theme.cardBackground, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("搜索")
+            .accessibilityIdentifier("today-search")
+        }
+    }
+
+    private var workSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("继续处理").themeSectionTitle()
+            if !hasWork {
+                Text("把需要接着做的对话标记为跟进，就能在这里找到。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .themeCard()
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(followUps.enumerated()), id: \.element.id) { index, item in
+                        if index > 0 { Divider().padding(.leading, 48) }
+                        workRow(item, marked: true)
+                    }
+                    if !recent.isEmpty {
+                        if !followUps.isEmpty { Divider() }
+                        ForEach(Array(recent.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 || !followUps.isEmpty { Divider().padding(.leading, 48) }
+                            workRow(item, marked: false)
+                        }
+                    }
+                }
+                .themeCard(inset: 0)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            }
+        }
+    }
+
     private func workRow(_ item: Conversation, marked: Bool) -> some View {
         HStack(spacing: 12) {
             Button { onContinue(item.id) } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: marked ? "flag.fill" : "arrow.turn.down.right").foregroundStyle(.teal)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                        Text(item.lastActiveAt, style: .relative).font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: marked ? "flag.fill" : (item.documentIDs.isEmpty ? "bubble.left" : "doc.text"))
+                        .foregroundStyle(marked ? .orange : .teal)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                        if let summary = item.summary, !summary.isEmpty, summary != item.title {
+                            Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        HStack(spacing: 8) {
+                            Text(item.lastActiveAt, style: .relative).font(.caption2).foregroundStyle(.secondary)
+                            TagRow(tags: item.tags, max: 2, compact: true)
+                        }
                     }
                     Spacer()
                     if !marked { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
-                }.frame(minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(model.isRunning && item.id != model.activeConversationID)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .frame(minHeight: 56).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isRunning && item.id != model.activeConversationID)
             if marked {
                 Button {
                     _Concurrency.Task {
@@ -114,7 +161,9 @@ struct TodayView: View {
                     }
                 } label: {
                     Image(systemName: "checkmark.circle").font(.title3).frame(width: 44, height: 44)
-                }.accessibilityLabel("完成跟进：\(item.title)")
+                }
+                .accessibilityLabel("完成跟进：\(item.title)")
+                .padding(.trailing, 8)
             }
         }
     }
@@ -140,7 +189,7 @@ struct TodayView: View {
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 4)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .accessibilityElement(children: .contain)
             }
             if suggestions.current.count > 4 {
@@ -190,7 +239,7 @@ struct TodayView: View {
                 .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                 .padding(.horizontal, 12)
                 .foregroundStyle(.primary)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }.buttonStyle(.plain).fixedSize(horizontal: false, vertical: true)
     }
 
@@ -245,9 +294,7 @@ struct TodayView: View {
                 }
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+        .themeCard()
     }
 
     private func timeRange(start: Date, end: Date) -> String {

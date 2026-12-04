@@ -23,8 +23,15 @@ final class ScreenShots: XCTestCase {
     }
 
     func testCaptureSurfaces() {
+        app.launchEnvironment["UITEST_SEED_FOLLOWUP"] = "1"
+        app.launchEnvironment["UITEST_SEED_SHARE"] = "1"
         app.launch()
+        // A pending share is drained first and lands on the assistant tab.
+        if app.staticTexts["文件已就绪"].waitForExistence(timeout: 8) { snap("digest-card") }
+        app.tabBars.buttons["今天"].tap()
         XCTAssertTrue(app.staticTexts["今日日程"].waitForExistence(timeout: 10))
+        _ = app.buttons["完成跟进：核对下周交付"].waitForExistence(timeout: 5)
+        snap("today-with-work")
         app.buttons["记个提醒"].tap()
         XCTAssertTrue(app.textFields["reminder-title"].waitForExistence(timeout: 5))
         snap("reminder")
@@ -38,5 +45,26 @@ final class ScreenShots: XCTestCase {
         app.tabBars.buttons["设置"].tap()
         XCTAssertTrue(app.staticTexts["日历显示"].waitForExistence(timeout: 5))
         snap("settings")
+        // Search: hints, then a real query.
+        app.tabBars.buttons["今天"].tap()
+        app.buttons["today-search"].tap()
+        XCTAssertTrue(app.staticTexts["在这里找"].waitForExistence(timeout: 5))
+        snap("search-empty")
+        let field = app.searchFields.firstMatch
+        field.tap()
+        field.typeText("交付")
+        _ = app.buttons["search-hit-conversation"].firstMatch.waitForExistence(timeout: 5)
+        snap("search-results")
+        // Conversation list with a follow-up row. Relaunch rather than fight
+        // the keyboard-over-toolbar dismissal.
+        app.terminate()
+        app.launch()
+        if app.staticTexts["文件已就绪"].waitForExistence(timeout: 5) { _ = app.buttons["对话列表"] }
+        app.tabBars.buttons["助手"].tap()
+        let list = app.buttons["对话列表"]
+        XCTAssertTrue(list.waitForExistence(timeout: 8))
+        list.tap()
+        XCTAssertTrue(app.staticTexts["对话"].waitForExistence(timeout: 5))
+        snap("conversation-list")
     }
 }

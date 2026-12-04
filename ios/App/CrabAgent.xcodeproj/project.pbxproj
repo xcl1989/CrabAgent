@@ -30,6 +30,7 @@
 		6395C58E88E9D229320F98F0 /* CrabAgentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02EA06B91B48CA562D75AD04 /* CrabAgentTests.swift */; };
 		6C6D21E0448735A752A7999F /* MemoryPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */; };
 		6D3F5F13E7B549359D062E85 /* ShareInboxTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE65F458DDDE2EA85EBD9B79 /* ShareInboxTests.swift */; };
+		7452A01E881AB4CA98FBCDB7 /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7783324C2A9C27F834CFCAC /* SearchView.swift */; };
 		786660A4239FF87BA872E621 /* AssistantWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9473D6D109B3E2F454F41508 /* AssistantWidget.swift */; };
 		7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EA65F7D17A8963CEB0C93A7 /* RootView.swift */; };
 		7B88479A50EA88C0D21D09FC /* ScreenShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57CEE982DCE5C7A993AF60EE /* ScreenShots.swift */; };
@@ -37,6 +38,7 @@
 		86335EC9AB34FC4FEC2D68DE /* ReminderRoundTrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05C7634E6001D7B6961C3F5D /* ReminderRoundTrip.swift */; };
 		88EBB8E9F0655237C50DCB52 /* ShortcutGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72D89677BCCB097E7554BFD9 /* ShortcutGuide.swift */; };
 		919C96F6B832E21161D776FA /* AssistantNameSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE138E5D045520DF2BE3CDB5 /* AssistantNameSection.swift */; };
+		9D4CD36763DBA40B81556B28 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75DAE358302B22ABE9E7ACAB /* Theme.swift */; };
 		A80CEC56CBCC80940864D23C /* BriefingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78B123A9C75E942523471470 /* BriefingStore.swift */; };
 		B72D8331A2067812701AEB0B /* SuggestionCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F50BC045E77CF7A5B31FB00 /* SuggestionCenterTests.swift */; };
 		BB1D667530DE61145FBAA667 /* ArtifactPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */; };
@@ -125,6 +127,7 @@
 		718B265440A5A446447879C1 /* CrabAgentTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CrabAgentTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		71DF36E8CFB0A4F0255566F1 /* CrabAgentUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrabAgentUITests.swift; sourceTree = "<group>"; };
 		72D89677BCCB097E7554BFD9 /* ShortcutGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutGuide.swift; sourceTree = "<group>"; };
+		75DAE358302B22ABE9E7ACAB /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		78B123A9C75E942523471470 /* BriefingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BriefingStore.swift; sourceTree = "<group>"; };
 		7AC669A55826B6493C565382 /* CrabAgent.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgent.entitlements; sourceTree = "<group>"; };
 		80B8E46DB3B49260DB3312F4 /* AssistantIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantIdentity.swift; sourceTree = "<group>"; };
@@ -140,6 +143,7 @@
 		BAA252F1BE2BFD4BEBFEDD62 /* CrabAgentShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgentShare.entitlements; sourceTree = "<group>"; };
 		C9AAFE18C4FD59663778C094 /* BriefingCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BriefingCard.swift; sourceTree = "<group>"; };
 		D06860BC60AA0A41AE07F856 /* CrabAgentWidget.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = CrabAgentWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		D7783324C2A9C27F834CFCAC /* SearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchView.swift; sourceTree = "<group>"; };
 		DA41989FE502F70B28284EE4 /* CrabAgentUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CrabAgentUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DC0B33D8F37072D522BA4255 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		DE138E5D045520DF2BE3CDB5 /* AssistantNameSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantNameSection.swift; sourceTree = "<group>"; };
@@ -209,10 +213,12 @@
 				19333C7BD68AD736A1E7548C /* ProfileView.swift */,
 				10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */,
 				8EA65F7D17A8963CEB0C93A7 /* RootView.swift */,
+				D7783324C2A9C27F834CFCAC /* SearchView.swift */,
 				72D89677BCCB097E7554BFD9 /* ShortcutGuide.swift */,
 				8303483F6F243A4661209332 /* SuggestionCenter.swift */,
 				0577B0CE29287F078A4FFE31 /* SuggestionSettingsSection.swift */,
 				5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */,
+				75DAE358302B22ABE9E7ACAB /* Theme.swift */,
 				4B1FE25ACCED172D4504493D /* TodayView.swift */,
 			);
 			path = CrabAgent;
@@ -522,11 +528,13 @@
 				7CC42779E409D284F64DDAFA /* ProfileView.swift in Sources */,
 				EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */,
 				7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */,
+				7452A01E881AB4CA98FBCDB7 /* SearchView.swift in Sources */,
 				4560B84B1A82F236BD6B87A8 /* ShareInbox.swift in Sources */,
 				88EBB8E9F0655237C50DCB52 /* ShortcutGuide.swift in Sources */,
 				CC2FD1818F780A0055C5A642 /* SuggestionCenter.swift in Sources */,
 				DF49DA5563616CACEB573BD9 /* SuggestionSettingsSection.swift in Sources */,
 				E29464C8463A111D344BB2F3 /* SystemSchedule.swift in Sources */,
+				9D4CD36763DBA40B81556B28 /* Theme.swift in Sources */,
 				0B71DF024E270E242083A26A /* TodayView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

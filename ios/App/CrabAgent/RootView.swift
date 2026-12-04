@@ -23,6 +23,7 @@ struct RootView: View {
     @State private var drainingShares = false
     @State private var failedShares: [UUID] = []
     @State private var shareError: String?
+    @State private var showingSearch = false
 
     enum Tab: Hashable { case today, desktop, chat, personal, settings }
 
@@ -35,6 +36,7 @@ struct RootView: View {
                 onSettings: { tab = .settings },
                 onOpenSuggestion: { openBriefing(id: $0) },
                 onTellAssistant: { tab = .personal; profileAddingRequested += 1 },
+                onSearch: { showingSearch = true },
                 prefillReminder: todayReminder
             )
             .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
@@ -55,6 +57,9 @@ struct RootView: View {
             error: $shareError, hasFailedItems: !failedShares.isEmpty, discard: discardFailedShares
         ))
         .approvalSheet()
+        .sheet(isPresented: $showingSearch) {
+            SearchView(tab: $tab, onOpenConversation: { id in continueChat(id) }, onOpenMemories: { personalPath = [.memories] })
+        }
         .sheet(isPresented: $showBriefing) {
             BriefingCard(
                 onOpenConversation: { id in showBriefing = false; continueChat(id) },
@@ -132,10 +137,13 @@ struct RootView: View {
                     guard scenePhase == .active, !model.isRunning else { break }
                     do {
                         let (entry, url) = try shareInbox.read(id)
-                        if try await model.importShare(id: id, from: url, displayName: entry.name) != nil {
+                        if let doc = try await model.importShare(id: id, from: url, displayName: entry.name) {
                             showingConversations = false
                             showBriefing = false
                             tab = .chat
+                            // "Share → conclusion": the answer is ready before the
+                            // user types. Fire-and-forget; the card shows a skeleton.
+                            _Concurrency.Task { await model.digestDocument(doc) }
                         }
                         try shareInbox.remove(id)
                     } catch ContainerError.busy {
@@ -183,7 +191,17 @@ struct RootView: View {
             schedule.refresh()
             _Concurrency.Task { await refreshSuggestions() }
         }
-        if phase == .background { _Concurrency.Task { await model.runMemoryExtraction() } }
+        if phase == .background {
+            _Concurrency.Task {
+                await model.runMemoryExtraction()
+                await model.runAutoArchive()
+            }
+        }
+        if phase == .active {
+            // Documents imported before a model was configured get their
+            // digest once one exists.
+            _Concurrency.Task { await model.digestPendingDocuments() }
+        }
     }
 
     /// Gather live data and let the engine decide. Pure read; the only side
@@ -269,7 +287,7 @@ struct RootView: View {
 
     private var personalView: some View {
         NavigationStack {
-            ProfileView(addRequest: profileAddingRequested)
+            ProfileView(addRequest: profileAddingRequested, onSearch: { showingSearch = true })
                 .navigationDestination(for: PersonalPage.self) { page in
                     switch page {
                     case .memories: MemoryPanelView()

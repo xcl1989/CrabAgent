@@ -185,6 +185,44 @@ public enum ConversationMutations {
         }
     }
 
+    /// Store the auto-archive result (tools roadmap §2.3) and advance the
+    /// archive cursor in the same transaction, so a crash between "summary
+    /// written" and "cursor moved" re-summarises instead of skipping.
+    /// The title is left alone: it is named from the first user message
+    /// and the user may have renamed it since.
+    public static func archive(
+        conversationID: String, summary: String, tags: [String], through seq: UInt64
+    ) -> WorkMutation<Conversation> {
+        WorkMutation(type: "conversation.archived_summary") { state in
+            guard var conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            conversation.summary = trimmed.isEmpty ? nil : String(trimmed.prefix(summaryMaxLength))
+            conversation.tags = Array(tags.prefix(maxTags))
+            if seq > conversation.archiveCursor { conversation.archiveCursor = seq }
+            state.conversations[conversationID] = conversation
+            return conversation
+        }
+    }
+
+    public static let summaryMaxLength = 120
+    public static let maxTags = 5
+
+    /// Attach the model's conclusion to an imported document (tools roadmap
+    /// §2.1). Idempotent: the last writer wins, which lets a retry replace
+    /// an empty or failed summary.
+    public static func setDocumentSummary(documentID: String, summary: String) -> WorkMutation<ImportedDocument> {
+        WorkMutation(type: "conversation.document_summarised") { state in
+            guard var document = state.importedDocuments[documentID] else {
+                throw WorkStoreError.invalidTransition("document not found")
+            }
+            document.autoSummary = summary
+            state.importedDocuments[documentID] = document
+            return document
+        }
+    }
+
     static func normalizeTitle(_ title: String) -> String? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -217,5 +255,10 @@ extension WorkState {
     public func documents(conversationID: String) -> [ImportedDocument] {
         guard let conversation = conversations[conversationID] else { return [] }
         return conversation.documentIDs.compactMap { importedDocuments[$0] }.sorted { $0.importedAt < $1.importedAt }
+    }
+
+    /// Conversations that have messages the archive pass has not seen yet.
+    public func conversationsPendingArchive() -> [Conversation] {
+        conversationsSorted(includeArchived: true).filter { $0.lastMessageSeq > $0.archiveCursor }
     }
 }

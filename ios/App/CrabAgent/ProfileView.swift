@@ -17,6 +17,7 @@ struct ProfileView: View {
     @State private var message: String?
     /// Bumped by the owner (Today's "告诉助手一件事") to open the add sheet.
     var addRequest = 0
+    let onSearch: () -> Void
 
     private let layerTitles: [MemoryLayer: String] = [.profile: "关于我", .preference: "我的偏好", .state: "正在进行"]
 
@@ -48,6 +49,15 @@ struct ProfileView: View {
             }
 
             Section {
+                Button(action: onSearch) {
+                    HStack {
+                        Label("搜索对话、文件和记忆", systemImage: "magnifyingglass")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("profile-search")
                 NavigationLink(destination: MemoryPanelView()) {
                     HStack {
                         Label("助手记住的事", systemImage: "checkmark.bubble")

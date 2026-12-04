@@ -61,16 +61,27 @@ struct ConversationListView: View {
             _Concurrency.Task { await model.activate(conversation.id) }
             dismiss()
         } label: {
-            HStack {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: conversation.documentIDs.isEmpty ? "bubble.left" : "doc.text")
+                    .font(.subheadline).foregroundStyle(.secondary).padding(.top, 2)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(conversation.title)
                         .font(.body.weight(isActive ? .semibold : .regular))
                         .lineLimit(1)
                         .foregroundStyle(isActive ? .primary : .secondary)
-                    Text(conversation.lastActiveAt, style: .relative)
-                        .font(.caption2).foregroundStyle(.secondary)
+                    if let summary = conversation.summary, !summary.isEmpty, summary != conversation.title {
+                        Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    HStack(spacing: 8) {
+                        Text(conversation.lastActiveAt, style: .relative)
+                            .font(.caption2).foregroundStyle(.secondary)
+                        TagRow(tags: conversation.tags, max: 3, compact: true)
+                    }
                 }
                 Spacer()
+                if conversation.followUp == true {
+                    Image(systemName: "flag.fill").font(.caption).foregroundStyle(.orange)
+                }
                 if isActive {
                     Image(systemName: "checkmark").font(.caption).foregroundStyle(.tint)
                 }

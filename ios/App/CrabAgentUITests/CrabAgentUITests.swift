@@ -51,6 +51,37 @@ final class CrabAgentUITests: XCTestCase {
         XCTAssertTrue(app.buttons["移除文档 分享验收.txt"].waitForExistence(timeout: 5))
     }
 
+    /// Global search (tools roadmap §2.3): a seeded follow-up is found from
+    /// Today's search button; a blank query shows hints; tapping a hit opens
+    /// the conversation.
+    func testSearchFindsFollowUpAndOpensIt() {
+        app.launchEnvironment["UITEST_SEED_FOLLOWUP"] = "1"
+        app.launch()
+        XCTAssertTrue(app.staticTexts["今日日程"].waitForExistence(timeout: 8))
+        let search = app.buttons["today-search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("交付")
+        let hit = app.buttons["search-hit-conversation"].firstMatch
+        XCTAssertTrue(hit.waitForExistence(timeout: 5), "the seeded follow-up should be found by its title")
+        hit.tap()
+        XCTAssertTrue(app.staticTexts["核对下周交付"].waitForExistence(timeout: 5))
+    }
+
+    func testSearchFromProfileIsEmptyWithoutData() {
+        app.launch()
+        app.tabBars.buttons["我的"].tap()
+        let entry = app.buttons["profile-search"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+        XCTAssertTrue(app.staticTexts["在这里找"].waitForExistence(timeout: 5))
+        app.buttons["取消"].tap()
+        XCTAssertTrue(app.staticTexts["助手眼中的我"].waitForExistence(timeout: 5))
+    }
+
     func testFollowUpCanBeCompletedAndPersistsAfterRelaunch() {
         app.launchEnvironment["UITEST_SEED_FOLLOWUP"] = "1"
         app.launch()

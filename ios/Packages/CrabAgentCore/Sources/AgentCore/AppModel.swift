@@ -402,6 +402,80 @@ public final class AppModel {
         ))
     }
 
+    // MARK: - Auto-archive & digest (tools roadmap §2.1 / §2.3)
+
+    /// Bumped after an archive pass so lists re-read `summary` / `tags`.
+    public private(set) var archiveRevision = 0
+    private var archiveRunning = false
+    /// Document ids whose digest is being generated, so the UI can show a
+    /// placeholder instead of "no summary".
+    public private(set) var digestingDocuments: Set<String> = []
+
+    /// Summarise every conversation with unsummarised messages. Fire-and-
+    /// forget side pass; never throws.
+    @discardableResult
+    public func runAutoArchive() async -> ConversationArchiver.Report {
+        guard !archiveRunning else { return ConversationArchiver.Report() }
+        archiveRunning = true
+        defer { archiveRunning = false }
+        let archiver = ConversationArchiver(store: work, transport: makeTextTransport())
+        let report = await archiver.runAll()
+        if report.archived > 0 {
+            await reloadConversations()
+            archiveRevision &+= 1
+        }
+        return report
+    }
+
+    /// "Share → conclusion": generate and persist the digest for one
+    /// imported document. Idempotent — a document that already has a
+    /// summary is left alone unless `force`. `transport` is injectable so
+    /// tests can script the reply without a provider.
+    @discardableResult
+    public func digestDocument(
+        _ document: ImportedDocument, force: Bool = false,
+        transport injected: (any TextCompletionTransport)? = nil
+    ) async -> DocumentDigest.Output? {
+        // Re-read the record: the caller may hold a stale copy from before
+        // a digest landed (e.g. a second share drain in the same turn).
+        let current = try? await work.read { (state: WorkState) in state.importedDocuments[document.id] }
+        guard let current else { return nil }
+        if !force, current.autoSummary != nil { return nil }
+        guard !digestingDocuments.contains(document.id) else { return nil }
+        guard let text = try? await container.text(of: current), !text.isEmpty else { return nil }
+        let transport = injected ?? makeTextTransport()
+        digestingDocuments.insert(document.id)
+        defer { digestingDocuments.remove(document.id) }
+        let outcome = await DocumentDigestService(transport: transport).generate(displayName: current.displayName, text: text)
+        guard case .generated(let output) = outcome else { return nil }
+        _ = try? await work.commit(ConversationMutations.setDocumentSummary(documentID: current.id, summary: output.text))
+        await reloadConversations()
+        if activeConversationID == current.conversationID { await reloadActive() }
+        archiveRevision &+= 1
+        return output
+    }
+
+    /// Digest every imported document that has no summary yet (e.g. the
+    /// user configured a model after importing).
+    public func digestPendingDocuments() async {
+        let pending = (try? await work.read { state in
+            state.importedDocuments.values.filter { $0.autoSummary == nil }
+        }) ?? []
+        for document in pending { await digestDocument(document) }
+    }
+
+    // MARK: - Global search (tools roadmap §2.3)
+
+    /// Pure read across conversations, documents, artifacts and memories.
+    public func search(_ query: String) async -> [GlobalSearch.Hit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let state = try? await work.read { $0 }
+        let memories = await self.memories.all()
+        guard let state else { return [] }
+        return GlobalSearch().search(trimmed, in: state, memories: memories)
+    }
+
     // MARK: - Memory projections
 
     public struct MemorySection: Sendable, Identifiable {

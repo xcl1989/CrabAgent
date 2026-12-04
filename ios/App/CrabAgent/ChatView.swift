@@ -29,6 +29,15 @@ struct ChatView: View {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             if model.transcript.isEmpty {
                                 if model.documents.isEmpty { header } else { documentHeader }
+                            } else if let first = model.documents.first, model.documents.count == 1 {
+                                // A shared document with a digest stays visible above the
+                                // chat so the conclusion is one scroll away.
+                                if let summary = first.autoSummary, !summary.isEmpty {
+                                    DigestCard(documentName: first.displayName, summary: summary, isGenerating: false, modelConfigured: model.canChat) { text in
+                                        model.draft = text
+                                        composerFocused = true
+                                    }
+                                }
                             }
                             ForEach(model.transcript) { item in
                                 TranscriptRow(item: item)
@@ -138,10 +147,30 @@ struct ChatView: View {
     }
 
     private var documentHeader: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("文件已就绪").font(.title2.bold())
-            Text("输入你想问的问题。文件不会自动发送给模型。")
-                .font(.subheadline).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("文件已就绪").font(.title2.bold())
+                Text("只有你发消息时，文件才会发给模型。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            if let first = model.documents.first, model.documents.count == 1 {
+                DigestCard(
+                    documentName: first.displayName,
+                    summary: first.autoSummary,
+                    isGenerating: model.digestingDocuments.contains(first.id),
+                    modelConfigured: model.canChat
+                ) { text in
+                    model.draft = text
+                    composerFocused = true
+                }
+            } else {
+                ForEach(model.documents) { doc in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(doc.displayName).font(.subheadline.weight(.semibold))
+                        if let s = doc.autoSummary { Text(s).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
+                    }.themeCard(inset: 12)
+                }
+            }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 14)
     }
 
