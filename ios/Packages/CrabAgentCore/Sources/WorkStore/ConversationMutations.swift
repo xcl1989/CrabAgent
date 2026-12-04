@@ -101,7 +101,14 @@ public enum ConversationMutations {
                 throw WorkStoreError.conversationNotFound(conversationID)
             }
             conversation.archived = archived
-            if archived { conversation.followUp = false }
+            if archived {
+                conversation.followUp = false
+                // Same rule as delete: the follow-up stays as a plain todo.
+                for (id, var todo) in state.todos where todo.conversationID == conversationID && !todo.done {
+                    todo.conversationID = nil
+                    state.todos[id] = todo
+                }
+            }
             state.conversations[conversationID] = conversation
             return conversation
         }
@@ -159,6 +166,11 @@ public enum ConversationMutations {
             state.conversations[conversationID] = nil
             state.messages[conversationID] = nil
             state.messageSeq[conversationID] = nil
+            // Keep the todos the user still owes; only drop the link.
+            for (id, var todo) in state.todos where todo.conversationID == conversationID {
+                todo.conversationID = nil
+                state.todos[id] = todo
+            }
             var orphaned: [String] = []
             for documentID in conversation.documentIDs {
                 let stillReferenced = state.conversations.values.contains { $0.documentIDs.contains(documentID) }

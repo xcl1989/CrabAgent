@@ -15,6 +15,7 @@ struct TodayView: View {
     let onTellAssistant: () -> Void
     let onSearch: () -> Void
     @State private var addReminder = false
+    @State private var showVoiceNote = false
     @State private var pending = 0
     @State private var notice: String?
     @State private var workError = false
@@ -22,13 +23,16 @@ struct TodayView: View {
     var prefillReminder: ReminderDraft? = nil
     @State private var pendingPrefill: ReminderDraft?
 
-    private var followUps: [Conversation] { model.activeConversations.filter { $0.followUp == true } }
+    /// Open todos from the store (follow-ups first). Re-reads on every
+    /// todo mutation through `todoRevision`.
+    private var todos: [Todo] { model.openTodos }
     private var recent: [Conversation] {
-        Array(model.activeConversations.filter {
-            $0.followUp != true && ($0.lastMessageSeq > 0 || !$0.documentIDs.isEmpty)
+        let followed = Set(todos.compactMap(\.conversationID))
+        return Array(model.activeConversations.filter {
+            !followed.contains($0.id) && ($0.lastMessageSeq > 0 || !$0.documentIDs.isEmpty)
         }.prefix(3))
     }
-    private var hasWork: Bool { !followUps.isEmpty || !recent.isEmpty }
+    private var hasWork: Bool { !todos.isEmpty || !recent.isEmpty }
 
     var body: some View {
         NavigationStack {
@@ -69,6 +73,9 @@ struct TodayView: View {
             .onChange(of: prefillReminder?.title) { _, _ in
                 if let draft = prefillReminder { pendingPrefill = draft; addReminder = true }
             }
+            .sheet(isPresented: $showVoiceNote) {
+                VoiceNoteSheet()
+            }
             .sheet(isPresented: $addReminder) {
                 ReminderEditor(initialTitle: pendingPrefill?.title ?? "", initialDue: pendingPrefill?.due ?? .now.addingTimeInterval(3600)) { draft in
                     pendingPrefill = nil
@@ -105,20 +112,20 @@ struct TodayView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("继续处理").themeSectionTitle()
             if !hasWork {
-                Text("把需要接着做的对话标记为跟进，就能在这里找到。")
+                Text("用语音速记说一段话，或在对话里标记跟进，要做的事会出现在这里。")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .themeCard()
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(followUps.enumerated()), id: \.element.id) { index, item in
+                    ForEach(Array(todos.enumerated()), id: \.element.id) { index, todo in
                         if index > 0 { Divider().padding(.leading, 48) }
-                        workRow(item, marked: true)
+                        todoRow(todo)
                     }
                     if !recent.isEmpty {
-                        if !followUps.isEmpty { Divider() }
+                        if !todos.isEmpty { Divider() }
                         ForEach(Array(recent.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 || !followUps.isEmpty { Divider().padding(.leading, 48) }
+                            if index > 0 || !todos.isEmpty { Divider().padding(.leading, 48) }
                             workRow(item, marked: false)
                         }
                     }
@@ -127,6 +134,51 @@ struct TodayView: View {
                 .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
             }
         }
+    }
+
+    private func todoRow(_ todo: Todo) -> some View {
+        HStack(spacing: 12) {
+            Group {
+                if let conversationID = todo.conversationID {
+                    Button { onContinue(conversationID) } label: {
+                        todoLabel(todo, icon: "flag.fill", tint: .orange)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    todoLabel(todo, icon: todo.source == .voice ? "waveform" : "circle", tint: .teal)
+                }
+            }
+            .disabled(model.isRunning && todo.conversationID == model.activeConversationID)
+            Button {
+                _Concurrency.Task { if !(await model.completeTodo(todo.id, true)) { workError = true } }
+            } label: {
+                Image(systemName: "checkmark.circle").font(.title3).frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("完成待办：\(todo.title)")
+            .padding(.trailing, 8)
+        }
+    }
+
+    private func todoLabel(_ todo: Todo, icon: String, tint: Color) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon).foregroundStyle(tint).frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(todo.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(2)
+                HStack(spacing: 8) {
+                    if let due = todo.dueAt {
+                        Label(due.formatted(Date.RelativeFormatStyle(presentation: .named, locale: Locale(identifier: "zh_CN"))), systemImage: "clock")
+                            .foregroundStyle(due < .now ? .red : .secondary)
+                    } else {
+                        Text(todo.source == .voice ? "语音速记" : "待办").foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption2)
+            }
+            Spacer()
+            if todo.conversationID != nil { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .frame(minHeight: 56).contentShape(Rectangle())
     }
 
     private func workRow(_ item: Conversation, marked: Bool) -> some View {
@@ -226,9 +278,9 @@ struct TodayView: View {
 
     private var shortcuts: some View {
         Group {
+            shortcut("语音速记", icon: "waveform.badge.mic", action: { showVoiceNote = true })
             shortcut("记个提醒", icon: "bell.badge", action: { notice = nil; addReminder = true })
             shortcut("交给助手", icon: "bubble.left", action: onChat)
-            shortcut("告诉助手一件事", icon: "person.badge.plus", action: onTellAssistant)
         }
     }
 

@@ -97,17 +97,33 @@ final class CrabAgentUITests: XCTestCase {
         XCTAssertFalse(app.buttons["read-web-page"].waitForExistence(timeout: 2))
     }
 
+    /// The legacy `Conversation.followUp` flag is migrated into a linked
+    /// todo at launch; Today shows it as a todo row with a 完成待办 button.
+    /// Completing it hides the row but keeps the conversation reachable
+    /// under 最近处理.
+    /// The voice sheet opens from Today and exposes the hold-to-talk
+    /// button without needing a model. Recording itself needs hardware.
+    func testVoiceNoteSheetOpens() {
+        app.launch()
+        XCTAssertTrue(app.buttons["语音速记"].waitForExistence(timeout: 8))
+        app.buttons["语音速记"].tap()
+        XCTAssertTrue(app.buttons["voice-toggle"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["按住下面的按钮开始说话"].exists)
+        app.buttons["关闭"].tap()
+        XCTAssertTrue(app.staticTexts["今日日程"].waitForExistence(timeout: 5))
+    }
+
     func testFollowUpCanBeCompletedAndPersistsAfterRelaunch() {
         app.launchEnvironment["UITEST_SEED_FOLLOWUP"] = "1"
         app.launch()
-        let complete = app.buttons["完成跟进：核对下周交付"]
-        XCTAssertTrue(complete.waitForExistence(timeout: 8))
+        let complete = app.buttons["完成待办：核对下周交付"]
+        XCTAssertTrue(complete.waitForExistence(timeout: 8), "migrated follow-up renders as a todo")
         complete.tap()
-        XCTAssertTrue(app.staticTexts["核对下周交付"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["核对下周交付"].waitForExistence(timeout: 5), "the conversation stays under 最近处理")
         XCTAssertFalse(complete.exists)
         app.terminate()
         app.launch()
         XCTAssertTrue(app.staticTexts["核对下周交付"].waitForExistence(timeout: 8))
-        XCTAssertFalse(complete.exists)
+        XCTAssertFalse(app.buttons["完成待办：核对下周交付"].exists, "completed todos do not come back")
     }
 }

@@ -250,6 +250,60 @@ public struct Check: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Todos
+
+/// A personal to-do (tools roadmap §2.2 / §3.1). Lighter than a desktop
+/// `Task`: no runs, no approvals — just something the user wants done.
+/// A todo linked to a conversation is what the UI calls a "跟进".
+public struct Todo: Codable, Sendable, Equatable, Identifiable {
+    public enum Priority: String, Codable, Sendable, CaseIterable {
+        case low, normal, high
+    }
+
+    public enum Source: String, Codable, Sendable {
+        /// Typed by the user on Today / in the list.
+        case manual
+        /// Extracted from a voice note.
+        case voice
+        /// Extracted from a chat turn ("顺手记一笔").
+        case chat
+        /// Migrated from `Conversation.followUp`.
+        case followUp
+    }
+
+    public let id: String
+    public var title: String
+    public var notes: String
+    public var dueAt: Date?
+    public var priority: Priority
+    public var done: Bool
+    public var conversationID: String?
+    public var source: Source
+    public let createdAt: Date
+    public var completedAt: Date?
+
+    public init(
+        id: String = "todo-\(UUID().uuidString.lowercased())", title: String, notes: String = "",
+        dueAt: Date? = nil, priority: Priority = .normal, done: Bool = false,
+        conversationID: String? = nil, source: Source = .manual,
+        createdAt: Date = Date(), completedAt: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.notes = notes
+        self.dueAt = dueAt
+        self.priority = priority
+        self.done = done
+        self.conversationID = conversationID
+        self.source = source
+        self.createdAt = createdAt
+        self.completedAt = completedAt
+    }
+
+    public var isOpen: Bool { !done }
+    public var isFollowUp: Bool { !done && conversationID != nil }
+}
+
 // MARK: - Conversations
 //
 // A conversation is a first-class entity (roadmap §2.2): it owns a

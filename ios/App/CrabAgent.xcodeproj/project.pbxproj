@@ -40,9 +40,11 @@
 		86335EC9AB34FC4FEC2D68DE /* ReminderRoundTrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05C7634E6001D7B6961C3F5D /* ReminderRoundTrip.swift */; };
 		88EBB8E9F0655237C50DCB52 /* ShortcutGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72D89677BCCB097E7554BFD9 /* ShortcutGuide.swift */; };
 		919C96F6B832E21161D776FA /* AssistantNameSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE138E5D045520DF2BE3CDB5 /* AssistantNameSection.swift */; };
+		9B1BBAEC7DE6FDBAEAE355B2 /* VoiceNoteSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9ABB02F05DC778B334C9DBAE /* VoiceNoteSheet.swift */; };
 		9D4CD36763DBA40B81556B28 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75DAE358302B22ABE9E7ACAB /* Theme.swift */; };
 		A80CEC56CBCC80940864D23C /* BriefingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78B123A9C75E942523471470 /* BriefingStore.swift */; };
 		AC83DFF75B00911898DB5F72 /* ShareOpenPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */; };
+		B26E2877614F17E5059FD480 /* VoiceRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 934FCADB5E04BFE74A4714BA /* VoiceRecorder.swift */; };
 		B72D8331A2067812701AEB0B /* SuggestionCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F50BC045E77CF7A5B31FB00 /* SuggestionCenterTests.swift */; };
 		BB1D667530DE61145FBAA667 /* ArtifactPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */; };
 		C578BFFDF2481EA4C6D1D78A /* DesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB17B13A058B622F24792671 /* DesktopView.swift */; };
@@ -139,8 +141,10 @@
 		8303483F6F243A4661209332 /* SuggestionCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionCenter.swift; sourceTree = "<group>"; };
 		8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationRouter.swift; sourceTree = "<group>"; };
 		8EA65F7D17A8963CEB0C93A7 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		934FCADB5E04BFE74A4714BA /* VoiceRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceRecorder.swift; sourceTree = "<group>"; };
 		9473D6D109B3E2F454F41508 /* AssistantWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantWidget.swift; sourceTree = "<group>"; };
 		972C52AC4309868994A39E34 /* DesktopTaskView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopTaskView.swift; sourceTree = "<group>"; };
+		9ABB02F05DC778B334C9DBAE /* VoiceNoteSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceNoteSheet.swift; sourceTree = "<group>"; };
 		A9D265AA7184F967E65D7A6C /* CrabAgentWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgentWidget.entitlements; sourceTree = "<group>"; };
 		AAC851E0251EBA05A554C778 /* OpenInInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenInInbox.swift; sourceTree = "<group>"; };
 		AE65F458DDDE2EA85EBD9B79 /* ShareInboxTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInboxTests.swift; sourceTree = "<group>"; };
@@ -229,6 +233,8 @@
 				5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */,
 				75DAE358302B22ABE9E7ACAB /* Theme.swift */,
 				4B1FE25ACCED172D4504493D /* TodayView.swift */,
+				9ABB02F05DC778B334C9DBAE /* VoiceNoteSheet.swift */,
+				934FCADB5E04BFE74A4714BA /* VoiceRecorder.swift */,
 			);
 			path = CrabAgent;
 			sourceTree = "<group>";
@@ -549,6 +555,8 @@
 				E29464C8463A111D344BB2F3 /* SystemSchedule.swift in Sources */,
 				9D4CD36763DBA40B81556B28 /* Theme.swift in Sources */,
 				0B71DF024E270E242083A26A /* TodayView.swift in Sources */,
+				9B1BBAEC7DE6FDBAEAE355B2 /* VoiceNoteSheet.swift in Sources */,
+				B26E2877614F17E5059FD480 /* VoiceRecorder.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

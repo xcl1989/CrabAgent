@@ -25,6 +25,14 @@
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
+				<string>public.jpeg</string>
+				<string>public.png</string>
+				<string>com.compuserve.gif</string>
+				<string>public.heic</string>
+				<string>public.heif</string>
+				<string>public.tiff</string>
+				<string>public.bmp</string>
+				<string>org.webmproject.webp</string>
 				<string>public.image</string>
 			</array>
 		</dict>
@@ -36,9 +44,14 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.plain-text</string>
-				<string>public.text</string>
+				<string>public.utf8-plain-text</string>
+				<string>public.utf16-external-plain-text</string>
+				<string>public.utf16-plain-text</string>
+				<string>com.apple.traditional-mac-plain-text</string>
 				<string>net.daringfireball.markdown</string>
 				<string>public.json</string>
+				<string>public.xml</string>
+				<string>public.csv</string>
 				<string>public.comma-separated-values-text</string>
 			</array>
 		</dict>
@@ -90,8 +103,12 @@
 	<string>用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描桌面 CrabAgent 的配对二维码。相机画面只在本机识别，不会保存或上传。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>用于语音速记：按住说话，转成文字后可以整理成待办。录音不会保存，也不会上传。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>用于把你说的话转成文字。识别优先在本机完成；只有系统没有当前语言的离线模型时才会经过苹果的服务器，此时界面会提示。录音不会保存。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

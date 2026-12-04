@@ -57,13 +57,15 @@ public struct WorkState: Sendable, Codable {
     /// Imported-document records by id. The conversation's `documentIDs`
     /// says which are bound where; this table holds the metadata.
     public var importedDocuments: [String: ImportedDocument] = [:]
+    /// Personal to-dos (tools roadmap §3.1). Keyed by id.
+    public var todos: [String: Todo] = [:]
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case tasks, runs, invocations, requests, artifacts, checks, artifactVersions
         case eventSeq, consumedApprovals, resumedFrom
-        case conversations, messages, messageSeq, importedDocuments
+        case conversations, messages, messageSeq, importedDocuments, todos
     }
 
     /// Tolerant decoding: a database written before conversations existed
@@ -89,6 +91,7 @@ public struct WorkState: Sendable, Codable {
         messages = try c.decodeIfPresent([String: [ConversationMessage]].self, forKey: .messages) ?? [:]
         messageSeq = try c.decodeIfPresent([String: UInt64].self, forKey: .messageSeq) ?? [:]
         importedDocuments = try c.decodeIfPresent([String: ImportedDocument].self, forKey: .importedDocuments) ?? [:]
+        todos = try c.decodeIfPresent([String: Todo].self, forKey: .todos) ?? [:]
     }
 }
 

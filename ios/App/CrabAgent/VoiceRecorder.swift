@@ -1,0 +1,290 @@
+import AVFoundation
+import Foundation
+import Speech
+
+/// Microphone → live transcript, device-side first.
+///
+/// Two engines behind one protocol so the view does not care which iOS it
+/// is on:
+///   - iOS 26+: `SpeechAnalyzer` + `DictationTranscriber` (on-device
+///     model, downloaded once through `AssetInventory`).
+///   - older: `SFSpeechRecognizer` with `requiresOnDeviceRecognition` when
+///     the locale supports it, falling back to server recognition with a
+///     flag so the UI can say "这段会经过苹果服务器".
+///
+/// The transcript streams back progressively; the view shows it growing
+/// while the user speaks. Nothing is written to disk — a voice note is a
+/// means to text, not a recording to keep.
+@MainActor
+@Observable
+final class VoiceRecorder {
+    enum Phase: Equatable {
+        case idle
+        case requestingPermission
+        case preparingModel
+        case listening
+        case finishing
+    }
+
+    private(set) var phase: Phase = .idle
+    /// Progressive transcript of the current take.
+    private(set) var transcript = ""
+    /// True when words may still change (volatile segment).
+    private(set) var isVolatile = false
+    private(set) var error: String?
+    /// Set when the fallback engine has to use server recognition.
+    private(set) var onServer = false
+    private(set) var audioLevel: Float = 0
+
+    private let locale: Locale
+    private var engine: AVAudioEngine?
+    private var task: _Concurrency.Task<Void, Never>?
+    private var analyzerTask: _Concurrency.Task<Void, Never>?
+    private var recognizer: SFSpeechRecognizer?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    /// Finishes the analyzer input stream; typed as a closure so the
+    /// iOS-26-only `AnalyzerInput` never appears in a stored property.
+    private var finishInput: (() -> Void)?
+
+    init(locale: Locale = .autoupdatingCurrent) {
+        self.locale = locale
+    }
+
+    var isRecording: Bool { phase == .listening || phase == .preparingModel || phase == .requestingPermission }
+
+    // MARK: - Permissions
+
+    enum Permission: Equatable { case granted, denied, speechDenied, micDenied }
+
+    static func requestPermissions() async -> Permission {
+        let speech: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { c in
+            SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) }
+        }
+        let mic: Bool = await withCheckedContinuation { c in
+            AVAudioApplication.requestRecordPermission { c.resume(returning: $0) }
+        }
+        switch (speech, mic) {
+        case (.authorized, true): return .granted
+        case (.authorized, false): return .micDenied
+        case (_, false): return .micDenied
+        default: return .speechDenied
+        }
+    }
+
+    // MARK: - Control
+
+    func start() async {
+        guard phase == .idle else { return }
+        error = nil
+        transcript = ""
+        onServer = false
+        phase = .requestingPermission
+        switch await Self.requestPermissions() {
+        case .granted: break
+        case .speechDenied: fail("没有语音识别权限。在系统设置里允许 CrabAgent 使用语音识别。"); return
+        case .micDenied, .denied: fail("没有麦克风权限。在系统设置里允许 CrabAgent 使用麦克风。"); return
+        }
+
+        do {
+            if #available(iOS 26, *) {
+                try await startAnalyzer()
+            } else {
+                try startLegacy()
+            }
+        } catch {
+            fail("无法开始录音：\(error.localizedDescription)")
+        }
+    }
+
+    /// Stop the microphone, let the engine settle the tail, return the
+    /// final transcript.
+    func stop() async -> String {
+        guard isRecording else { return transcript }
+        phase = .finishing
+        engine?.stop()
+        engine = nil
+        if #available(iOS 26, *) {
+            finishInput?(); finishInput = nil
+        } else {
+            request?.endAudio()
+            recognitionTask?.finish()
+        }
+        // Give the recognizer a moment to flush the last segment.
+        try? await _Concurrency.Task.sleep(for: .milliseconds(350))
+        task?.cancel(); task = nil
+        recognitionTask = nil
+        request = nil
+        phase = .idle
+        isVolatile = false
+        return transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func cancel() {
+        task?.cancel(); task = nil
+        analyzerTask?.cancel(); analyzerTask = nil
+        finishInput?(); finishInput = nil
+        engine?.stop(); engine = nil
+        request?.endAudio()
+        recognitionTask?.cancel(); recognitionTask = nil
+        request = nil
+        recognitionTask = nil
+        transcript = ""
+        phase = .idle
+        isVolatile = false
+    }
+
+    private func fail(_ message: String) {
+        error = message
+        phase = .idle
+        task?.cancel(); task = nil
+        analyzerTask?.cancel(); analyzerTask = nil
+    }
+
+    // MARK: - iOS 26+: SpeechAnalyzer
+
+    @available(iOS 26, *)
+    private func startAnalyzer() async throws {
+        let transcriber = DictationTranscriber(locale: locale, preset: .progressiveLongDictation)
+        phase = .preparingModel
+        // On-device model: downloaded once, kept by the system afterwards.
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            try await request.downloadAndInstall()
+        }
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+        try await analyzer.prepareToAnalyze(in: format)
+
+        let input = AVAudioEngine()
+        let inputNode = input.inputNode
+        let hw = inputNode.outputFormat(forBus: 0)
+        guard hw.channelCount > 0, hw.sampleRate > 0 else { throw VoiceError.noInput }
+        let target = format ?? hw
+
+        // Buffers flow to the analyzer through a stream; the tap only
+        // pushes, the analyzer pulls on its own schedule.
+        let (stream, inputContinuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        analyzerTask = _Concurrency.Task { [weak self] in
+            do {
+                try await analyzer.start(inputSequence: stream)
+                try await analyzer.finalizeAndFinishThroughEndOfInput()
+            } catch is CancellationError {
+            } catch {
+                guard let self else { return }
+                self.fail("识别中断：\(error.localizedDescription)")
+            }
+        }
+        self.finishInput = { inputContinuation.finish() }
+
+        let converter = AVAudioConverter(from: hw, to: target)
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hw) { [weak self] buffer, _ in
+            guard let self else { return }
+            self.trackLevel(buffer)
+            let converted = Self.convert(buffer, using: converter, to: target)
+            inputContinuation.yield(AnalyzerInput(buffer: converted))
+        }
+        input.prepare()
+        try input.start()
+        engine = input
+
+        phase = .listening
+        task = _Concurrency.Task { [weak self] in
+            do {
+                for try await result in transcriber.results {
+                    guard let self else { break }
+                    let text = String(result.text.characters)
+                    self.transcript = text
+                    self.isVolatile = true
+                }
+            } catch is CancellationError {
+            } catch {
+                guard let self else { return }
+                self.fail("识别中断：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func convert(_ buffer: AVAudioPCMBuffer, using converter: AVAudioConverter?, to format: AVAudioFormat) -> AVAudioPCMBuffer {
+        guard let converter, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(format.sampleRate) * 2) else { return buffer }
+        var error: NSError?
+        var consumed = false
+        converter.convert(to: out, error: &error) { _, status in
+            if consumed { status.pointee = .noDataNow; return nil }
+            consumed = true
+            status.pointee = .haveData
+            return buffer
+        }
+        if let error { return buffer }
+        return out
+    }
+
+    private func trackLevel(_ buffer: AVAudioPCMBuffer) {
+        guard let channel = buffer.floatChannelData?[0] else { return }
+        let n = Int(buffer.frameLength)
+        guard n > 0 else { return }
+        var sum: Float = 0
+        for i in 0..<n { sum += channel[i] * channel[i] }
+        audioLevel = (sum / Float(n)).squareRoot()
+    }
+
+    // MARK: - Older iOS: SFSpeechRecognizer
+
+    private func startLegacy() throws {
+        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+            throw VoiceError.localeUnsupported(locale.identifier)
+        }
+        self.recognizer = recognizer
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        } else {
+            onServer = true
+        }
+        self.request = request
+
+        let input = AVAudioEngine()
+        let node = input.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else { throw VoiceError.noInput }
+        node.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
+            guard let self else { return }
+            self.trackLevel(buffer)
+            request.append(buffer)
+        }
+        input.prepare()
+        try input.start()
+        engine = input
+
+        phase = .listening
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let result {
+                    self.transcript = result.bestTranscription.formattedString
+                    self.isVolatile = !result.isFinal
+                }
+                if let error {
+                    // The "no speech detected" case is a normal stop, not a failure.
+                    if let e = error as NSError?, e.domain == "kAFAssistantErrorDomain", e.code == 1110 || e.code == 216 {
+                        return
+                    }
+                    self.fail("识别中断：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+}
+
+enum VoiceError: LocalizedError {
+    case localeUnsupported(String)
+    case noInput
+
+    var errorDescription: String? {
+        switch self {
+        case .localeUnsupported(let id): "当前语言（\(id)）没有可用的语音识别模型。"
+        case .noInput: "没有可用的麦克风输入。"
+        }
+    }
+}

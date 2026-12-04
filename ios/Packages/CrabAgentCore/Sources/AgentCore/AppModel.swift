@@ -156,6 +156,7 @@ public final class AppModel {
     /// Load the list and activate the most recent conversation, creating a
     /// fresh one on first launch. Idempotent; called once at startup.
     public func bootstrapConversations() async {
+        await bootstrapTodos()
         await reloadConversations()
         if let first = activeConversations.first {
             await activate(first.id)
@@ -245,17 +246,6 @@ public final class AppModel {
     public func rename(_ conversationID: String, to title: String) async {
         _ = try? await work.commit(ConversationMutations.rename(conversationID: conversationID, title: title))
         await reloadConversations()
-    }
-
-    @discardableResult
-    public func setFollowUp(_ conversationID: String, marked: Bool) async -> Bool {
-        do {
-            _ = try await work.commit(ConversationMutations.setFollowUp(conversationID: conversationID, marked: marked))
-            await reloadConversations()
-            return true
-        } catch {
-            return false
-        }
     }
 
     public func setArchived(_ conversationID: String, _ archived: Bool) async {
@@ -400,6 +390,89 @@ public final class AppModel {
             baseURL: baseURL, apiKey: secret, model: instance.defaultModel,
             extraHeaders: HTTPTransport.extraHeaders(catalogType: instance.catalogType, conversationID: "extraction")
         ))
+    }
+
+    // MARK: - Todos (tools roadmap §2.2 / §3.1)
+
+    /// Bumped after any todo mutation so Today / lists re-read `openTodos`.
+    public private(set) var todoRevision = 0
+    private var todosCached: [Todo] = []
+    /// Open todos, follow-ups first. Served from a cache that every
+    /// mutation below refreshes, so the view never awaits per row.
+    public var openTodos: [Todo] {
+        _ = todoRevision
+        return todosCached
+    }
+
+    /// Load todos and run the one-off follow-up migration. Idempotent.
+    public func bootstrapTodos() async {
+        _ = try? await work.commit(TodoMutations.migrateFollowUps(now: .now))
+        await reloadTodos()
+    }
+
+    public func reloadTodos() async {
+        todosCached = (try? await work.read { (state: WorkState) in state.openTodos() }) ?? []
+        todoRevision &+= 1
+    }
+
+    @discardableResult
+    public func addTodo(_ todo: Todo) async -> Todo? {
+        guard let created = try? await work.commit(TodoMutations.create(todo)) else { return nil }
+        await reloadTodos()
+        return created
+    }
+
+    @discardableResult
+    public func completeTodo(_ id: String, _ done: Bool) async -> Bool {
+        guard (try? await work.commit(TodoMutations.complete(id: id, done: done, now: .now))) != nil else { return false }
+        await reloadTodos()
+        return true
+    }
+
+    @discardableResult
+    public func updateTodo(id: String, title: String? = nil, dueAt: Date? = nil, clearDue: Bool = false) async -> Bool {
+        guard (try? await work.commit(TodoMutations.update(id: id, title: title, dueAt: dueAt, clearDue: clearDue))) != nil else { return false }
+        await reloadTodos()
+        return true
+    }
+
+    @discardableResult
+    public func deleteTodo(_ id: String) async -> Bool {
+        guard (try? await work.commit(TodoMutations.delete(id: id))) != nil else { return false }
+        await reloadTodos()
+        return true
+    }
+
+    /// Mark a conversation as a follow-up the way the chat header's flag
+    /// used to — now a linked todo. Clearing removes the open linked todo.
+    @discardableResult
+    public func setFollowUp(_ conversationID: String, marked: Bool) async -> Bool {
+        if marked {
+            let existing = try? await work.read { (state: WorkState) in state.hasOpenFollowUp(conversationID: conversationID) }
+            if existing != true {
+                let title = activeConversation?.title ?? "跟进"
+                guard (try? await work.commit(TodoMutations.create(
+                    Todo(title: title, conversationID: conversationID, source: .followUp)
+                ))) != nil else { return false }
+            }
+        } else {
+            let ids = (try? await work.read { (state: WorkState) in
+                state.todos.values.filter { $0.conversationID == conversationID && !$0.done }.map(\.id)
+            }) ?? []
+            for id in ids { _ = try? await work.commit(TodoMutations.complete(id: id, done: true, now: .now)) }
+        }
+        await reloadTodos()
+        return true
+    }
+
+    public func isFollowUp(_ conversationID: String) -> Bool {
+        _ = todoRevision
+        return todosCached.contains { $0.conversationID == conversationID }
+    }
+
+    /// Structure a transcript with the configured model (tools roadmap §2.2).
+    public func structureVoiceNote(_ transcript: String) async -> VoiceNoteService.Outcome {
+        await VoiceNoteService(transport: makeTextTransport()).structure(transcript: transcript)
     }
 
     // MARK: - Auto-archive & digest (tools roadmap §2.1 / §2.3)
