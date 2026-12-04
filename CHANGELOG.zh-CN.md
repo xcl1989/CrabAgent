@@ -8,6 +8,32 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.19.9] — iOS 与桌面联动、分享扩展、OCR（2026-12-04）
+
+### 新增
+
+- **桌面 ↔ iPhone 联动（F1）**。iPhone 可以和桌面 CrabAgent 配对并把工作交过去。配对用一次性二维码（`crabagent://pair?code=…&server=…`），在桌面新增的 **设置 →「手机联动」** 里生成；手机会探测二维码携带的每个地址（先 Tailscale HTTPS，再局域网 IP），用能连通的那个，用户不用选——同一 Wi-Fi 下没装 Tailscale 也能用，装了则任何网络都能连。桌面侧：`POST /api/pairing/code`、`POST /api/pairing/redeem`（无需鉴权，配对码即凭证，单次使用、10 分钟过期）、`GET/DELETE /api/pairing/devices`。设备 token 是带 `dev` 声明的 JWT；`get_current_user` 在 60 秒用户缓存**之前**校验它，吊销一台设备下一个请求就生效。新增 `paired_devices` 表。
+- **手机端 `handoff_to_desktop` 工具**。助手自己判断什么时候需要电脑——「看看我 Mac 上的文件」「跑一下这个」「整理那个文件夹」——并调用工具，而不是回答「我看不到」。对话里出现一张**内联卡片**列出所有已配对的电脑，点一下就发走（不弹窗、不用再选一层）。一个手机对话对应一个桌面会话，多次转交是追加而不是堆会话；桌面 Agent 的回复会读回来显示在对话里。只有配对了桌面才注册这个工具，只有对话里真有文档才提供 `list_documents`，模型不会看到一个帮不上忙的工具。
+- **分享扩展（P3.4）**。从任意 App 分享文本、PDF 或图片到 CrabAgent；扩展写入 App Group 收件箱，主 App 下次打开时导入成独立对话，附件就位。导入不调模型。
+- **本机 OCR**。图片和没有文本层的 PDF 页用 Vision 在本机识别（中英），每份 PDF 最多 12 个扫描页；识别结果缓存在快照旁，重开对话不重复识别。
+- **Tailscale 地址自动识别**。「手机联动」面板自己读出本机的 MagicDNS 名称和局域网 IP 并预填；`GET /api/tailscale/status` 和 `POST /api/tailscale/enable-serve` 端到端开启 `tailscale serve`——tailnet 还没启用 Serve 时自动在浏览器打开授权页，然后轮询到生效为止。不用终端，不用复制粘贴。
+- **推送深链可指向原生 App**。「手机推送」的「点击通知打开」现在可选网页控制台（默认，老用户不受影响）或原生 App（`crabagent://task?id=…` / `?request=…`）。
+
+### 修复
+
+- 关联任务不再因为 Agent 在首个事件前就挂掉（比如没配模型）而永远转圈：会标成 `failed` 并带原因，手机上能看到为什么。
+- 打包版后端探测 Tailscale 误报「未登录」：GUI 版 CLI 需要 `TERM` 才能无头运行，现在子进程补了 `TERM=dumb`。
+- `tailscale serve` 之前指向 `https+insecure://127.0.0.1:5210`，而后端是明文 HTTP，所以 502；改为 `http://`。
+- 配对二维码被裁切（SVG 没有 `viewBox`，CSS 缩放把三个定位角切掉了）；现在 SVG 是纯 `viewBox`，前端也会兼容旧后端生成的 SVG。
+- 扫码器扫到第一帧后卡死：解析失败被记住当作「已见过」，且通过复制的 struct 写的绑定 SwiftUI 根本看不到。都已修复；扫码器现在会显示权限/拒绝/无相机状态，不再是一个沉默的黑框。
+- 服务器地址含保留字符时配对 payload 的百分号编码错误。
+
+### 变更
+
+- 新增运行时依赖 `segno`（生成二维码）。
+
+---
+
 ## [0.19.8] — iOS 个人助理（今天 / 提醒）、网页引用（2026-12-03）
 
 ### 新增

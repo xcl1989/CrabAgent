@@ -526,3 +526,36 @@ async def list_task_runs(db: AsyncSession, task_id: int, user_id: int) -> list[d
     from crabagent.core.database import _run_to_dict
 
     return [_run_to_dict(r) for r in result.scalars().all()]
+
+
+async def fail_open_tasks_for_session(db, user_id: int, session_id: str, reason: str = "") -> int:
+    """Mark still-open agent tasks of a session as failed.
+
+    Called when an agent run dies without a terminal event (missing provider,
+    crash before the first iteration). Returns the number of rows updated.
+    """
+    from crabagent.core.task.status import OPEN_TASK_STATUSES
+
+    result = await db.execute(
+        select(Task).where(
+            Task.user_id == user_id,
+            Task.source_session == session_id,
+            Task.owner_type == "agent",
+            Task.status.in_(list(OPEN_TASK_STATUSES)),
+        )
+    )
+    rows = result.scalars().all()
+    now = datetime.datetime.now()
+    for row in rows:
+        row.status = TaskStatus.FAILED.value
+        row.active_run_id = None
+        row.completed_at = now
+        row.updated_at = now
+        row.warning_summary = (reason or "Agent 未能启动或异常终止，任务未执行。")[:500]
+    await db.commit()
+    for row in rows:
+        broadcast_task_event(
+            "task_updated",
+            {"task_id": row.id, "status": TaskStatus.FAILED.value, "run_id": None},
+        )
+    return len(rows)

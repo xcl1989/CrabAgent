@@ -1,3 +1,4 @@
+import AgentCore
 import AppIntents
 import Foundation
 
@@ -99,4 +100,43 @@ struct CrabShortcuts: AppShortcutsProvider {
             systemImageName: "sparkles"
         )
     }
+}
+
+
+/// `crabagent://pair?code=…` (a scanned QR opened via URL) and
+/// `crabagent://task?id=…` / `crabagent://task?request=…` (notification taps).
+enum DesktopLinkInbox: Sendable {
+    nonisolated(unsafe) static var pending: Pending?
+    nonisolated(unsafe) static var pendingPair: Pair?
+
+    struct Pending: Equatable, Sendable { var requestKey: String?; var taskID: String? }
+    struct Pair: Equatable, Sendable { var code: String; var servers: [URL] }
+
+    static func handle(url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "crabagent" else { return false }
+        switch url.host?.lowercased() {
+        case "pair":
+            if let parsed = try? PairingQR.parse(url) {
+                pendingPair = .init(code: parsed.code, servers: parsed.servers)
+                revision &+= 1
+            }
+            return true
+        case "task":
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            pending = .init(
+                requestKey: items.first(where: { $0.name == "request" })?.value,
+                taskID: items.first(where: { $0.name == "id" })?.value
+            )
+            revision &+= 1
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func take() -> Pending? { defer { pending = nil }; return pending }
+    static func takePair() -> Pair? { defer { pendingPair = nil }; return pendingPair }
+
+    /// Bumped on every submission so views can observe.
+    nonisolated(unsafe) static var revision = 0
 }

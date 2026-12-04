@@ -49,6 +49,8 @@
 	<true/>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>用于扫描桌面 CrabAgent 的配对二维码。相机画面只在本机识别，不会保存或上传。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。</string>
 	<key>UIApplicationSceneManifest</key>

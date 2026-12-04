@@ -482,6 +482,7 @@ def create_app() -> FastAPI:
     from crabagent.serve.api.files import router as files_router
     from crabagent.serve.api.gemini_auth import router as gemini_router
     from crabagent.serve.api.goals import router as goals_router
+    from crabagent.serve.api.handoff import router as handoff_router
     from crabagent.serve.api.input import router as input_router
     from crabagent.serve.api.mcp_server import router as mcp_server_router
     from crabagent.serve.api.memory import router as memory_router
@@ -489,6 +490,7 @@ def create_app() -> FastAPI:
     from crabagent.serve.api.molt import router as molt_router
     from crabagent.serve.api.notification import router as notification_router
     from crabagent.serve.api.officecli import router as officecli_router
+    from crabagent.serve.api.pairing import router as pairing_router
     from crabagent.serve.api.pets import router as pets_router
     from crabagent.serve.api.prompt import router as prompt_router
     from crabagent.serve.api.provider import router as provider_router
@@ -498,6 +500,7 @@ def create_app() -> FastAPI:
     from crabagent.serve.api.scheduled_task import router as scheduled_task_router
     from crabagent.serve.api.session import router as session_router
     from crabagent.serve.api.settings import router as settings_router
+    from crabagent.serve.api.tailscale import router as tailscale_router
     from crabagent.serve.api.task import router as task_router
     from crabagent.serve.api.task_request import router as task_request_router
     from crabagent.serve.api.todo import router as todo_router
@@ -540,6 +543,9 @@ def create_app() -> FastAPI:
     app.include_router(token_usage_router, prefix="/api")
     app.include_router(wechat_router, prefix="/api")
     app.include_router(push_router, prefix="/api")
+    app.include_router(pairing_router, prefix="/api")
+    app.include_router(handoff_router, prefix="/api")
+    app.include_router(tailscale_router, prefix="/api")
     app.include_router(chatgpt_router, prefix="/api")
     app.include_router(calendar_router, prefix="/api")
     app.include_router(execution_router, prefix="/api")

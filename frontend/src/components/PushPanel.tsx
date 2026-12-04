@@ -19,6 +19,7 @@ export default function PushPanel() {
   const [ntfyServer, setNtfyServer] = useState("https://ntfy.sh");
   const [ntfyTopic, setNtfyTopic] = useState("");
   const [deepLink, setDeepLink] = useState("");
+  const [deepLinkTarget, setDeepLinkTarget] = useState<"web" | "native">("web");
   const [notifyTaskDone, setNotifyTaskDone] = useState(true);
   const [notifyTaskWaiting, setNotifyTaskWaiting] = useState(true);
   const [notifyScheduleResult, setNotifyScheduleResult] = useState(true);
@@ -33,6 +34,7 @@ export default function PushPanel() {
     setNtfyServer(s.config.ntfy_server || "https://ntfy.sh");
     setNtfyTopic(s.config.ntfy_topic || "");
     setDeepLink(s.config.deep_link_base || "");
+    setDeepLinkTarget(s.config.deep_link_target === "native" ? "native" : "web");
     setNotifyTaskDone(s.notify_task_done);
     setNotifyTaskWaiting(s.notify_task_waiting);
     setNotifyScheduleResult(s.notify_schedule_result);
@@ -65,6 +67,7 @@ export default function PushPanel() {
         ntfy_server: ntfyServer,
         ntfy_topic: ntfyTopic,
         deep_link_base: deepLink,
+        deep_link_target: deepLinkTarget,
         notify_task_done: notifyTaskDone,
         notify_task_waiting: notifyTaskWaiting,
         notify_schedule_result: notifyScheduleResult,
@@ -197,16 +200,36 @@ export default function PushPanel() {
         )}
 
         <div className="mt-4">
-          <label className="text-xs text-[var(--text-tertiary)]">
-            深链地址（点通知跳转的 UI 地址，选填；移动控制台会自动追加 #/m/approve/… 直达审批卡）
-          </label>
-          <input
-            value={deepLink}
-            onChange={(e) => setDeepLink(e.target.value)}
-            placeholder="http://<设备地址>:<端口>"
-            className="w-full mt-1 px-3 py-2 text-sm bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg focus:outline-none focus:border-[var(--brand)]"
-          />
+          <label className="text-xs text-[var(--text-tertiary)]">点击通知打开</label>
+          <div className="flex gap-4 mt-1 text-sm text-[var(--text-secondary)]">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="radio" name="deep-link-target" checked={deepLinkTarget === "web"} onChange={() => setDeepLinkTarget("web")} className="accent-[var(--brand)]" />
+              网页控制台
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="radio" name="deep-link-target" checked={deepLinkTarget === "native"} onChange={() => setDeepLinkTarget("native")} className="accent-[var(--brand)]" />
+              原生 App（已配对 iPhone）
+            </label>
+          </div>
         </div>
+        {deepLinkTarget === "web" && (
+          <div className="mt-3">
+            <label className="text-xs text-[var(--text-tertiary)]">
+              深链地址（点通知跳转的 UI 地址，选填；移动控制台会自动追加 #/m/approve/… 直达审批卡）
+            </label>
+            <input
+              value={deepLink}
+              onChange={(e) => setDeepLink(e.target.value)}
+              placeholder="http://<设备地址>:<端口>"
+              className="w-full mt-1 px-3 py-2 text-sm bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg focus:outline-none focus:border-[var(--brand)]"
+            />
+          </div>
+        )}
+        {deepLinkTarget === "native" && (
+          <p className="mt-2 text-xs text-[var(--text-tertiary)]">
+            通知会直接打开 iPhone 上的 CrabAgent 对应任务。需先在「手机联动」里配对；只用网页的用户请选择「网页控制台」。
+          </p>
+        )}
 
         <div className="mt-4 pt-3 border-t border-[var(--border)] space-y-2">
           <label className="flex items-center justify-between py-1 cursor-pointer text-sm text-[var(--text-secondary)]">

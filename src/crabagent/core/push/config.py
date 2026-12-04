@@ -35,6 +35,11 @@ class PushConfig:
     ntfy_topic: str = ""  # required for ntfy; use something unguessable on public instances
     # Deep link: tapping the notification opens this base URL (the Agent UI)
     deep_link_base: str = ""  # UI base URL opened when the notification is tapped
+    # Where a notification tap lands. "web" keeps the existing /m console deep
+    # link (works for everyone, including pure-browser users). "native" points
+    # at the iOS app's URL scheme once it has been paired.
+    deep_link_target: str = "web"  # web | native
+    native_scheme: str = "crabagent"  # URL scheme registered by the iOS app
     # Per-event toggles
     notify_task_done: bool = True
     notify_task_waiting: bool = True  # task waiting for user input/authorization

@@ -3,13 +3,17 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WorkStore
 
+struct AssistantAutoSend: Identifiable {
+    let id = UUID()
+    let conversationID: String
+    let text: String
+}
+
 struct ChatView: View {
     @Environment(AppModel.self) private var model
     @Binding var tab: RootView.Tab
     let ready: Bool
-    /// Bumped by the owner when a Siri request should be sent as-is.
-    /// The draft is already populated; this only triggers the send.
-    var autoSendToken: Int = 0
+    @Binding var autoSend: AssistantAutoSend?
     let onConversations: () -> Void
     @State private var turn: _Concurrency.Task<Void, Never>?
     @State private var viewModel: ChatViewModel?
@@ -23,7 +27,9 @@ struct ChatView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 12) {
-                            if model.transcript.isEmpty { header }
+                            if model.transcript.isEmpty {
+                                if model.documents.isEmpty { header } else { documentHeader }
+                            }
                             ForEach(model.transcript) { item in
                                 TranscriptRow(item: item)
                                     .id(item.id)
@@ -57,7 +63,7 @@ struct ChatView: View {
                     } label: {
                         Label("对话列表", systemImage: "sidebar.left").labelStyle(.iconOnly)
                     }
-                    .accessibilityLabel("对话列表").disabled(model.isRunning || turn != nil || !ready)
+                    .accessibilityLabel("对话列表").disabled(model.isRunning || model.isImportingShare || turn != nil || !ready)
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
@@ -96,12 +102,14 @@ struct ChatView: View {
             .task {
                 if viewModel == nil { viewModel = ChatViewModel(model: model) }
             }
-            .task(id: autoSendToken) {
-                // Siri handed us a sentence: send it once the model is usable.
-                guard autoSendToken > 0, ready, model.canChat, !model.isRunning else { return }
-                let text = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return }
-                try? await _Concurrency.Task.sleep(for: .milliseconds(250))
+            .task(id: autoSend?.id) {
+                guard let request = autoSend else { return }
+                do { try await _Concurrency.Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard autoSend?.id == request.id else { return }
+                autoSend = nil
+                // A later share or manual switch must not auto-send its draft.
+                guard model.activeConversationID == request.conversationID, model.draft == request.text,
+                      !model.isRunning, turn == nil else { return }
                 send()
             }
         }
@@ -126,7 +134,15 @@ struct ChatView: View {
             composerFocused = true
         } label: {
             Label(title, systemImage: icon).frame(minHeight: 44, alignment: .leading)
-        }.buttonStyle(.bordered).disabled(!ready || model.isRunning || !model.draft.isEmpty)
+        }.buttonStyle(.bordered).disabled(!ready || model.isRunning || model.isImportingShare || !model.draft.isEmpty)
+    }
+
+    private var documentHeader: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("文件已就绪").font(.title2.bold())
+            Text("输入你想问的问题。文件不会自动发送给模型。")
+                .font(.subheadline).foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 14)
     }
 
     private var documentStrip: some View {
@@ -139,7 +155,7 @@ struct ChatView: View {
                             _Concurrency.Task { await removeDocument(doc) }
                         } label: { Image(systemName: "xmark.circle.fill").font(.caption2) }
                             .accessibilityLabel("移除文档 \(doc.displayName)")
-                            .disabled(model.isRunning)
+                            .disabled(model.isRunning || model.isImportingShare)
                     }
                     .font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
                     .background(.quaternary, in: Capsule())
@@ -161,7 +177,7 @@ struct ChatView: View {
             HStack(spacing: 8) {
                 Button { showingImporter = true } label: {
                     Image(systemName: "plus.circle.fill").font(.title2).frame(width: 44, height: 44)
-                }.disabled(model.isRunning || !ready).accessibilityLabel("添加文件")
+                }.disabled(model.isRunning || model.isImportingShare || !ready).accessibilityLabel("添加文件")
                 TextField("说点什么", text: Binding(get: { model.draft }, set: { model.draft = $0 }), axis: .vertical)
                     .textFieldStyle(.plain).lineLimit(1...5).focused($composerFocused)
                     .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
@@ -170,7 +186,7 @@ struct ChatView: View {
                     Image(systemName: turn != nil ? "stop.circle.fill" : "arrow.up.circle.fill")
                         .font(.title2).frame(width: 44, height: 44)
                 }
-                .disabled(turn == nil && (!ready || !model.canChat || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .disabled(turn == nil && (!ready || model.isImportingShare || !model.canChat || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 .accessibilityLabel(turn != nil ? "停止回复" : "发送")
             }.padding(.horizontal, 8)
         }.padding(.vertical, 6)
@@ -191,7 +207,7 @@ struct ChatView: View {
     private func send() {
         if let turn { turn.cancel(); return }
         let text = model.draft
-        guard ready, model.canChat, let viewModel, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard ready, !model.isImportingShare, model.canChat, let viewModel, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         model.draft = ""
         composerFocused = false
         turn = _Concurrency.Task {
@@ -222,6 +238,60 @@ private struct TranscriptRow: View {
             Text(text).font(.footnote).foregroundStyle(.secondary)
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
                 .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        case .handoff(let summary, let choices, let decided):
+            HandoffCard(summary: summary, choices: choices, decided: decided)
         }
+    }
+}
+
+
+/// Inline "hand this to your Mac" card. Lists the paired computers as plain
+/// buttons; tapping one sends. No modal, no second sheet.
+struct HandoffCard: View {
+    let summary: String
+    let choices: [AppModel.TranscriptItem.HandoffChoice]
+    let decided: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("交给电脑处理", systemImage: "desktopcomputer")
+                .font(.subheadline.weight(.semibold))
+            Text(summary).font(.footnote).foregroundStyle(.secondary).lineLimit(4)
+            if decided {
+                Label("已处理", systemImage: "checkmark.circle.fill")
+                    .font(.caption).foregroundStyle(.green)
+            } else if choices.isEmpty {
+                Label("没有已连接的电脑", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(choices) { choice in
+                        Button {
+                            NotificationCenter.default.post(name: .crabHandoffPicked, object: choice.id)
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(choice.name).foregroundStyle(.primary)
+                                    Text(choice.address).font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.up.circle.fill").foregroundStyle(.teal)
+                            }
+                            .padding(10)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("handoff-pick-\(choice.name)")
+                    }
+                }
+                Button("取消") {
+                    NotificationCenter.default.post(name: .crabHandoffPicked, object: nil)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
     }
 }

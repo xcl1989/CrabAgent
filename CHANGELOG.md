@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.19.9] — iOS ↔ Desktop Link, Share Extension, OCR (2026-12-04)
+
+### Added
+
+- **Desktop ↔ iPhone link (F1).** The iPhone app can now pair with the desktop CrabAgent and hand work to it. Pairing is a one-time QR code (`crabagent://pair?code=…&server=…`) minted in the desktop's new **Settings → 手机联动** panel; the phone probes every address the code carries (Tailscale HTTPS first, then the LAN IP) and keeps the one that answers, so the user never chooses — it works on the same Wi-Fi without Tailscale and from anywhere with it. Desktop side: `POST /api/pairing/code`, `POST /api/pairing/redeem` (unauthenticated; the code is the credential, single-use, 10-minute expiry), `GET/DELETE /api/pairing/devices`. Device tokens are JWTs carrying a `dev` claim; `get_current_user` checks them **before** the 60-second user cache, so revoking a device takes effect on the very next request. `paired_devices` is a new table.
+- **`handoff_to_desktop` tool on the phone.** The assistant decides when a request needs the computer — "look at the files on my Mac", "run this", "tidy that folder" — and calls the tool instead of answering "I can't see that". The desktop appears as an **inline card in the conversation** listing every paired computer; tapping one sends the work (no modal, no second sheet). One phone conversation maps to one desktop session, so repeated handoffs append rather than piling up sessions; the desktop agent's reply is read back and shown in the chat. The tool is only registered when a desktop is paired, and `list_documents` is only offered when the conversation actually has documents, so the model is never tempted by a tool that cannot help.
+- **Share Extension (P3.4).** Share text, a PDF or an image from any app into CrabAgent; the extension writes to an App Group inbox and the main app imports it on next launch into its own conversation with the attachment ready. No model call on import.
+- **On-device OCR.** Images and text-less PDF pages are recognised locally with Vision (zh-Hans + en-US), capped at 12 scanned pages per PDF; the recognised text is cached beside the snapshot so reopening a conversation does not re-run OCR.
+- **Tailscale address auto-detection.** The 手机联动 panel reads the machine's MagicDNS name and LAN IP itself and pre-fills the address; `GET /api/tailscale/status` and `POST /api/tailscale/enable-serve` turn on `tailscale serve` end to end — opening Tailscale's consent page in the browser when the tailnet has not enabled Serve yet, then polling until it is applied. No terminal, no copy-paste.
+- **Push deep links can target the native app.** "Open notification" in 手机推送 now chooses between the web console (default, unchanged for existing users) and the native app (`crabagent://task?id=…` / `?request=…`).
+
+### Fixed
+
+- A linked task no longer spins forever when the agent run dies before its first event (e.g. no provider configured): it is marked `failed` with the reason, so the phone shows why instead of an endless "in progress".
+- The Tailscale CLI reports "not logged in" from a packaged-app backend because the GUI build needs a `TERM` in the environment to run headless; the probe now sets `TERM=dumb` for the child process.
+- `tailscale serve` was pointed at `https+insecure://127.0.0.1:5210`, which 502s because the backend is plain HTTP. It now uses `http://`.
+- The pairing QR was cropped (no `viewBox`, so CSS resizing clipped the three finder patterns); the SVG is now pure `viewBox` and the frontend also normalises SVGs from older backends.
+- The QR scanner locked up after the first frame: a failed parse was memoised as "seen", and bindings written through a copied struct were never observed by SwiftUI. Both fixed; the scanner now reports permission/denied/no-camera states instead of showing a silent black box.
+- `curl`-style `%`-encoding bug in the pairing payload when the server URL contains reserved characters.
+
+### Changed
+
+- `segno` is a new runtime dependency (QR generation).
+
+---
+
 ## [0.19.8] — iOS Companion (Today / Reminders), Web Citations (2026-12-03)
 
 ### Added

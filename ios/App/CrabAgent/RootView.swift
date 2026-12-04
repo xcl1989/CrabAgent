@@ -4,6 +4,7 @@ import SwiftUI
 import UIKit
 
 struct RootView: View {
+    let shareInbox: ShareInbox?
     @Environment(AppModel.self) private var model
     @Environment(SystemSchedule.self) private var schedule
     @Environment(SuggestionCenter.self) private var suggestions
@@ -18,10 +19,12 @@ struct RootView: View {
     @State private var ready = false
     @State private var showBriefing = false
     @State private var prefillDraft: String?
-    /// Siri request waiting to be sent; bumped per request.
-    @State private var autoSendToken = 0
+    @State private var autoSend: AssistantAutoSend?
+    @State private var drainingShares = false
+    @State private var failedShares: [UUID] = []
+    @State private var shareError: String?
 
-    enum Tab: Hashable { case today, chat, personal, settings }
+    enum Tab: Hashable { case today, desktop, chat, personal, settings }
 
     var body: some View {
         TabView(selection: $tab) {
@@ -35,7 +38,9 @@ struct RootView: View {
                 prefillReminder: todayReminder
             )
             .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
-            ChatView(tab: $tab, ready: ready, autoSendToken: autoSendToken) { showingConversations = true }
+            DesktopView()
+                .tabItem { Label("桌面", systemImage: "desktopcomputer") }.tag(Tab.desktop)
+            ChatView(tab: $tab, ready: ready, autoSend: $autoSend) { showingConversations = true }
                 .sheet(isPresented: $showingConversations) { ConversationListView() }
                 .tabItem { Label("助手", systemImage: "bubble.left.and.bubble.right") }.tag(Tab.chat)
             personalView
@@ -44,6 +49,11 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
         }
         .tint(.teal)
+        .modifier(ShareInboxObservers(
+            ready: ready, isRunning: model.isRunning, isActive: scenePhase == .active,
+            refresh: drainSharesIfReady, isImporting: model.isImportingShare,
+            error: $shareError, hasFailedItems: !failedShares.isEmpty, discard: discardFailedShares
+        ))
         .approvalSheet()
         .sheet(isPresented: $showBriefing) {
             BriefingCard(
@@ -72,13 +82,16 @@ struct RootView: View {
         .onChange(of: prefillDraft) { _, text in if let text { model.draft = text; prefillDraft = nil } }
         .onAppear { suggestions.onOpenSuggestion = { id in openBriefing(id: id) } }
         .onOpenURL { url in
-            if AssistantInbox.handle(url: url) {
+            if DesktopLinkInbox.handle(url: url) {
+                tab = .desktop
+            } else if AssistantInbox.handle(url: url) {
                 // Cold start: the box is consumed by the drain loop once ready.
                 // Warm: wake the loop immediately so it does not wait a tick.
                 AssistantInbox.revision &+= 1
             }
         }
         .task(id: "siri-inbox") { await drainAssistantInbox() }
+        .task(id: "desktop-inbox") { await openPendingDesktopLink() }
     }
 
     /// Consume whatever Siri delivered. Cold start: the intent ran before
@@ -88,23 +101,63 @@ struct RootView: View {
         while true {
             // Only take once the model/store are usable, so a cold-start
             // request is never dropped on the floor before we can act on it.
-            if ready, AssistantInbox.pending != nil, let pending = AssistantInbox.take() {
+            if ready, !drainingShares, !model.isRunning, let pending = AssistantInbox.take() {
                 await routeAssistantRequest(pending)
             }
-            try? await _Concurrency.Task.sleep(for: .milliseconds(200))
+            do { try await _Concurrency.Task.sleep(for: .milliseconds(200)) } catch { return }
         }
     }
 
     private func routeAssistantRequest(_ pending: AssistantInbox.Pending) async {
         // A Siri request is a new task, not a continuation of whatever
         // conversation happened to be open.
-        guard !model.isRunning else { return }
-        _ = await model.newConversation()
+        guard let conversation = await model.newConversation(), model.activeConversationID == conversation.id else { return }
         tab = .chat
         if let request = pending.request {
             model.draft = request
-            autoSendToken &+= 1
+            autoSend = AssistantAutoSend(conversationID: conversation.id, text: request)
         }
+    }
+
+    private func drainSharesIfReady() {
+        guard ready, scenePhase == .active, !drainingShares, !model.isRunning, shareError == nil,
+              let shareInbox else { return }
+        drainingShares = true
+        _Concurrency.Task {
+            defer { drainingShares = false }
+            do {
+                let pending = try shareInbox.pending()
+                failedShares = []
+                for id in pending {
+                    guard scenePhase == .active, !model.isRunning else { break }
+                    do {
+                        let (entry, url) = try shareInbox.read(id)
+                        if try await model.importShare(id: id, from: url, displayName: entry.name) != nil {
+                            showingConversations = false
+                            showBriefing = false
+                            tab = .chat
+                        }
+                        try shareInbox.remove(id)
+                    } catch ContainerError.busy {
+                        break
+                    } catch {
+                        failedShares.append(id)
+                    }
+                }
+                if !failedShares.isEmpty {
+                    shareError = "有 \(failedShares.count) 份分享未能导入。可移除收件箱里的副本，也可返回 App 后重试。"
+                }
+            } catch {
+                shareError = "暂时无法读取分享收件箱，返回 App 后会重试。"
+            }
+        }
+    }
+
+    private func discardFailedShares() {
+        guard let shareInbox else { return }
+        let ids = failedShares
+        failedShares = []
+        for id in ids { try? shareInbox.remove(id) }
     }
 
     private func bootstrapIfNeeded() async {
@@ -194,8 +247,18 @@ struct RootView: View {
         return nil
     }
 
+    /// A notification tapped while the app was cold: route once the UI exists.
+    private func openPendingDesktopLink() async {
+        guard let pending = DesktopLinkInbox.take() else { return }
+        tab = .desktop
+        if let requestKey = pending.requestKey {
+            // The DesktopView refreshes on appear; nothing else to do here.
+            _ = requestKey
+        }
+    }
+
     private func startChat() {
-        if ready && !model.isRunning {
+        if ready && !model.isRunning && !model.isImportingShare {
             _Concurrency.Task { await model.newConversation(); tab = .chat }
         } else { tab = .chat }
     }
@@ -238,9 +301,42 @@ struct RootView: View {
                     NavigationLink(destination: ProviderSettingsView()) {
                         Label("模型设置", systemImage: "sparkles")
                     }
+                    NavigationLink(destination: DesktopSettingsView()) {
+                        Label("手机联动", systemImage: "desktopcomputer")
+                    }
                 }
             }.navigationTitle("设置")
         }
+    }
+}
+
+private struct ShareInboxObservers: ViewModifier {
+    let ready: Bool
+    let isRunning: Bool
+    let isActive: Bool
+    let refresh: () -> Void
+    let isImporting: Bool
+    @Binding var error: String?
+    let hasFailedItems: Bool
+    let discard: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: ready, initial: true) { _, _ in refresh() }
+            .onChange(of: isActive) { _, _ in refresh() }
+            .onChange(of: isRunning) { _, _ in refresh() }
+            .overlay(alignment: .top) {
+                if isImporting {
+                    ProgressView("正在导入分享内容…")
+                        .padding(12).background(.regularMaterial, in: Capsule()).padding(8)
+                }
+            }
+            .alert("分享导入", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("稍后重试", role: .cancel) {}
+                if hasFailedItems { Button("移除失败项目", role: .destructive, action: discard) }
+            } message: {
+                Text(error ?? "")
+            }
     }
 }
 

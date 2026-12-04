@@ -8,6 +8,8 @@ export interface PushConfig {
   ntfy_server: string;
   ntfy_topic: string;
   deep_link_base: string;
+  deep_link_target: "web" | "native";
+  native_scheme: string;
   notify_task_done: boolean;
   notify_task_waiting: boolean;
   notify_schedule_result: boolean;

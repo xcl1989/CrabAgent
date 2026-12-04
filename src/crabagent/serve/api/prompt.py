@@ -1289,6 +1289,20 @@ Use ordinary Markdown when a visualization is not helpful.
                     "status": "completed",
                     "updated_at": time.time(),
                 }
+            else:
+                # The run ended without a terminal agent event (e.g. the model
+                # provider was not configured and the agent failed before the
+                # first iteration). TaskLifecycleLinker only advances tasks on
+                # AGENT_END, so without this the linked task stays "in progress"
+                # forever — on the phone that reads as an endless spinner.
+                if context.metadata.get("_run_error") or context.metadata.get("_agent_error"):
+                    try:
+                        from crabagent.core.task.service import fail_open_tasks_for_session
+
+                        async with async_session_factory() as fail_db:
+                            await fail_open_tasks_for_session(fail_db, user.id, session_id)
+                    except Exception:
+                        logger.exception("Failed to mark linked tasks failed for session %s", session_id)
 
             try:
                 async with async_session_factory() as update_db:

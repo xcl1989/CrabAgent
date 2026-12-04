@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "PushConfig",
+    "request_deep_link",
+    "task_deep_link",
     "PushNotification",
     "PushError",
     "PushPayload",
@@ -78,7 +80,7 @@ async def notify_request_created(
         "human_step": "人工步骤",
         "review": "结果确认",
     }.get(request_type, "请求")
-    url = cfg.deep_link_base.rstrip("/") + "/#/m/approve/" + request_key if cfg.deep_link_base else ""
+    url = request_deep_link(cfg, request_key)
     _mark_pushed(request_key)
     await PushNotification.send(
         f"⏸ Agent {label}",
@@ -146,7 +148,9 @@ class PushNotification:
         summary = task.get("result_summary") or task.get("warning_summary") or ""
         if summary:
             body += f"\n{summary[:300]}"
-        return await PushNotification.send(title, body, category="task_done")
+        cfg = await load_config()
+        link = task_deep_link(cfg, str(task.get("task_id") or task.get("id") or ""))
+        return await PushNotification.send(title, body, url=link, category="task_done")
 
     @staticmethod
     async def send_task_waiting(task: dict, deep_link: str = "") -> bool:
@@ -183,15 +187,37 @@ async def _latest_pending_request_key(task_id: str) -> str:
         return ""
 
 
-async def _waiting_deep_link(task_id: str) -> str:
-    """Build `#/m/approve/<request_key>` deep link from deep_link_base."""
-    cfg = await load_config()
+def request_deep_link(cfg: PushConfig, request_key: str) -> str:
+    """Deep link for a pending request.
+
+    ``native`` → ``<scheme>://task?request=<key>`` (opens the iOS app; the app
+    resolves the key against the desktop). ``web`` (default) → the existing
+    ``/m`` console URL so browser-only users are unaffected. Falls back to web
+    when the native scheme is not configured.
+    """
+
+    if cfg.deep_link_target == "native" and cfg.native_scheme:
+        return f"{cfg.native_scheme}://task?request={request_key}"
     if not cfg.deep_link_base:
         return ""
+    return cfg.deep_link_base.rstrip("/") + "/#/m/approve/" + request_key
+
+
+def task_deep_link(cfg: PushConfig, task_id: str) -> str:
+    """Deep link for a finished/failed task. Native → the app's task page; web → the console root."""
+
+    if cfg.deep_link_target == "native" and cfg.native_scheme:
+        return f"{cfg.native_scheme}://task?id={task_id}"
+    return cfg.deep_link_base.rstrip("/") + "/#/m" if cfg.deep_link_base else ""
+
+
+async def _waiting_deep_link(task_id: str) -> str:
+    """Build the deep link for the newest pending request of ``task_id``."""
+    cfg = await load_config()
     key = await _latest_pending_request_key(task_id)
     if not key:
         return ""
-    return cfg.deep_link_base.rstrip("/") + "/#/m/approve/" + key
+    return request_deep_link(cfg, key)
 
 
 def notify_task_event(event_type: str, data: dict) -> None:

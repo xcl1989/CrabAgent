@@ -12,10 +12,30 @@ from crabagent.core.config import settings
 ALGORITHM = "HS256"
 
 
-def create_access_token(user_id: int, expires_delta: timedelta | None = None) -> str:
+def create_access_token(
+    user_id: int,
+    expires_delta: timedelta | None = None,
+    *,
+    device_id: int | None = None,
+    device_name: str = "",
+) -> str:
     expire = datetime.now(UTC) + (expires_delta or timedelta(minutes=settings.jwt_expire_minutes))
-    payload = {"sub": str(user_id), "exp": expire}
+    payload: dict = {"sub": str(user_id), "exp": expire}
+    if device_id is not None:
+        # Device-scoped token: revocable per device via paired_devices.revoked_at.
+        payload["dev"] = device_id
+        payload["typ"] = "device"
     return jwt.encode(payload, settings.jwt_secret, algorithm=ALGORITHM)
+
+
+def token_device_id(payload: dict | None) -> int | None:
+    """Return the paired-device id a JWT belongs to, or None for a plain session token."""
+    if not payload or payload.get("typ") != "device":
+        return None
+    try:
+        return int(payload["dev"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def decode_access_token(token: str) -> dict | None:

@@ -22,6 +22,7 @@ targets:
     platform: iOS
     sources:
       - path: CrabAgent
+      - path: ShareSupport
       - path: ../../contracts/provider/catalog.json
         buildPhase: resources
     dependencies:
@@ -34,6 +35,8 @@ targets:
       - package: CrabAgentCore
         product: WorkStore
       - target: CrabAgentWidget
+        embed: true
+      - target: CrabAgentShare
         embed: true
     info:
       path: CrabAgent/Info.plist
@@ -55,6 +58,7 @@ targets:
           - CFBundleURLName: com.crabagent.ios.assistant
             CFBundleURLSchemes: [crabagent]
         NSCalendarsFullAccessUsageDescription: 用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。
+        NSCameraUsageDescription: 用于扫描桌面 CrabAgent 的配对二维码。相机画面只在本机识别，不会保存或上传。
         NSRemindersFullAccessUsageDescription: 用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。
         CFBundleIcons:
           CFBundlePrimaryIcon:
@@ -82,6 +86,8 @@ targets:
       path: CrabAgentWidget/Info.plist
       properties:
         CFBundleDisplayName: 助理
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -92,6 +98,39 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios.widget
         TARGETED_DEVICE_FAMILY: "1,2"
+  CrabAgentShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: CrabAgentShare
+      - path: ShareSupport
+    info:
+      path: CrabAgentShare/Info.plist
+      properties:
+        CFBundleDisplayName: CrabAgent
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule: >-
+              extensionItems.@count == 1 AND SUBQUERY(extensionItems, $item,
+                ($item.attachments.@count == 1 AND SUBQUERY($item.attachments, $attachment,
+                  ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf" OR
+                  ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR
+                  ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text"
+                ).@count == 1) OR ($item.attachments.@count == 0 AND $item.attributedContentText != nil)
+              ).@count == 1
+    entitlements:
+      path: CrabAgentShare/CrabAgentShare.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.crabagent.ios]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios.share
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: YES
   CrabAgentTests:
     type: bundle.unit-test
     platform: iOS

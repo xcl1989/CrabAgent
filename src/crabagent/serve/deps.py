@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import time
 
 from fastapi import Depends, HTTPException, status
@@ -39,6 +40,27 @@ async def get_current_user(
         user_id = int(payload["sub"])
     except (KeyError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload")
+
+    # Device tokens never use the user cache: revocation must take effect on
+    # the very next request, not within the cache TTL. Check before the cache
+    # lookup so a cached user can never short-circuit the device check.
+    from crabagent.serve.services.auth import token_device_id
+
+    device_id = token_device_id(payload)
+    if device_id is not None:
+        from sqlalchemy import select
+
+        from crabagent.core.database import PairedDevice
+
+        row = (await db.execute(select(PairedDevice).where(PairedDevice.id == device_id))).scalar_one_or_none()
+        if not row or row.revoked_at is not None or row.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Device pairing revoked")
+        user = await get_user_by_id(db, user_id)
+        if not user or not user.enabled:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or disabled")
+        row.last_used_at = datetime.datetime.now()
+        await db.commit()
+        return user
 
     now = time.time()
     cached = _user_cache.get(user_id)

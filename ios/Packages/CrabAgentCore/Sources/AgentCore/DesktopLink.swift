@@ -1,0 +1,815 @@
+import Foundation
+
+/// Connection to the desktop CrabAgent over the user's own tailnet (roadmap F1).
+///
+/// The desktop is the executor; the phone follows and decides. Nothing here
+/// runs an agent — every call maps onto an existing desktop endpoint.
+/// Reachability is *probed*, never assumed: the Mac may be asleep or off the
+/// tailnet, and the UI must say so instead of failing silently.
+public struct DesktopLinkConfig: Codable, Equatable, Sendable {
+    public var serverURL: URL
+    public var token: String
+    public var deviceID: Int
+    public var deviceName: String
+    public var defaultWorkspace: String
+
+    public init(serverURL: URL, token: String, deviceID: Int, deviceName: String, defaultWorkspace: String) {
+        self.serverURL = serverURL
+        self.token = token
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.defaultWorkspace = defaultWorkspace
+    }
+}
+
+public enum DesktopLinkError: Error, Equatable {
+    case notPaired
+    case unreachable(String)
+    case unauthorized
+    case http(Int, String)
+    case invalidResponse
+    case badQR
+    case serverRequired
+
+    /// Short, user-facing Chinese message. Never leaks tokens or paths.
+    public var message: String {
+        switch self {
+        case .notPaired: return "还没有连接桌面。"
+        case .unreachable(let why): return "连不上桌面：\(why)。请确认 Mac 已开机，且手机在同一 Wi-Fi 或已连 Tailscale。"
+        case .unauthorized: return "桌面拒绝了这次请求，请重新配对。"
+        case .http(let code, let detail): return "桌面返回错误 \(code)\(detail.isEmpty ? "" : "：" + detail)"
+        case .invalidResponse: return "桌面的响应无法识别。"
+        case .badQR: return "这个二维码不是 CrabAgent 配对码。"
+        case .serverRequired: return "二维码里没有桌面地址，请先在桌面设置服务器地址。"
+        }
+    }
+}
+
+public enum Reachability: Equatable, Sendable {
+    case checking, reachable, unreachable(String)
+}
+
+// MARK: - Wire models (only the fields the phone shows or sends)
+
+public struct DesktopTask: Codable, Equatable, Sendable, Identifiable {
+    public let id: Int
+    public let title: String
+    public let status: String
+    public let workspace: String?
+    public let resultSummary: String?
+    public let warningSummary: String?
+    public let source: String?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, status, workspace, source
+        case resultSummary = "result_summary"
+        case warningSummary = "warning_summary"
+        case updatedAt = "updated_at"
+    }
+
+    /// Status bucket the phone UI groups by. Mirrors the desktop's open/done split.
+    public var isOpen: Bool { ["pending", "in_progress", "waiting_user"].contains(status) }
+    public var label: String {
+        switch status {
+        case "in_progress": return "进行中"
+        case "waiting_user": return "等你处理"
+        case "done": return "完成"
+        case "partial": return "部分完成"
+        case "failed": return "失败"
+        case "cancelled": return "已取消"
+        default: return status
+        }
+    }
+}
+
+public struct DesktopArtifact: Codable, Equatable, Sendable, Identifiable {
+    public let id: Int
+    public let path: String
+    public let status: String
+    public let version: Int?
+    public let createdAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, path, status, version
+        case createdAt = "created_at"
+    }
+
+    public var fileName: String { (path as NSString).lastPathComponent }
+    public var isAvailable: Bool { status == "available" }
+}
+
+public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
+    public let id: Int
+    public let requestKey: String
+    public let taskID: Int?
+    public let requestType: String
+    public let title: String
+    public let question: String?
+    public let options: [DesktopChoice]?
+    public let riskLevel: String
+    public let description: String?
+    public let createdAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, question, options, description
+        case requestKey = "request_key"
+        case taskID = "task_id"
+        case requestType = "request_type"
+        case riskLevel = "risk_level"
+        case createdAt = "created_at"
+    }
+
+    public struct DesktopChoice: Codable, Equatable, Sendable, Identifiable {
+        public let id: String
+        public let label: String
+        public init(id: String, label: String) { self.id = id; self.label = label }
+    }
+
+    public var isHighRisk: Bool { riskLevel == "high" || riskLevel == "critical" }
+    public var kindLabel: String {
+        switch requestType {
+        case "approval": return "需要批准"
+        case "choice": return "需要选择"
+        case "input": return "需要回答"
+        case "human_step": return "需要你操作"
+        case "review": return "需要确认结果"
+        default: return "需要处理"
+        }
+    }
+    /// Choices may arrive as `[{"id","label"}]` or `["A", "B"]`.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        requestKey = try c.decode(String.self, forKey: .requestKey)
+        taskID = try c.decodeIfPresent(Int.self, forKey: .taskID)
+        requestType = try c.decode(String.self, forKey: .requestType)
+        title = try c.decode(String.self, forKey: .title)
+        question = try c.decodeIfPresent(String.self, forKey: .question)
+        riskLevel = try c.decodeIfPresent(String.self, forKey: .riskLevel) ?? "low"
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        if c.contains(.options) {
+            // Choices arrive as [{"id","label"}] or ["A","B"]; accept both.
+            if let objects = try? c.decode([DesktopChoice].self, forKey: .options) {
+                options = objects
+            } else if let strings = try? c.decode([String].self, forKey: .options) {
+                options = strings.map { DesktopChoice(id: $0, label: $0) }
+            } else {
+                options = nil
+            }
+        } else {
+            options = nil
+        }
+    }
+}
+
+public struct HandoffResult: Codable, Equatable, Sendable {
+    public let taskID: Int
+    public let sessionID: String
+    public let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case taskID = "task_id"
+        case sessionID = "session_id"
+        case status
+    }
+}
+
+// MARK: - Pairing payload
+
+public enum PairingQR {
+    /// `crabagent://pair?code=<code>&server=<url>&server=<url>`.
+    ///
+    /// The desktop lists every address it is reachable at, best first
+    /// (Tailscale HTTPS, then LAN). The phone probes them in order and keeps
+    /// the first that answers — the user never picks one.
+    public static func parse(_ url: URL) throws -> (code: String, servers: [URL]) {
+        guard url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "pair",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty
+        else { throw DesktopLinkError.badQR }
+        let servers = items.filter { $0.name == "server" }.compactMap { $0.value }.compactMap(URL.init(string:))
+        return (code, servers)
+    }
+}
+
+// MARK: - Transport
+
+/// Thin JSON client over `URLSession`. Injected so tests use a stub.
+public protocol DesktopTransport: Sendable {
+    func send(_ request: URLRequest) async throws -> (Data, Int)
+}
+
+public struct URLSessionDesktopTransport: DesktopTransport {
+    public init() {}
+
+    public func send(_ request: URLRequest) async throws -> (Data, Int) {
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        return (data, status)
+    }
+}
+
+/// Owns the saved pairing and every desktop call. `@MainActor` because views
+/// observe it; the network work itself hops off the main actor.
+@MainActor
+@Observable
+public final class DesktopLink {
+    public private(set) var config: DesktopLinkConfig?
+    public private(set) var reachability: Reachability = .checking
+    public private(set) var lastError: String?
+    public private(set) var requests: [DesktopRequest] = []
+    public private(set) var tasks: [DesktopTask] = []
+    public private(set) var isRefreshing = false
+
+    public var isPaired: Bool { config != nil }
+
+    private let transport: any DesktopTransport
+    private let store: any DesktopLinkStore
+    private let deviceName: String
+
+    public init(transport: any DesktopTransport = URLSessionDesktopTransport(),
+                store: any DesktopLinkStore = KeychainDesktopLinkStore(),
+                deviceName: String = "iPhone") {
+        self.transport = transport
+        self.store = store
+        self.deviceName = deviceName
+        config = store.load()
+    }
+
+    // MARK: Pairing
+
+    /// Redeem a scanned code against the first reachable address.
+    ///
+    /// Unauthenticated by design — the code is the credential. Candidates are
+    /// probed with a cheap `/health` call (1.5 s each, in parallel) and the
+    /// first responder wins; the others are dropped so only one address is
+    /// stored. If nothing answers, the error names every address tried so the
+    /// user understands it is a network problem, not a wrong code.
+    public func pair(code: String, servers: [URL]) async throws {
+        guard !servers.isEmpty else { throw DesktopLinkError.serverRequired }
+        // Probe to pick the best address, but never let a failed probe block the
+        // redeem: if nothing answered we still try the first candidate so the
+        // desktop's real error (expired code, revoked…) surfaces instead of a
+        // generic network message.
+        let server = await firstReachable(servers) ?? servers[0]
+        let body = try JSONSerialization.data(withJSONObject: ["code": code, "device_name": deviceName])
+        let (data, status) = try await transport.send(try makeRequest(path: "/api/pairing/redeem", method: "POST", body: body, base: server))
+        guard status == 200 else { throw mapFailure(status, data) }
+        struct Redeem: Codable {
+            let accessToken: String
+            let deviceID: Int
+            let serverURL: String?
+            let serverURLs: [String]?
+            let defaultWorkspace: String?
+            enum CodingKeys: String, CodingKey {
+                case accessToken = "access_token"
+                case deviceID = "device_id"
+                case serverURL = "server_url"
+                case serverURLs = "server_urls"
+                case defaultWorkspace = "default_workspace"
+            }
+        }
+        let decoded = try decode(Redeem.self, from: data)
+        // The redeem response also lists addresses; prefer the one that just
+        // worked so the stored address is known-good.
+        let base = server
+        let cfg = DesktopLinkConfig(
+            serverURL: base, token: decoded.accessToken, deviceID: decoded.deviceID,
+            deviceName: deviceName, defaultWorkspace: decoded.defaultWorkspace ?? ""
+        )
+        guard store.save(cfg) else { throw DesktopLinkError.invalidResponse }
+        config = cfg
+        lastError = nil
+        await probe()
+    }
+
+    public func unpair() {
+        _ = store.clear()
+        config = nil
+        requests = []
+        tasks = []
+        reachability = .checking
+    }
+
+    /// Probe candidates concurrently; return the first that answers /health.
+    private func firstReachable(_ servers: [URL]) async -> URL? {
+        await withTaskGroup(of: (URL, Bool).self) { group in
+            for server in servers {
+                group.addTask { [transport] in
+                    var comps = URLComponents(url: server, resolvingAgainstBaseURL: false)
+                    let prefix = (comps?.path.isEmpty ?? true) ? "" : (comps!.path == "/" ? "" : comps!.path)
+                    comps?.path = prefix + "/health"
+                    guard let url = comps?.url else { return (server, false) }
+                    let req = URLRequest(url: url, timeoutInterval: 1.5)
+                    do {
+                        let (_, status) = try await transport.send(req)
+                        return (server, status == 200)
+                    } catch {
+                        return (server, false)
+                    }
+                }
+            }
+            for await (server, ok) in group where ok { return server }
+            return nil
+        }
+    }
+
+    // MARK: Reachability
+
+    /// Cheap liveness check. Sets `reachability`; the UI shows the result.
+    public func probe() async {
+        guard let cfg = config else { reachability = .checking; return }
+        reachability = .checking
+        do {
+            let (_, status) = try await transport.send(try makeRequest(path: "/health", method: "GET", body: nil, base: cfg.serverURL, auth: false))
+            reachability = status == 200 ? .reachable : .unreachable("HTTP \(status)")
+        } catch {
+            reachability = .unreachable(error is DesktopLinkError ? (error as! DesktopLinkError).message : "网络不可达")
+        }
+    }
+
+    // MARK: Data
+
+    public func refresh() async {
+        guard let cfg = config else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        do {
+            async let r = fetchRequests(cfg)
+            async let t = fetchTasks(cfg)
+            requests = try await r
+            tasks = try await t
+            lastError = nil
+            reachability = .reachable
+        } catch let error as DesktopLinkError {
+            lastError = error.message
+            if case .unauthorized = error { unpair() }
+            if case .unreachable = error { reachability = .unreachable("Mac 不在线") }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func fetchRequests(_ cfg: DesktopLinkConfig) async throws -> [DesktopRequest] {
+        let (data, status) = try await transport.send(try makeRequest(path: "/api/task-requests?status=pending", method: "GET", body: nil, base: cfg.serverURL))
+        guard status == 200 else { throw mapFailure(status, data) }
+        struct Wrapper: Codable { let requests: [DesktopRequest] }
+        return try decode(Wrapper.self, from: data).requests
+    }
+
+    private func fetchTasks(_ cfg: DesktopLinkConfig) async throws -> [DesktopTask] {
+        let (data, status) = try await transport.send(try makeRequest(path: "/api/tasks?status=all", method: "GET", body: nil, base: cfg.serverURL))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode([DesktopTask].self, from: data)
+    }
+
+    /// Approve / reject / answer a pending request. High-risk requests are the
+    /// caller's responsibility to confirm twice; the transport layer does not
+    /// know about UI.
+    public func decide(_ request: DesktopRequest, decision: Decision, answer: String = "") async throws {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let body = try JSONSerialization.data(withJSONObject: ["answer": answer])
+        let (data, status) = try await transport.send(try makeRequest(
+            path: "/api/task-requests/\(request.requestKey)/\(decision.rawValue)", method: "POST", body: body, base: cfg.serverURL
+        ))
+        guard status == 200 else { throw mapFailure(status, data) }
+        requests.removeAll { $0.requestKey == request.requestKey }
+    }
+
+    public enum Decision: String, Sendable { case approve, reject, answer }
+
+    /// Hand a piece of work to the desktop. Attachments ride as multipart.
+    /// Hand work to the desktop. Pass `sessionID` to append to an existing
+    /// desktop conversation (one phone chat ↔ one desktop session); omit it to
+    /// start a new one.
+    public func handOff(
+        message: String, title: String = "", attachments: [HandoffAttachment] = [], sessionID: String = ""
+    ) async throws -> HandoffResult {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let request: URLRequest
+        if attachments.isEmpty {
+            var object: [String: String] = ["message": message, "title": title]
+            if !sessionID.isEmpty { object["session_id"] = sessionID }
+            let body = try JSONSerialization.data(withJSONObject: object)
+            request = try makeRequest(path: "/api/handoff", method: "POST", body: body, base: cfg.serverURL)
+        } else {
+            let (req, boundary) = try makeUploadRequest(
+                path: "/api/handoff", message: message, title: title, files: attachments, base: cfg.serverURL,
+                sessionID: sessionID
+            )
+            _ = boundary
+            request = req
+        }
+        let (data, status) = try await transport.send(request)
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(HandoffResult.self, from: data)
+    }
+
+    /// Re-read one task so a detail view shows the latest status/summary.
+    public func task(id: Int) async throws -> DesktopTask {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(try makeRequest(
+            path: "/api/tasks/\(id)", method: "GET", body: nil, base: cfg.serverURL
+        ))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(DesktopTask.self, from: data)
+    }
+
+    /// Artifacts produced for a task (latest versions).
+    public func artifacts(taskID: Int) async throws -> [DesktopArtifact] {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(try makeRequest(
+            path: "/api/tasks/\(taskID)/artifacts", method: "GET", body: nil, base: cfg.serverURL
+        ))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode([DesktopArtifact].self, from: data)
+    }
+
+    /// Download an artifact's bytes so the user can export it.
+    public func download(artifact: DesktopArtifact) async throws -> Data {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let path = "/api/documents/download?path=" + percentEncode(artifact.path)
+        let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return data
+    }
+
+    /// Poll a desktop task until it leaves the open states, then return it.
+    /// Bounded so a stuck desktop never hangs the phone's turn.
+    public func waitForTask(_ taskID: Int, timeout: TimeInterval = 90) async throws -> DesktopTask {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            let task = try await self.task(id: taskID)
+            if !task.isOpen { return task }
+            if Date() >= deadline { return task }
+            try await _Concurrency.Task.sleep(for: .seconds(2))
+        }
+    }
+
+    /// The desktop conversation's messages, newest last. This is how the
+    /// phone shows what the desktop agent actually replied.
+    public func messages(sessionID: String) async throws -> [DesktopMessage] {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(try makeRequest(
+            path: "/api/sessions/\(sessionID)/messages", method: "GET", body: nil, base: cfg.serverURL
+        ))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode([DesktopMessage].self, from: data)
+    }
+
+    // MARK: Request building
+
+    private func makeRequest(path: String, method: String, body: Data?, base: URL, auth: Bool = true) throws -> URLRequest {
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw DesktopLinkError.invalidResponse }
+        // The server may be configured with or without a trailing path; the API is always at /api.
+        let prefix = components.path.isEmpty || components.path == "/" ? "" : components.path
+        // `path` may carry a query string ("/api/x?status=pending"); keep it out of
+        // the path component or URLComponents will percent-encode the "?".
+        let parts = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        components.path = prefix + parts[0]
+        components.percentEncodedQuery = parts.count > 1 ? String(parts[1]) : nil
+        guard let url = components.url else { throw DesktopLinkError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 20
+        if auth, let token = config?.token {
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
+        return request
+    }
+
+    private func makeUploadRequest(
+        path: String, message: String, title: String, files: [HandoffAttachment], base: URL, sessionID: String = ""
+    ) throws -> (URLRequest, String) {
+        let boundary = "crab-" + UUID().uuidString
+        var request = try makeRequest(path: path, method: "POST", body: nil, base: base)
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        var body = Data()
+        func append(_ s: String) { body.append(Data(s.utf8)) }
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"message\"\r\n\r\n\(message)\r\n")
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"title\"\r\n\r\n\(title)\r\n")
+        if !sessionID.isEmpty {
+            append("--\(boundary)\r\n")
+            append("Content-Disposition: form-data; name=\"session_id\"\r\n\r\n\(sessionID)\r\n")
+        }
+        for file in files {
+            append("--\(boundary)\r\n")
+            append("Content-Disposition: form-data; name=\"files\"; filename=\"\(file.name)\"\r\n")
+            append("Content-Type: \(file.mimeType)\r\n\r\n")
+            body.append(file.data)
+            append("\r\n")
+        }
+        append("--\(boundary)--\r\n")
+        request.httpBody = body
+        return (request, boundary)
+    }
+
+    private func percentEncode(_ s: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?/")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do { return try JSONDecoder().decode(T.self, from: data) }
+        catch { throw DesktopLinkError.invalidResponse }
+    }
+
+    private func mapFailure(_ status: Int, _ data: Data) -> DesktopLinkError {
+        if status == 401 { return .unauthorized }
+        struct Detail: Codable { let detail: String }
+        let detail = (try? JSONDecoder().decode(Detail.self, from: data))?.detail
+            ?? String(data: data.prefix(200), encoding: .utf8).map { _ in "" } ?? ""
+        if status == 0 { return .unreachable("无响应") }
+        return .http(status, detail ?? "")
+    }
+}
+
+public struct HandoffAttachment: Sendable {
+    public let name: String
+    public let mimeType: String
+    public let data: Data
+    public init(name: String, mimeType: String, data: Data) { self.name = name; self.mimeType = mimeType; self.data = data }
+}
+
+// MARK: - Storage
+
+public protocol DesktopLinkStore: Sendable {
+    func load() -> DesktopLinkConfig?
+    func save(_ config: DesktopLinkConfig) -> Bool
+    func clear() -> Bool
+}
+
+/// Stores the device token in the Keychain (the secret) and the rest in
+/// `UserDefaults` (non-secret). Falls back to memory when the Keychain is
+/// unavailable so unsigned simulator builds still work for UI testing.
+public final class KeychainDesktopLinkStore: DesktopLinkStore, @unchecked Sendable {
+    private let service: String
+    private let defaults: UserDefaults
+    private let lock = NSLock()
+    private var fallbackToken: String?
+
+    public init(service: String = "com.crabagent.ios.desktop-link", defaults: UserDefaults = .standard) {
+        self.service = service
+        self.defaults = defaults
+    }
+
+    public func load() -> DesktopLinkConfig? {
+        guard let data = defaults.data(forKey: service + ".cfg"),
+              var cfg = try? JSONDecoder().decode(DesktopLinkConfig.self, from: data) else { return nil }
+        if let token = readToken() { cfg.token = token }
+        return cfg
+    }
+
+    public func save(_ config: DesktopLinkConfig) -> Bool {
+        var toStore = config
+        toStore.token = "" // never persist the secret in UserDefaults
+        guard let data = try? JSONEncoder().encode(toStore) else { return false }
+        defaults.set(data, forKey: service + ".cfg")
+        return writeToken(config.token)
+    }
+
+    public func clear() -> Bool {
+        defaults.removeObject(forKey: service + ".cfg")
+        lock.lock(); fallbackToken = nil; lock.unlock()
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+        return SecItemDelete(query as CFDictionary) == errSecSuccess
+    }
+
+    private func readToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecSuccess, let data = item as? Data { return String(data: data, encoding: .utf8) }
+        lock.lock(); defer { lock.unlock() }
+        return fallbackToken
+    }
+
+    private func writeToken(_ token: String) -> Bool {
+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+        SecItemDelete(base as CFDictionary)
+        var add = base
+        add[kSecValueData as String] = Data(token.utf8)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let status = SecItemAdd(add as CFDictionary, nil)
+        if status == errSecSuccess { return true }
+        // Unsigned simulator build: keep it for this process only.
+        lock.lock(); fallbackToken = token; lock.unlock()
+        return true
+    }
+}
+
+
+/// In-memory store for unit tests.
+public final class InMemoryDesktopLinkStore: DesktopLinkStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var cfg: DesktopLinkConfig?
+    public init() {}
+    public func load() -> DesktopLinkConfig? { lock.lock(); defer { lock.unlock() }; return cfg }
+    public func save(_ config: DesktopLinkConfig) -> Bool { lock.lock(); cfg = config; lock.unlock(); return true }
+    public func clear() -> Bool { lock.lock(); cfg = nil; lock.unlock(); return true }
+}
+
+/// ``UserDefaults``-backed store for UI tests and unsigned simulator builds,
+/// where the Keychain has no entitlement. The token lives in the defaults
+/// suite of the *test* app only — never used in release builds.
+public final class DefaultsDesktopLinkStore: DesktopLinkStore, @unchecked Sendable {
+    private let key: String
+    private let defaults: UserDefaults
+    public init(defaults: UserDefaults, key: String = "com.crabagent.ios.desktop-link.ui") {
+        self.defaults = defaults
+        self.key = key
+    }
+    public func load() -> DesktopLinkConfig? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(DesktopLinkConfig.self, from: data)
+    }
+    public func save(_ config: DesktopLinkConfig) -> Bool {
+        guard let data = try? JSONEncoder().encode(config) else { return false }
+        defaults.set(data, forKey: key)
+        return true
+    }
+    public func clear() -> Bool { defaults.removeObject(forKey: key); return true }
+}
+
+// MARK: - Multiple desktops
+
+/// One paired desktop. The phone may know several (home Mac, work Mac) and
+/// the assistant asks which one when it hands work off.
+public struct PairedDesktop: Codable, Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public var name: String
+    public var link: DesktopLinkConfig
+
+    public init(id: UUID = UUID(), name: String, link: DesktopLinkConfig) {
+        self.id = id
+        self.name = name
+        self.link = link
+    }
+}
+
+/// Owns every desktop the phone is paired with. The active one is what the
+/// "桌面" tab and notifications default to; the assistant's handoff tool
+/// presents the whole list so the user can pick.
+@MainActor
+@Observable
+public final class DesktopManager {
+    public private(set) var desktops: [PairedDesktop] = []
+    public private(set) var activeID: UUID?
+    /// Per-desktop link objects, keyed by desktop id. Created lazily.
+    private var links: [UUID: DesktopLink] = [:]
+    private let transport: any DesktopTransport
+    private let store: any DesktopManagerStore
+    private let deviceName: String
+
+    public init(
+        transport: any DesktopTransport = URLSessionDesktopTransport(),
+        store: any DesktopManagerStore = DefaultsDesktopManagerStore(),
+        deviceName: String = "iPhone"
+    ) {
+        self.transport = transport
+        self.store = store
+        self.deviceName = deviceName
+        desktops = store.load()
+        activeID = store.loadActive() ?? desktops.first?.id
+    }
+
+    public var active: PairedDesktop? { desktops.first { $0.id == activeID } }
+
+    public var hasDesktop: Bool { !desktops.isEmpty }
+
+    public func link(for desktop: PairedDesktop) -> DesktopLink {
+        if let existing = links[desktop.id] { return existing }
+        let created = DesktopLink(transport: transport, store: SingleConfigStore(config: desktop.link), deviceName: deviceName)
+        links[desktop.id] = created
+        return created
+    }
+
+    public var activeLink: DesktopLink? { active.map(link(for:)) }
+
+    /// Add (or replace) a desktop after a successful pairing. The paired
+    /// address is the one that answered during probing. Returns the stored
+    /// entry so callers can refer to its id.
+    @discardableResult
+    public func add(name: String, config: DesktopLinkConfig) -> PairedDesktop {
+        let desktop = PairedDesktop(name: name.isEmpty ? "Mac" : name, link: config)
+        desktops.removeAll { $0.link.serverURL == config.serverURL }
+        desktops.append(desktop)
+        if activeID == nil { activeID = desktop.id }
+        persist()
+        return desktop
+    }
+
+    public func remove(_ id: UUID) {
+        desktops.removeAll { $0.id == id }
+        links[id] = nil
+        if activeID == id { activeID = desktops.first?.id }
+        persist()
+    }
+
+    public func rename(_ id: UUID, to name: String) {
+        guard let index = desktops.firstIndex(where: { $0.id == id }) else { return }
+        desktops[index].name = name
+        persist()
+    }
+
+    public func setActive(_ id: UUID) {
+        guard desktops.contains(where: { $0.id == id }) else { return }
+        activeID = id
+        store.saveActive(id)
+    }
+
+    public func updateConfig(_ id: UUID, _ config: DesktopLinkConfig) {
+        guard let index = desktops.firstIndex(where: { $0.id == id }) else { return }
+        desktops[index].link = config
+        persist()
+    }
+
+    private func persist() {
+        store.save(desktops)
+        if let activeID { store.saveActive(activeID) }
+    }
+}
+
+// MARK: - Storage for multiple desktops
+
+public protocol DesktopManagerStore: Sendable {
+    func load() -> [PairedDesktop]
+    func save(_ desktops: [PairedDesktop])
+    func loadActive() -> UUID?
+    func saveActive(_ id: UUID)
+}
+
+/// ``UserDefaults``-backed store. Tokens are included in the blob because the
+/// Keychain has no entitlement on unsigned simulator builds; release builds
+/// should swap in a Keychain-backed implementation.
+public final class DefaultsDesktopManagerStore: DesktopManagerStore, @unchecked Sendable {
+    private let key: String
+    private let activeKey: String
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard, key: String = "com.crabagent.ios.desktops") {
+        self.defaults = defaults
+        self.key = key
+        self.activeKey = key + ".active"
+    }
+
+    public func load() -> [PairedDesktop] {
+        guard let data = defaults.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([PairedDesktop].self, from: data)) ?? []
+    }
+
+    public func save(_ desktops: [PairedDesktop]) {
+        guard let data = try? JSONEncoder().encode(desktops) else { return }
+        defaults.set(data, forKey: key)
+    }
+
+    public func loadActive() -> UUID? {
+        defaults.string(forKey: activeKey).flatMap(UUID.init(uuidString:))
+    }
+
+    public func saveActive(_ id: UUID) {
+        defaults.set(id.uuidString, forKey: activeKey)
+    }
+}
+
+/// Presents one fixed config to a `DesktopLink` so each paired desktop gets
+/// its own link object without touching shared storage.
+final class SingleConfigStore: DesktopLinkStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var cfg: DesktopLinkConfig?
+    init(config: DesktopLinkConfig) { cfg = config }
+    func load() -> DesktopLinkConfig? { lock.lock(); defer { lock.unlock() }; return cfg }
+    func save(_ config: DesktopLinkConfig) -> Bool { lock.lock(); cfg = config; lock.unlock(); return true }
+    func clear() -> Bool { lock.lock(); cfg = nil; lock.unlock(); return true }
+}
+
+
+/// One message in a desktop conversation (what the phone reads back).
+public struct DesktopMessage: Codable, Equatable, Sendable, Identifiable {
+    public let id: Int
+    public let role: String
+    public let content: String
+    public let createdAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, content
+        case createdAt = "created_at"
+    }
+
+    /// Agent replies are the ones worth showing on the phone.
+    public var isAssistant: Bool { role == "assistant" }
+}

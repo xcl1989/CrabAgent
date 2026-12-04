@@ -8,13 +8,16 @@ struct ApprovalSheet: ViewModifier {
     @Environment(AppModel.self) private var model
     @State private var pending: PendingApproval?
     @State private var resolver: CheckedContinuation<Bool, Never>?
+    /// Card id of the handoff currently waiting in the transcript, if any.
+    @State private var handoffCardID: UUID?
 
     func body(content: Content) -> some View {
         content
-            .alert(pending?.toolName == "create_reminder" ? "添加到提醒事项？" : "保存这份成果？",
-                   isPresented: Binding(get: { pending != nil }, set: { _ in }), presenting: pending) { request in
-                Button(request.toolName == "create_reminder" ? "添加提醒" : "保存成果") { finish(request.requestID, true) }
-                Button(request.toolName == "create_reminder" ? "不添加" : "不保存", role: .cancel) { finish(request.requestID, false) }
+            .alert(title, isPresented: Binding(get: { pending != nil && pending?.toolName != "handoff_to_desktop" },
+                                               set: { _ in }),
+                   presenting: pending) { request in
+                Button(confirmLabel(for: request)) { finish(request.requestID, true) }
+                Button(cancelLabel(for: request), role: .cancel) { finish(request.requestID, false) }
             } message: { request in
                 Text(request.summary)
             }
@@ -29,10 +32,50 @@ struct ApprovalSheet: ViewModifier {
                 catch { return }
                 finish(pending.requestID, false)
             }
+            // Tapping a desktop on the inline card resolves the pending approval.
+            .onReceive(NotificationCenter.default.publisher(for: .crabHandoffPicked)) { note in
+                guard let id = note.object as? UUID, let pending else { return }
+                DesktopHandoffChoice.set(id)
+                finish(pending.requestID, true)
+            }
+    }
+
+    private var title: String {
+        switch pending?.toolName {
+        case "create_reminder": return "添加到提醒事项？"
+        default: return "保存这份成果？"
+        }
+    }
+
+    private func confirmLabel(for request: PendingApproval) -> String {
+        request.toolName == "create_reminder" ? "添加提醒" : "保存成果"
+    }
+
+    private func cancelLabel(for request: PendingApproval) -> String {
+        request.toolName == "create_reminder" ? "不添加" : "不保存"
     }
 
     private func decide(_ request: PendingApproval) async -> Bool {
-        await withTaskCancellationHandler {
+        // Handoffs render as an inline card instead of a modal: the user sees
+        // what will be sent, taps a computer, and the conversation continues.
+        if request.toolName == "handoff_to_desktop" {
+            return await withTaskCancellationHandler {
+                guard !_Concurrency.Task.isCancelled, pending == nil, request.expiresAt > .now else { return false }
+                return await withCheckedContinuation { continuation in
+                    resolver = continuation
+                    pending = request
+                    let choices = model.desktops.desktops.map {
+                        AppModel.TranscriptItem.HandoffChoice(id: $0.id, name: $0.name, address: $0.link.serverURL.absoluteString)
+                    }
+                    let item = AppModel.TranscriptItem(kind: .handoff(summary: request.summary, choices: choices, decided: false))
+                    handoffCardID = item.id
+                    model.appendLiveItem(item)
+                }
+            } onCancel: {
+                _Concurrency.Task { @MainActor in finish(request.requestID, false) }
+            }
+        }
+        return await withTaskCancellationHandler {
             guard !_Concurrency.Task.isCancelled, pending == nil, request.expiresAt > .now else { return false }
             return await withCheckedContinuation { continuation in
                 resolver = continuation
@@ -47,9 +90,49 @@ struct ApprovalSheet: ViewModifier {
         guard let pending, pending.requestID == id else { return }
         let decision = approved && pending.expiresAt > .now
         self.pending = nil
+        // Mark the card as resolved so it stops offering buttons.
+        if let cardID = handoffCardID { model.resolveHandoffCard(cardID, approved: decision) }
+        handoffCardID = nil
         let continuation = resolver
         resolver = nil
         continuation?.resume(returning: decision)
+    }
+}
+
+extension Notification.Name {
+    /// Posted by the inline handoff card with the chosen desktop id.
+    static let crabHandoffPicked = Notification.Name("crabHandoffPicked")
+}
+
+/// Lets the user pick which paired desktop receives the handoff.
+struct DesktopPickerSheet: View {
+    let desktops: [PairedDesktop]
+    let summary: String
+    let onPick: (PairedDesktop?) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text(summary).font(.footnote).foregroundStyle(.secondary).lineLimit(4)
+                }
+                Section("交给哪台电脑") {
+                    ForEach(desktops) { desktop in
+                        Button {
+                            onPick(desktop)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(desktop.name).foregroundStyle(.primary)
+                                Text(desktop.link.serverURL.absoluteString).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("转交给电脑")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { onPick(nil) } } }
+        }
     }
 }
 

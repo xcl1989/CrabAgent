@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +30,8 @@ class PushConfigRequest(BaseModel):
     ntfy_server: str | None = None
     ntfy_topic: str | None = None
     deep_link_base: str | None = None
+    deep_link_target: str | None = None  # web | native
+    native_scheme: str | None = None
     notify_task_done: bool | None = None
     notify_task_waiting: bool | None = None
     notify_schedule_result: bool | None = None
@@ -63,6 +65,8 @@ async def get_status(user=Depends(get_current_user), db: AsyncSession = Depends(
         "enabled": cfg.enabled,
         "provider": cfg.provider,
         "deep_link_base": cfg.deep_link_base,
+        "deep_link_target": cfg.deep_link_target,
+        "native_scheme": cfg.native_scheme,
         "notify_task_done": cfg.notify_task_done,
         "notify_task_waiting": cfg.notify_task_waiting,
         "notify_schedule_result": cfg.notify_schedule_result,
@@ -84,9 +88,11 @@ async def update_config(
     cfg = await load_config()
     _apply_updates(cfg, req)
     if req.provider and req.provider not in ("bark", "ntfy"):
-        from fastapi import HTTPException
-
         raise HTTPException(status_code=400, detail="provider must be 'bark' or 'ntfy'")
+    if cfg.deep_link_target not in ("web", "native"):
+        raise HTTPException(status_code=400, detail="deep_link_target must be 'web' or 'native'")
+    if cfg.deep_link_target == "native" and not cfg.native_scheme.strip():
+        raise HTTPException(status_code=400, detail="原生深链需要填写 URL Scheme")
     await save_config(cfg)
     return {"success": True, "config": (await load_config()).masked()}
 

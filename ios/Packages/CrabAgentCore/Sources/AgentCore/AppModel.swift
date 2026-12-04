@@ -1,7 +1,6 @@
 import ContextLayer
 import Foundation
 import Observation
-import PDFKit
 import ProviderKit
 import WorkStore
 
@@ -22,6 +21,21 @@ public final class AppModel {
     public let providers: ProviderStore
     public let catalog: ProviderCatalog
     public let container: AppContainer
+    /// Link to the desktop CrabAgent (roadmap F1). Injected so UI tests can
+    /// use an in-memory store instead of the Keychain.
+    public let desktop: DesktopLink
+    /// Every desktop this phone is paired with (roadmap F1). The assistant's
+    /// handoff tool reads this to offer a choice.
+    public let desktops: DesktopManager
+    /// phone conversation id → desktop session id. One phone chat maps to one
+    /// desktop session so repeated handoffs append instead of piling up
+    /// sessions. Persisted in UserDefaults; not part of the work store.
+    public private(set) var desktopSessions: [String: String] = [:]
+    /// Desktop task created by the most recent handoff in the active turn;
+    /// the chat waits on it so the desktop's real reply lands in this chat.
+    public var pendingDesktopTask: Int?
+    private let desktopSessionsKey = "com.crabagent.ios.desktop-sessions"
+    private let shareStorageAvailable: Bool
 
     // MARK: Conversation state
     public private(set) var conversations: [Conversation] = []
@@ -33,6 +47,7 @@ public final class AppModel {
     public private(set) var conversationsRevision = 0
     public var draft: String = ""
     public var isRunning = false
+    public private(set) var isImportingShare = false
     public var lastError: String?
     public var canChat: Bool { configuredProvider() != nil && !providerNeedsKey }
     public var reminderWriter: (any ReminderWriting)?
@@ -56,6 +71,18 @@ public final class AppModel {
             case assistant(text: String, reasoning: String)
             case tool(name: String, ok: Bool)
             case system(String)
+            /// A desktop handoff waiting for the user to pick a computer.
+            /// Rendered inline as a card so the conversation is never blocked
+            /// by a modal. `choices` are the paired desktops; tapping one
+            /// resumes the pending approval.
+            case handoff(summary: String, choices: [HandoffChoice], decided: Bool)
+        }
+
+        public struct HandoffChoice: Sendable, Equatable, Identifiable {
+            public let id: UUID
+            public let name: String
+            public let address: String
+            public init(id: UUID, name: String, address: String) { self.id = id; self.name = name; self.address = address }
         }
         public let id: UUID
         public var kind: Kind
@@ -81,16 +108,21 @@ public final class AppModel {
         work: (any WorkStoreProtocol)? = nil,
         providers: ProviderStore? = nil,
         catalog: ProviderCatalog = .empty,
-        container: AppContainer = AppContainer()
+        container: AppContainer = AppContainer(),
+        desktop: DesktopLink? = nil,
+        desktops: DesktopManager? = nil
     ) {
         self.memories = memories ?? MemoryStore(url: container.supportDirectory.appendingPathComponent("memories.json"))
         if let work {
+            self.shareStorageAvailable = true
             self.work = work
             self.events = (work as? InMemoryWorkStore)?.events ?? (work as? SQLiteWorkStore)?.eventLog() ?? WorkEventLog()
         } else if let sqlite = try? SQLiteWorkStore(path: container.workStoreURL.path) {
+            self.shareStorageAvailable = true
             self.work = sqlite
             self.events = sqlite.eventLog()
         } else {
+            self.shareStorageAvailable = false
             let memory = InMemoryWorkStore()
             self.work = memory
             self.events = memory.events
@@ -98,6 +130,19 @@ public final class AppModel {
         self.providers = providers ?? ProviderStore(directory: container.supportDirectory)
         self.catalog = catalog
         self.container = container
+        self.desktop = desktop ?? DesktopLink()
+        self.desktops = desktops ?? DesktopManager()
+        // A phone paired before the multi-desktop manager existed has its
+        // desktop only in `DesktopLink`. Import it so the assistant's handoff
+        // tool is available without re-pairing.
+        if self.desktops.desktops.isEmpty, let cfg = self.desktop.config {
+            let host = cfg.serverURL.host ?? "Mac"
+            self.desktops.add(name: host, config: cfg)
+        }
+        if let data = UserDefaults.standard.data(forKey: desktopSessionsKey),
+           let map = try? JSONDecoder().decode([String: String].self, from: data) {
+            desktopSessions = map
+        }
         // Provider changes are delivered on the main queue; bump a counter
         // so SwiftUI re-reads `providerLabel` (computed from the store).
         let store = self.providers
@@ -143,7 +188,7 @@ public final class AppModel {
     /// messages so a switch never leaks one conversation's context into
     /// another.
     public func activate(_ conversationID: String) async {
-        guard !isRunning, conversationID != activeConversationID else { return }
+        guard !isRunning, !isImportingShare, conversationID != activeConversationID else { return }
         await loadActive(conversationID)
     }
 
@@ -183,7 +228,7 @@ public final class AppModel {
     /// rows — the "新对话 / 新对话" the first P2 build produced.
     @discardableResult
     public func newConversation() async -> Conversation? {
-        guard !isRunning else { return nil }
+        guard !isRunning, !isImportingShare else { return nil }
         let existing = try? await work.read { state -> Conversation? in
             state.conversationsSorted().first { $0.title == "新对话" && $0.lastMessageSeq == 0 && $0.documentIDs.isEmpty }
         }
@@ -214,7 +259,7 @@ public final class AppModel {
     }
 
     public func setArchived(_ conversationID: String, _ archived: Bool) async {
-        guard !isRunning else { return }
+        guard !isRunning, !isImportingShare else { return }
         _ = try? await work.commit(ConversationMutations.setArchived(conversationID: conversationID, archived: archived))
         await reloadConversations()
         if archived && activeConversationID == conversationID {
@@ -230,7 +275,7 @@ public final class AppModel {
     /// references are removed from the container. Refuses (and surfaces
     /// the reason) while a task in it is running.
     public func delete(_ conversationID: String) async {
-        guard !isRunning else { return }
+        guard !isRunning, !isImportingShare else { return }
         do {
             let orphaned = try await work.commit(ConversationMutations.delete(conversationID: conversationID, now: Date()))
             container.removeImported(relativePaths: orphaned)
@@ -273,6 +318,20 @@ public final class AppModel {
 
     public func appendSystemMessage(_ text: String) {
         liveItems.append(.init(kind: .system(text)))
+        transcriptRevision &+= 1
+    }
+
+    /// Add a live (non-persisted) item, e.g. an inline handoff card.
+    public func appendLiveItem(_ item: TranscriptItem) {
+        liveItems.append(item)
+        transcriptRevision &+= 1
+    }
+
+    /// Mark an inline handoff card as decided so it stops offering choices.
+    public func resolveHandoffCard(_ id: UUID, approved: Bool) {
+        guard let index = liveItems.firstIndex(where: { $0.id == id }),
+              case .handoff(let summary, let choices, _) = liveItems[index].kind else { return }
+        liveItems[index].kind = .handoff(summary: summary, choices: approved ? [] : choices, decided: true)
         transcriptRevision &+= 1
     }
 
@@ -445,6 +504,47 @@ public final class AppModel {
         return doc
     }
 
+    /// A staged share becomes one atomically bound, independent conversation.
+    /// Its inbox ID survives a crash between database commit and inbox removal.
+    @discardableResult
+    public func importShare(id: UUID, from url: URL, displayName: String) async throws -> ImportedDocument? {
+        guard !isRunning, !isImportingShare else { throw ContainerError.busy }
+        guard shareStorageAvailable else { throw ContainerError.storageUnavailable }
+        isImportingShare = true
+        defer { isImportingShare = false }
+        let conversationID = "share-" + id.uuidString.lowercased()
+        if try await work.read({ $0.conversations[conversationID] != nil }) { return nil }
+        let doc = try await container.importDocument(
+            from: url, conversationID: conversationID, id: id.uuidString.lowercased(), displayName: displayName
+        )
+        do {
+            let title = "分享：" + displayName
+            let now = Date.now
+            _ = try await work.commit(WorkMutation(type: "conversation.share_imported") { state in
+                _ = try ConversationMutations.create(id: conversationID, title: title, now: now).apply(&state)
+                return try ConversationMutations.attachDocument(doc).apply(&state)
+            })
+        } catch {
+            container.removeImported(relativePaths: [doc.relativePath])
+            throw error
+        }
+        await reloadConversations()
+        await loadActive(conversationID)
+        return doc
+    }
+
+    /// Remember which desktop session a phone conversation uses.
+    public func bindDesktopSession(conversationID: String, sessionID: String) {
+        desktopSessions[conversationID] = sessionID
+        if let data = try? JSONEncoder().encode(desktopSessions) {
+            UserDefaults.standard.set(data, forKey: desktopSessionsKey)
+        }
+    }
+
+    public func desktopSession(for conversationID: String) -> String? {
+        desktopSessions[conversationID]
+    }
+
     // MARK: - Provider helpers
 
     public func configuredProvider() -> (instance: ProviderInstance, entry: ProviderCatalog.Entry)? {
@@ -502,7 +602,7 @@ public final class AppContainer: @unchecked Sendable, DocumentSource {
         func remove(_ id: String) { texts[id] = nil }
     }
 
-    /// iOS: protect at rest until first unlock. macOS (tests, CLI): the
+    /// iOS: protect at rest whenever the device is locked. macOS: the
     /// `.completeFileProtection` class is unavailable, so plain atomic.
     private static var writeOptions: Data.WritingOptions {
         #if os(iOS)
@@ -527,18 +627,35 @@ public final class AppContainer: @unchecked Sendable, DocumentSource {
     /// Copies the picked file into the container (releasing security-scoped
     /// access right after), extracts text, returns the record.
     public func importDocument(from url: URL, conversationID: String) async throws -> ImportedDocument {
+        try await importDocument(from: url, conversationID: conversationID, id: UUID().uuidString.lowercased(), displayName: nil)
+    }
+
+    fileprivate func importDocument(
+        from url: URL, conversationID: String, id: String, displayName: String?
+    ) async throws -> ImportedDocument {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url)
-        guard data.count <= 20 * 1024 * 1024 else { throw ContainerError.tooLarge }
-        let id = UUID().uuidString.lowercased()
-        let ext = url.pathExtension.isEmpty ? "bin" : url.pathExtension
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let limit = 20 * 1024 * 1024
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw ContainerError.tooLarge }
+        let ext = url.pathExtension.isEmpty ? "txt" : url.pathExtension.lowercased()
         let dest = importsDirectory.appendingPathComponent("\(id).\(ext)")
         try data.write(to: dest, options: Self.writeOptions)
-        let text = try await extractText(from: dest)
+        let text: String
+        do {
+            text = try await DocumentTextExtractor.extract(from: dest)
+            if ext == "image" || ext == "pdf" {
+                try Data(text.utf8).write(to: dest.appendingPathExtension("ocr"), options: Self.writeOptions)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            throw error
+        }
         await cache.set(id, text)
         return ImportedDocument(
-            id: id, conversationID: conversationID, displayName: url.lastPathComponent,
+            id: id, conversationID: conversationID, displayName: displayName ?? url.lastPathComponent,
             relativePath: "Imports/\(id).\(ext)", textDigest: Digest.sha256Hex(text), byteCount: data.count, importedAt: Date()
         )
     }
@@ -553,6 +670,7 @@ public final class AppContainer: @unchecked Sendable, DocumentSource {
             let url = supportDirectory.appendingPathComponent(relative)
             let id = url.deletingPathExtension().lastPathComponent
             try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: url.appendingPathExtension("ocr"))
             _Concurrency.Task { await cache.remove(id) }
         }
     }
@@ -560,26 +678,14 @@ public final class AppContainer: @unchecked Sendable, DocumentSource {
     public func text(of document: ImportedDocument) async throws -> String {
         if let cached = await cache.get(document.id) { return cached }
         let url = supportDirectory.appendingPathComponent(document.relativePath)
-        let text = try await extractText(from: url)
+        let text: String
+        if let stored = try? String(contentsOf: url.appendingPathExtension("ocr"), encoding: .utf8) {
+            text = stored
+        } else {
+            text = try await DocumentTextExtractor.extract(from: url)
+        }
         await cache.set(document.id, text)
         return text
-    }
-
-    /// Text-layer extraction. PDF via PDFKit; plain text as-is. OCR is out
-    /// of scope; a scanned PDF yields "" and the tool reports it.
-    private func extractText(from url: URL) async throws -> String {
-        let ext = url.pathExtension.lowercased()
-        if ext == "pdf" {
-            return try await _Concurrency.Task.detached(priority: .userInitiated) {
-                guard let doc = PDFDocument(url: url) else { throw ContainerError.extractionFailed }
-                return doc.string ?? ""
-            }.value
-        }
-        if ["txt", "md", "markdown", "csv", "json", "log"].contains(ext) || ext.isEmpty {
-            let raw = try Data(contentsOf: url)
-            return String(data: raw, encoding: .utf8) ?? String(decoding: raw, as: UTF8.self)
-        }
-        throw ContainerError.unsupportedType(ext)
     }
 }
 
@@ -588,4 +694,6 @@ public enum ContainerError: Error, Equatable {
     case unsupportedType(String)
     case extractionFailed
     case noActiveConversation
+    case busy
+    case storageUnavailable
 }

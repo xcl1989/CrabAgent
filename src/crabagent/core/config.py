@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     jwt_secret: str = "crabagent-secret-change-me"
     jwt_expire_minutes: int = 43_200
+    # iOS companion pairing (roadmap F1). Fallback for the phone-facing base
+    # URL when no value is saved in settings (``mobile_link_config``).
+    mobile_server_url: str = ""
+    mobile_device_token_days: int = 90
 
     serve_host: str = "0.0.0.0"
     serve_port: int = 5210

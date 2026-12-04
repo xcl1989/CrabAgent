@@ -764,6 +764,26 @@ class TaskRequest(Base):
     consumed_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class PairedDevice(Base):
+    """A mobile device paired to this desktop via a one-time code (roadmap: iOS F1).
+
+    The device token is a standard JWT carrying ``{"dev": <id>}``; revocation is a
+    row lookup in ``get_current_user`` so a stolen phone can be locked out without
+    rotating the user's password or other sessions.
+    """
+
+    __tablename__ = "paired_devices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(100), default="")
+    kind: Mapped[str] = mapped_column(String(30), default="ios")
+    token_hint: Mapped[str] = mapped_column(String(32), default="")  # sha256(token)[:16]; never the token
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
+    last_used_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class BrowserTaskEvent(Base):
     """A redacted task timeline event. Never use this for page text or typed values."""
 

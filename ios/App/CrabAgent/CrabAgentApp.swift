@@ -14,6 +14,7 @@ struct CrabAgentApp: App {
     @State private var briefings: BriefingStore
     @State private var identity: AssistantIdentity
     private let notificationRouter = NotificationRouter()
+    private let shareInbox: ShareInbox?
 
     init() {
         #if DEBUG
@@ -25,13 +26,39 @@ struct CrabAgentApp: App {
         #else
         let container = AppContainer()
         #endif
+        #if DEBUG
+        if let testRoot {
+            let inbox = ShareInbox(root: testRoot.appendingPathComponent("ShareInbox", isDirectory: true))
+            shareInbox = inbox
+            if env["UITEST_SEED_SHARE"] == "1" {
+                try? inbox.enqueue(data: Data("Share sample 8452".utf8), kind: .text, name: "分享验收.txt")
+            }
+        } else {
+            shareInbox = try? ShareInbox.shared()
+        }
+        #else
+        shareInbox = try? ShareInbox.shared()
+        #endif
         let catalogURL = Bundle.main.url(forResource: "catalog", withExtension: "json")
             ?? URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent("contracts/provider/catalog.json")
         let catalog = (try? ProviderCatalog.load(from: catalogURL)) ?? .empty
-        let appModel = AppModel(catalog: catalog, container: container)
+        // UI tests use the same isolated defaults suite as everything else so
+        // the pairing survives a relaunch inside one test (the Keychain has no
+        // entitlement on unsigned simulator builds).
+        let appModel = AppModel(
+            catalog: catalog, container: container,
+            desktop: testRoot.map { root in
+                DesktopLink(store: DefaultsDesktopLinkStore(defaults: UserDefaults(suiteName: root.lastPathComponent) ?? .standard))
+            },
+            desktops: testRoot.map { root in
+                DesktopManager(store: DefaultsDesktopManagerStore(
+                    defaults: UserDefaults(suiteName: root.lastPathComponent) ?? .standard
+                ))
+            }
+        )
 
         #if DEBUG
         if testRoot != nil, env["UITEST_SEED_FOLLOWUP"] == "1" {
@@ -83,7 +110,7 @@ struct CrabAgentApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            RootView(shareInbox: shareInbox)
                 .environment(model)
                 .environment(schedule)
                 .environment(suggestions)

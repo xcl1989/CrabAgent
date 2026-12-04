@@ -36,6 +36,21 @@ final class CrabAgentUITests: XCTestCase {
         XCTAssertFalse(app.buttons["发送"].isEnabled)
     }
 
+    @MainActor
+    func testShareInboxOpensNewConversationWithoutSending() {
+        app.launchEnvironment["UITEST_SEED_SHARE"] = "1"
+        app.launch()
+        XCTAssertTrue(app.staticTexts["文件已就绪"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["移除文档 分享验收.txt"].exists)
+        XCTAssertFalse(app.buttons["发送"].isEnabled)
+        app.terminate()
+        app.launchEnvironment.removeValue(forKey: "UITEST_SEED_SHARE")
+        app.launch()
+        XCTAssertTrue(app.staticTexts["今日日程"].waitForExistence(timeout: 8))
+        app.tabBars.buttons["助手"].tap()
+        XCTAssertTrue(app.buttons["移除文档 分享验收.txt"].waitForExistence(timeout: 5))
+    }
+
     func testFollowUpCanBeCompletedAndPersistsAfterRelaunch() {
         app.launchEnvironment["UITEST_SEED_FOLLOWUP"] = "1"
         app.launch()

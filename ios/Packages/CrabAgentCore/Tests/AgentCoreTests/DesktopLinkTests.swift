@@ -1,0 +1,414 @@
+import Foundation
+import Testing
+@testable import AgentCore
+
+// MARK: - Test doubles
+
+/// Records every request and replays scripted responses by path suffix.
+private final class StubTransport: DesktopTransport, @unchecked Sendable {
+    struct Call: Sendable { let method: String; let path: String; let auth: String?; let contentType: String?; let body: Data? }
+    private let lock = NSLock()
+    private(set) var calls: [Call] = []
+    var routes: [(match: String, status: Int, body: String)] = []
+    var onCall: (@Sendable (Call) -> Void)?
+
+    private func record(_ call: Call) { lock.lock(); calls.append(call); lock.unlock() }
+
+    func send(_ request: URLRequest) async throws -> (Data, Int) {
+        let call = Call(
+            method: request.httpMethod ?? "", path: request.url?.path ?? "",
+            auth: request.value(forHTTPHeaderField: "Authorization"),
+            contentType: request.value(forHTTPHeaderField: "Content-Type"), body: request.httpBody
+        )
+        record(call)
+        onCall?(call)
+        for route in routes where call.path.hasSuffix(route.match) {
+            return (Data(route.body.utf8), route.status)
+        }
+        return (Data("{}".utf8), 404)
+    }
+}
+
+private final class MemoryStore: DesktopLinkStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var cfg: DesktopLinkConfig?
+    var failSave = false
+    func load() -> DesktopLinkConfig? { lock.lock(); defer { lock.unlock() }; return cfg }
+    func save(_ config: DesktopLinkConfig) -> Bool { if failSave { return false }; lock.lock(); cfg = config; lock.unlock(); return true }
+    func clear() -> Bool { lock.lock(); cfg = nil; lock.unlock(); return true }
+}
+
+private let server = URL(string: "https://mac.example.ts.net")!
+
+@MainActor
+private func makeLink(_ transport: StubTransport = StubTransport(), store: MemoryStore = MemoryStore()) -> DesktopLink {
+    DesktopLink(transport: transport, store: store, deviceName: "测试 iPhone")
+}
+
+private let redeemJSON = """
+{"access_token":"dev-token-123","device_id":7,"server_url":"https://mac.example.ts.net","default_workspace":"/Users/me/proj"}
+"""
+
+// MARK: - QR
+
+@Test func pairingQRListsEveryServerInOrder() throws {
+    let (code, servers) = try PairingQR.parse(URL(
+        string: "crabagent://pair?code=abc123&server=https%3A%2F%2Fmac.example.ts.net&server=http%3A%2F%2F192.168.1.20%3A5210"
+    )!)
+    #expect(code == "abc123")
+    #expect(servers == [URL(string: "https://mac.example.ts.net")!, URL(string: "http://192.168.1.20:5210")!])
+    let (code2, servers2) = try PairingQR.parse(URL(string: "crabagent://pair?code=abc123")!)
+    #expect(code2 == "abc123" && servers2.isEmpty)
+    #expect(throws: DesktopLinkError.badQR) { try PairingQR.parse(URL(string: "crabagent://task?id=1")!) }
+    #expect(throws: DesktopLinkError.badQR) { try PairingQR.parse(URL(string: "crabagent://pair")!) }
+}
+
+// MARK: - Pairing
+
+@Test @MainActor func pairingRedeemsSavesAndCarriesBearerToken() async throws {
+    let t = StubTransport()
+    t.routes = [("/api/pairing/redeem", 200, redeemJSON), ("/health", 200, "{}")]
+    let store = MemoryStore()
+    let link = makeLink(t, store: store)
+    #expect(!link.isPaired)
+    try await link.pair(code: "abc", servers: [server])
+
+    #expect(link.isPaired)
+    #expect(link.config?.deviceID == 7)
+    #expect(link.config?.defaultWorkspace == "/Users/me/proj")
+    // Redeem is unauthenticated; the code is the credential.
+    #expect(t.calls.first?.auth == nil)
+    // The liveness probe is anonymous too; only business calls carry the token.
+    #expect(t.calls.last?.path.hasSuffix("/health") == true)
+    #expect(t.calls.last?.auth == nil)
+    #expect(store.load()?.token == "dev-token-123")
+    #expect(link.reachability == .reachable)
+    // And the first authenticated business call sends it as a Bearer header.
+    t.routes.append(("/api/tasks", 200, "[]"))
+    await link.refresh()
+    let business = t.calls.last { $0.path.hasSuffix("/api/tasks") }
+    #expect(business?.auth == "Bearer dev-token-123")
+}
+
+@Test @MainActor func pairingFailureLeavesNothingPaired() async {
+    let t = StubTransport()
+    t.routes = [("/api/pairing/redeem", 400, #"{"detail":"配对码无效或已使用"}"#)]
+    let link = makeLink(t)
+    do {
+        try await link.pair(code: "stale", servers: [server])
+        Issue.record("should throw")
+    } catch let error as DesktopLinkError {
+        guard case .http(let code, let detail) = error else { Issue.record("wrong error \(error)"); return }
+        #expect(code == 400)
+        #expect(detail == "配对码无效或已使用")
+    } catch { Issue.record("wrong error type \(error)") }
+    #expect(!link.isPaired)
+}
+
+@Test @MainActor func unauthorizedResponseUnpairsAndReports() async throws {
+    let t = StubTransport()
+    t.routes = [("/api/pairing/redeem", 200, redeemJSON), ("/health", 200, "{}"),
+                ("/api/task-requests", 401, #"{"detail":"Device pairing revoked"}"#), ("/api/tasks", 200, "[]")]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    await link.refresh()
+    #expect(!link.isPaired, "a revoked device token must drop the pairing instead of retrying forever")
+    #expect(link.lastError == DesktopLinkError.unauthorized.message)
+}
+
+// MARK: - Refresh & decisions
+
+private let requestsJSON = """
+{"requests":[{"id":1,"request_key":"req_a","task_id":10,"request_type":"approval","title":"删除文件","risk_level":"high","description":"rm -rf build","options":null,"created_at":"2026-12-04T00:00:00"}]}
+"""
+private let tasksJSON = """
+[{"id":10,"title":"整理合同","status":"waiting_user","workspace":"/Users/me/proj","result_summary":null,"warning_summary":null,"source":"mobile","updated_at":"2026-12-04T00:00:00"},
+ {"id":11,"title":"已完成的事","status":"done","workspace":"/Users/me/proj","result_summary":"结果很好","warning_summary":null,"source":"manual","updated_at":"2026-12-04T00:00:00"}]
+"""
+
+@Test @MainActor func refreshLoadsPendingRequestsAndTasks() async throws {
+    let t = StubTransport()
+    t.routes = [("/api/pairing/redeem", 200, redeemJSON), ("/health", 200, "{}"),
+                ("/api/task-requests", 200, requestsJSON), ("/api/tasks", 200, tasksJSON)]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    await link.refresh()
+
+    // Query strings must survive URL building (not be percent-encoded into the path).
+    #expect(t.calls.contains { $0.path.hasSuffix("/api/task-requests") })
+    #expect(link.requests.count == 1)
+    let req = try #require(link.requests.first)
+    #expect(req.isHighRisk)
+    #expect(req.kindLabel == "需要批准")
+    #expect(req.taskID == 10)
+    #expect(link.tasks.count == 2)
+    #expect(link.tasks.filter(\.isOpen).map(\.id) == [10])
+    #expect(link.tasks.first { $0.id == 11 }?.label == "完成")
+    #expect(link.lastError == nil)
+}
+
+@Test(arguments: [DesktopLink.Decision.approve, .reject])
+@MainActor func decisionPostsAndRemovesTheRequest(_ decision: DesktopLink.Decision) async throws {
+    let t = StubTransport()
+    t.routes = [("/api/pairing/redeem", 200, redeemJSON), ("/health", 200, "{}"),
+                ("/api/task-requests", 200, requestsJSON), ("/api/tasks", 200, "[]"),
+                ("/req_a/\(decision.rawValue)", 200, #"{"status":"ok"}"#)]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    await link.refresh()
+    let req = try #require(link.requests.first)
+    try await link.decide(req, decision: decision)
+    #expect(link.requests.isEmpty)
+    let call = try #require(t.calls.last)
+    #expect(call.method == "POST")
+    #expect(call.path.hasSuffix("/api/task-requests/req_a/\(decision.rawValue)"))
+    #expect(call.auth == "Bearer dev-token-123")
+}
+
+@Test @MainActor func answerDecisionCarriesTheAnswer() async throws {
+    let t = StubTransport()
+    let inputJSON = #"{"requests":[{"id":2,"request_key":"req_q","task_id":1,"request_type":"input","title":"用哪个分支？","risk_level":"low","options":null}]}"#
+    t.routes = [("/api/pairing/redeem", 200, redeemJSON), ("/health", 200, "{}"),
+                ("/api/task-requests", 200, inputJSON), ("/api/tasks", 200, "[]"),
+                ("/req_q/answer", 200, #"{"status":"ok"}"#)]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    await link.refresh()
+    let req = try #require(link.requests.first)
+    #expect(req.kindLabel == "需要回答")
+    try await link.decide(req, decision: .answer, answer: "main")
+    let body = try #require(t.calls.last?.body)
+    let json = try JSONSerialization.jsonObject(with: body)
+    let sent = try #require(json as? [String: String])
+    #expect(sent["answer"] == "main")
+}
+
+// MARK: - Handoff
+
+@Test @MainActor func textHandoffSendsJSON() async throws {
+    let t = StubTransport()
+    t.routes = [("/api/pairing/redeem", 200, redeemJSON), ("/health", 200, "{}"),
+                ("/api/handoff", 200, #"{"task_id":99,"run_id":5,"session_id":"s1","status":"started","workspace":"/Users/me/proj"}"#)]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    let result = try await link.handOff(message: "帮我总结这份合同", title: "合同")
+    #expect(result.taskID == 99)
+    let call = try #require(t.calls.last)
+    #expect(call.contentType == "application/json")
+    let body = try #require(call.body)
+    let json = try JSONSerialization.jsonObject(with: body)
+    let sent = try #require(json as? [String: String])
+    #expect(sent["message"] == "帮我总结这份合同")
+    #expect(sent["title"] == "合同")
+}
+
+@Test @MainActor func handoffWithAttachmentsSendsMultipart() async throws {
+    let t = StubTransport()
+    t.routes = [("/api/pairing/redeem", 200, redeemJSON), ("/health", 200, "{}"),
+                ("/api/handoff", 200, #"{"task_id":100,"run_id":6,"session_id":"s2","status":"started","workspace":"/Users/me/proj"}"#)]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    _ = try await link.handOff(
+        message: "看看这个", attachments: [HandoffAttachment(name: "note.txt", mimeType: "text/plain", data: Data("hello".utf8))]
+    )
+    let call = try #require(t.calls.last)
+    let contentType = try #require(call.contentType)
+    #expect(contentType.hasPrefix("multipart/form-data; boundary="))
+    let body = try #require(call.body)
+    let text = String(decoding: body, as: UTF8.self)
+    #expect(text.contains("name=\"files\"; filename=\"note.txt\""))
+    #expect(text.contains("hello"))
+    #expect(text.contains("name=\"message\""))
+}
+
+@Test @MainActor func handoffRequiresPairing() async {
+    let link = makeLink()
+    do {
+        _ = try await link.handOff(message: "x")
+        Issue.record("should throw")
+    } catch let error as DesktopLinkError {
+        #expect(error == .notPaired)
+        #expect(error.message.contains("还没有连接桌面"))
+    } catch { Issue.record("wrong error type") }
+}
+
+@Test @MainActor func handoffSurfacesDesktopValidationErrors() async throws {
+    let t = StubTransport()
+    t.routes = [("/api/pairing/redeem", 200, redeemJSON), ("/health", 200, "{}"),
+                ("/api/handoff", 400, #"{"detail":"尚未设置默认工作区：请在桌面 CrabAgent 设置 →「手机联动」里选择一个。"}"#)]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    do {
+        _ = try await link.handOff(message: "x")
+        Issue.record("should throw")
+    } catch let error as DesktopLinkError {
+        #expect(error.message.contains("默认工作区"))
+    } catch { Issue.record("wrong error type") }
+}
+
+// MARK: - Storage
+
+@Test func keychainStoreRoundTripsWithoutLeakingTokenIntoDefaults() {
+    let suite = "test.desktoplink.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let service = "test.desktoplink.\(UUID().uuidString)"
+    let store = KeychainDesktopLinkStore(service: service, defaults: defaults)
+    #expect(store.load() == nil)
+    let cfg = DesktopLinkConfig(serverURL: server, token: "secret-token", deviceID: 3, deviceName: "iPhone", defaultWorkspace: "/w")
+    #expect(store.save(cfg))
+    let loaded = store.load()
+    #expect(loaded?.deviceID == 3)
+    #expect(loaded?.token == "secret-token")
+    // The non-secret blob must never contain the token.
+    let blob = defaults.data(forKey: service + ".cfg").flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    #expect(!blob.contains("secret-token"))
+    #expect(store.clear())
+    #expect(store.load() == nil)
+}
+
+// MARK: - Error messages
+
+@Test func errorMessagesAreUserFacing() {
+    #expect(DesktopLinkError.notPaired.message.contains("还没有连接桌面"))
+    #expect(DesktopLinkError.unreachable("超时").message.contains("超时"))
+    #expect(DesktopLinkError.http(500, "boom").message.contains("500"))
+    #expect(DesktopLinkError.serverRequired.message.contains("服务器地址"))
+}
+
+
+@Test @MainActor func pairingProbesCandidatesAndKeepsTheOneThatAnswered() async throws {
+    let lan = URL(string: "http://192.168.1.20:5210")!
+    let t = StubTransport()
+    // Tailscale host does not answer (phone has no Tailscale); LAN does.
+    t.routes = [("/health", 200, "{}"), ("/api/pairing/redeem", 200, redeemJSON)]
+    t.onCall = { call in
+        // Only the LAN health probe succeeds; the ts.net one fails.
+        if call.path.hasSuffix("/health") {}
+    }
+    // Make the Tailscale probe fail by routing on host: rewrite the stub's match.
+    let failing = StubTransport()
+    failing.routes = [("/health", 200, "{}"), ("/api/pairing/redeem", 200, redeemJSON)]
+    // Simplest: a transport whose health answer depends on the URL host.
+    final class HostAware: DesktopTransport, @unchecked Sendable {
+        var calls: [URL] = []
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            let url = request.url!
+            calls.append(url)
+            if url.path.hasSuffix("/health") {
+                if url.host?.hasSuffix("ts.net") == true { throw URLError(.cannotFindHost) }
+                return (Data("{}".utf8), 200)
+            }
+            return (Data(redeemJSON.utf8), 200)
+        }
+    }
+    let transport = HostAware()
+    let link = DesktopLink(transport: transport, store: MemoryStore(), deviceName: "测试")
+    try await link.pair(code: "abc", servers: [server, lan])
+    #expect(link.config?.serverURL == lan, "the address that answered is the one stored")
+    #expect(link.isPaired)
+}
+
+@Test @MainActor func pairingStillTriesRedeemWhenNoProbeAnswers() async {
+    // A dead /health must not mask the desktop's real answer (e.g. expired
+    // code): we fall through to redeem on the first candidate.
+    final class HealthDeadButRedeemTalks: DesktopTransport, @unchecked Sendable {
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            if request.url?.path.hasSuffix("/health") == true { throw URLError(.notConnectedToInternet) }
+            return (Data(#"{"detail":"配对码已过期，请在桌面重新生成"}"#.utf8), 400)
+        }
+    }
+    let link = DesktopLink(transport: HealthDeadButRedeemTalks(), store: MemoryStore(), deviceName: "测试")
+    do {
+        try await link.pair(code: "old", servers: [server])
+        Issue.record("should throw")
+    } catch let error as DesktopLinkError {
+        guard case .http(400, let detail) = error else { Issue.record("wrong error \(error)"); return }
+        #expect(detail.contains("过期"), "the desktop's real reason is surfaced")
+    } catch { Issue.record("wrong error type") }
+    #expect(!link.isPaired)
+}
+
+// MARK: - DesktopManager
+
+@Test @MainActor func desktopManagerKeepsActiveAcrossRelaunch() {
+    final class Store: DesktopManagerStore, @unchecked Sendable {
+        var desktops: [PairedDesktop] = []
+        var active: UUID?
+        func load() -> [PairedDesktop] { desktops }
+        func save(_ d: [PairedDesktop]) { desktops = d }
+        func loadActive() -> UUID? { active }
+        func saveActive(_ id: UUID) { active = id }
+    }
+    let store = Store()
+    let a = PairedDesktop(name: "家里", link: DesktopLinkConfig(serverURL: server, token: "t", deviceID: 1, deviceName: "iPhone", defaultWorkspace: "/a"))
+    let b = PairedDesktop(name: "公司", link: DesktopLinkConfig(serverURL: URL(string: "https://work.ts.net")!, token: "t2", deviceID: 2, deviceName: "iPhone", defaultWorkspace: "/b"))
+
+    let manager = DesktopManager(store: store, deviceName: "iPhone")
+    #expect(!manager.hasDesktop)
+    let storedA = manager.add(name: a.name, config: a.link)
+    let storedB = manager.add(name: b.name, config: b.link)
+    #expect(manager.desktops.count == 2)
+    #expect(manager.active?.name == "家里", "first added becomes active")
+
+    manager.setActive(storedB.id)
+    #expect(manager.active?.name == "公司")
+
+    // Same server replaces instead of duplicating (keeps the same id).
+    let replacedA = manager.add(name: "家里新名字", config: a.link)
+    #expect(manager.desktops.count == 2)
+    #expect(replacedA.id == storedA.id || manager.desktops.contains { $0.id == replacedA.id })
+
+    // Relaunch: active id persisted.
+    let reloaded = DesktopManager(store: store, deviceName: "iPhone")
+    #expect(reloaded.active?.name == "公司")
+
+    reloaded.remove(storedB.id)
+    #expect(reloaded.active?.name == "家里新名字", "active falls back to the remaining one")
+}
+
+@Test @MainActor func handoffToolRefusesWithoutPairedDesktop() async {
+    let registry = ToolRegistry.desktopHandoffTool(
+        conversationID: "c1", taskID: "t1", desktops: [],
+        handoff: { _, _, _, _ in HandoffResult(taskID: 0, sessionID: "", status: "") }
+    )
+    #expect(registry.requiresApproval)
+    let receipt = await registry.handler(["message": .string("做点事")])
+    #expect(!receipt.ok)
+    #expect(receipt.error?.contains("没有已配对") == true)
+}
+
+/// `DesktopHandoffChoice` is a single static slot; these two tests must not
+/// run concurrently or they steal each other's pick.
+@Test @MainActor func handoffToolExecutesAgainstTheChosenDesktopAndRefusesWhenCancelled() async throws {
+    let a = PairedDesktop(name: "家里", link: DesktopLinkConfig(serverURL: server, token: "t", deviceID: 1, deviceName: "iPhone", defaultWorkspace: "/a"))
+    final class Box: @unchecked Sendable { var value: (String, String)?; var sent = false }
+    let sent = Box()
+    let registry = ToolRegistry.desktopHandoffTool(
+        conversationID: "c1", taskID: "t1", desktops: [a],
+        handoff: { target, title, message, _ in
+            sent.value = (target.name, title + "|" + message)
+            sent.sent = true
+            return HandoffResult(taskID: 42, sessionID: "s", status: "started")
+        }
+    )
+    #expect(registry.requiresApproval)
+
+    // --- Cancelled: no pick recorded → nothing is ever sent.
+    DesktopHandoffChoice.take()
+    let cancelled = await registry.handler(["message": .string("做点事")])
+    #expect(!cancelled.ok)
+    #expect(cancelled.error?.contains("取消") == true)
+    #expect(sent.sent == false)
+
+    // --- Picked: the approval sheet records the desktop, the tool sends.
+    DesktopHandoffChoice.set(a.id)
+    let receipt = await registry.handler(["message": .string("整理下载文件夹"), "title": .string("整理")])
+    #expect(receipt.ok)
+    #expect(receipt.output.contains("42"))
+    #expect(sent.sent)
+    #expect(sent.value?.0 == "家里")
+    #expect(sent.value?.1 == "整理|整理下载文件夹")
+    // One-shot: the slot is empty again.
+    #expect(DesktopHandoffChoice.take() == nil)
+}

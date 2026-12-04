@@ -8,7 +8,7 @@ import WorkStore
 public typealias ImportedDocument = WorkStore.ImportedDocument
 
 /// Resolves an imported id to its extracted text. The platform layer
-/// implements extraction (PDFKit/plain text); the registry never touches
+/// implements extraction (PDFKit / Vision / plain text); the registry never touches
 /// paths itself.
 public protocol DocumentSource: Sendable {
     func text(of document: ImportedDocument) async throws -> String
@@ -130,6 +130,10 @@ public struct ToolRegistry: Sendable {
         var registry = ToolRegistry()
         let scoped = documents.filter { $0.conversationID == conversationID }
 
+        // Only offer `list_documents` when there is something to list. An
+        // always-empty tool invites the model to call it instead of handing
+        // off to the desktop when the user asks about files on their Mac.
+        if !scoped.isEmpty {
         registry.register(Definition(
             name: "list_documents",
             description: "列出用户在本对话中导入的文档。只返回 id、名称和大小，不返回路径。",
@@ -138,10 +142,11 @@ public struct ToolRegistry: Sendable {
             let lines = scoped.map { "\($0.id)\t\($0.displayName)\t\($0.byteCount) bytes" }
             return ToolReceipt(ok: true, output: lines.isEmpty ? "（没有导入文档）" : lines.joined(separator: "\n"))
         })
+        }
 
         registry.register(Definition(
             name: "read_document",
-            description: "读取一份导入文档的文本内容。可指定起始字符偏移和最大长度。扫描版 PDF 没有文本层时会明确提示。",
+            description: "读取一份导入文档的文本内容。可指定起始字符偏移和最大长度。包括本机 OCR 提取的图片和扫描件文字。",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -161,7 +166,7 @@ public struct ToolRegistry: Sendable {
             do {
                 let full = try await source.text(of: doc)
                 if full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return ToolReceipt(ok: true, output: "该文档没有可提取的文本层（可能是扫描件）。请告知用户无法读取。")
+                    return ToolReceipt(ok: true, output: "没有提取或识别到可读文字。请告知用户无法读取。")
                 }
                 let offset = max(0, min(full.count, (args["offset"]?.anyValue as? Int) ?? 0))
                 let limit = min(maxChars, max(1, (args["limit"]?.anyValue as? Int) ?? maxChars))
@@ -270,5 +275,88 @@ public struct ToolRegistry: Sendable {
         case .tooLarge(let n): return "content too large (\(n) bytes; limit \(ArtifactStore.maxBytes))"
         case .writeFailed: return "could not write the file"
         }
+    }
+}
+
+// MARK: - Desktop handoff (roadmap F1)
+
+extension ToolRegistry {
+    /// Let the assistant hand a piece of work to a paired desktop.
+    ///
+    /// Registered only when at least one desktop is paired, so the model
+    /// never sees a tool it cannot use. Execution goes through the L2 approval
+    /// gate: the user picks *which* desktop (and confirms) before anything is
+    /// sent, so a mistaken handoff never runs unattended.
+    public static func desktopHandoffTool(
+        conversationID: String,
+        taskID: String,
+        desktops: [PairedDesktop],
+        handoff: @escaping @Sendable (PairedDesktop, String, String, String) async throws -> HandoffResult
+    ) -> Definition {
+        Definition(
+            name: "handoff_to_desktop",
+            description: """
+            在用户的 Mac 上执行任务。只要用户提到"电脑上/我电脑/Mac 上"的东西就用它，例如：查找电脑里某些文件、查看某个目录、统计文件、读写文件、运行命令、改代码、整理文件夹、生成文档。手机上看不到电脑的文件系统，任何涉及电脑的操作都必须通过这个工具。调用后会先让用户选择交给哪台电脑并确认，确认后任务在桌面执行，进度和结果会回到这个对话里。
+            """,
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "message": .object([
+                        "type": .string("string"),
+                        "description": .string("要交办给桌面的完整任务描述，写给桌面 Agent 看，包含所有必要上下文"),
+                    ]),
+                    "title": .object([
+                        "type": .string("string"),
+                        "description": .string("一句话标题，显示在手机的任务列表里"),
+                    ]),
+                ]),
+                "required": .array([.string("message")]),
+            ]),
+            requiresApproval: true
+        ) { args in
+            guard case .string(let message) = args["message"], !message.isEmpty else {
+                return ToolReceipt(ok: false, output: "", error: "message must be a non-empty string")
+            }
+            let title = if case .string(let t)? = args["title"] { t } else { "" }
+            let candidates = desktops
+            guard !candidates.isEmpty else {
+                return ToolReceipt(ok: false, output: "", error: "没有已配对的桌面。请先在「桌面」里扫码配对。")
+            }
+            // The approval gate already made the user pick a desktop; the
+            // chosen id travels back through the approval's decision payload.
+            guard let chosen = DesktopHandoffChoice.take() else {
+                return ToolReceipt(ok: false, output: "", error: "用户取消了这次转交")
+            }
+            guard let target = candidates.first(where: { $0.id == chosen }) else {
+                return ToolReceipt(ok: false, output: "", error: "所选的桌面已不存在")
+            }
+            do {
+                let result = try await handoff(target, title, message, conversationID)
+                return ToolReceipt(
+                    ok: true,
+                    output: "已交给「\(target.name)」。任务编号 \(result.taskID)，状态：\(result.status)。完成后结果会出现在手机的「桌面」里。"
+                )
+            } catch let error as DesktopLinkError {
+                return ToolReceipt(ok: false, output: "", error: error.message)
+            } catch {
+                return ToolReceipt(ok: false, output: "", error: error.localizedDescription)
+            }
+        }
+    }
+}
+
+/// One-shot handoff between the approval sheet (which picks the desktop) and
+/// the tool handler (which executes). Static because the approval gate's
+/// `decide` has no return channel for structured data.
+public enum DesktopHandoffChoice: Sendable {
+    /// The desktop the user just picked in the approval sheet. One slot is
+    /// enough because approval and execution are strictly sequential: the
+    /// coordinator runs the tool only after the gate returns true.
+    nonisolated(unsafe) private static var pending: UUID?
+
+    public static func set(_ desktop: UUID) { pending = desktop }
+    public static func take() -> UUID? {
+        defer { pending = nil }
+        return pending
     }
 }
