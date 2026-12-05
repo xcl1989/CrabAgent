@@ -76,6 +76,9 @@ async def list_agents() -> str:
     if not agents:
         return "No agents available."
 
+    if not agents:
+        return "No agents available."
+
     lines = ["# Agent Team\n"]
     for a in agents:
         lines.append(f"**{a['display_name']}** (`{a['name']}`)")

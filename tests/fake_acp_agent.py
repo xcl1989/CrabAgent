@@ -61,7 +61,11 @@ def _config_options():
             "category": "mode",
             "type": "select",
             "currentValue": "default",
-            "options": [{"value": "default", "name": "Default"}, {"value": "auto", "name": "Auto"}],
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "accept-edits", "name": "Accept Edits"},
+                {"value": "auto", "name": "Auto"},
+            ],
         },
     ]
 

@@ -1,5 +1,5 @@
 import { Check, ChevronDown, Loader2 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "../lib/cn";
 import FloatingMenu from "./ui/FloatingMenu";
@@ -9,7 +9,7 @@ import type { AcpModelCatalogue, AcpUsageWindow } from "../api/agents";
  * Model picker for an external (ACP) agent such as Antigravity.
  *
  * Lists the account's models as reported by the official CLI (not the litellm
- * providers). The chosen bare model id is stored in the chat's `selectedModel` and
+ * providers). The chosen bare model id is kept separate from the internal provider selection and
  * travels to the backend as `req.model`, which the ACP branch maps onto
  * `session/set_config_option`. Shows an explanatory state when the agent binary or
  * login is unavailable so the user knows why the list is empty.
@@ -22,16 +22,29 @@ export default function AcpModelPicker({
   value,
   onChange,
   label,
+  open,
+  onOpenChange,
 }: {
   catalogue: AcpModelCatalogue | null;
   value: string;
   onChange: (modelId: string) => void;
   label: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
-  const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnOutside = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!anchorRef.current?.contains(target) && !menuRef.current?.contains(target)) onOpenChange(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutside);
+    return () => document.removeEventListener("pointerdown", closeOnOutside);
+  }, [open, onOpenChange]);
 
   if (!catalogue) {
     return (
@@ -61,10 +74,11 @@ export default function AcpModelPicker({
     <div ref={anchorRef} className="flex items-center gap-1.5 relative">
       <span className="text-[11px] text-[var(--text-tertiary)]">{label}</span>
       <button
-        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        onClick={() => onOpenChange(!open)}
         className="flex items-center gap-1 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
       >
-        <span>{current ? current.name : value || "agent default"}</span>
+        <span>{current?.name || t("chatPage.acpAgentDefault")}</span>
         {lowest !== null && (
           <span
             className={cn(
@@ -87,7 +101,13 @@ export default function AcpModelPicker({
           gap={6}
           className="min-w-[260px] rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] shadow-[var(--shadow-lg)] py-1.5 max-h-80 overflow-y-auto"
         >
-          <QuotaSection windows={catalogue.usage?.windows ?? null} t={t} locale={i18n.language} />
+          <QuotaSection
+            windows={catalogue.usage?.windows ?? null}
+            t={t}
+            locale={i18n.language}
+            // `fetched_at` is epoch seconds from `time.time()` on the server.
+            updatedAt={catalogue.usage ? catalogue.usage.fetched_at * 1000 : null}
+          />
           <div className="my-1 h-px bg-[var(--border)]" />
           {catalogue.models.map((m) => {
             const isSelected = m.id === value;
@@ -96,7 +116,7 @@ export default function AcpModelPicker({
                 key={m.id}
                 onClick={() => {
                   onChange(m.id);
-                  setOpen(false);
+                  onOpenChange(false);
                 }}
                 className={cn(
                   "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left transition-colors",
@@ -115,7 +135,18 @@ export default function AcpModelPicker({
   );
 }
 
-function QuotaSection({ windows, t, locale }: { windows: AcpUsageWindow[] | null; t: (k: string, o?: Record<string, unknown>) => string; locale: string }) {
+function QuotaSection({
+  windows,
+  t,
+  locale,
+  updatedAt,
+}: {
+  windows: AcpUsageWindow[] | null;
+  t: (k: string, o?: Record<string, unknown>) => string;
+  locale: string;
+  /** Epoch ms of the last successful `agy usage`; shown so the user can judge freshness. */
+  updatedAt: number | null;
+}) {
   if (!windows || windows.length === 0) {
     return <div className="px-3 py-1.5 text-[11px] text-[var(--text-tertiary)]">{t("chatPage.quotaUnavailable")}</div>;
   }
@@ -130,6 +161,18 @@ function QuotaSection({ windows, t, locale }: { windows: AcpUsageWindow[] | null
   };
   return (
     <div className="px-3 py-2 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
+          {t("chatPage.quotaPools")}
+        </span>
+        {updatedAt && (
+          <span className="text-[10px] text-[var(--text-tertiary)]" title={t("chatPage.quotaAutoRefresh")}>
+            {t("chatPage.quotaUpdatedAt", {
+              time: new Date(updatedAt).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }),
+            })}
+          </span>
+        )}
+      </div>
       {[...pools.entries()].map(([pool, ws]) => (
         <div key={pool}>
           <div className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)] mb-1">{pool}</div>

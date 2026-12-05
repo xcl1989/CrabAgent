@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.1] — Agent team: own vs. external, fix the silent permission denial (2026-12-05)
+
+### Fixed
+
+- **Antigravity commands were refused with no approval card.** `AgentContext.confirm()` takes `(tool_name, args)` and reads the origin from its own metadata; the permission bridge passed a third positional argument whenever an origin existed, so every request raised `TypeError` — which was swallowed into a denial. The user saw "permission check failed" and the turn ended, with no card ever rendered. The bridge now honours the confirm channel's real arity, and a failure in the bridge is logged instead of masquerading as a user denial.
+- **`--sandbox` never reached existing installs.** The preset's launch arguments were read from the stored profile, so an upgrade that added `--sandbox` did nothing for anyone who already had the `antigravity` row (seeded with the older argv). The preset's arguments are now owned by the code, while a profile pointing at a different binary keeps its own — so tests can still substitute a stand-in.
+- **Reported token counts were context occupancy, not cost.** agy's `totalTokens` is how full the context window is (accumulated history plus every file it read); it was shown as the turn's usage and written to `agent_runs.tokens_used`, which made a turn that spent a few thousand read as 815,510. Both conversation and delegation paths now report `inputTokens + outputTokens` (cached counted once).
+- **External agents were missing from token usage.** The ACP path never wrote `token_usage`, so the chat stats bar rendered empty and the usage page had no external-agent rows. Each ACP turn now emits a usage record through the same pipeline as the LLM loop, labelled with `agent_name` and `provider="antigravity-acp"`.
+- Selecting an external agent no longer shows the internal agent's model: the pickers keep separate state per runtime, and a stale provider model is never sent to an ACP agent. The Agent / model / effort dropdowns are now mutually exclusive, and the quota reset time no longer renders a literal `{time}`.
+- The approval card no longer dumps the raw payload. It shows the command in a code block (with the bridge's duplicated tool name removed), collapses long commands, and keeps `tool_call_id` and friends behind a "Details" toggle.
+
+### Added
+
+- **Agent team split into own and external agents.** The Agents page groups them, and an external agent's availability is one of `disabled` / `missing_binary` / `unchecked` / `ready` / `auth_required` / `check_failed`. Only a `ready` agent appears in the chat picker, the delegate list and the team prompt; an unverified one is never probed and never starts a process.
+- **Explicit connection check** (`POST /agents/{name}/acp/check`). It launches the agent's own binary briefly in an empty directory — no prompt, no `authenticate`, credentials untouched — and records the result bound to a launch fingerprint (resolved path, argv, file identity, env). Changing the command, the env or the session mode, replacing the binary, or disabling the agent invalidates the check. Existing sign-ins are reused, so upgrading never asks the user to log in again.
+- **Custom external agents** for host administrators: an absolute executable path plus per-item args, no shell. Registered profiles are disabled and unverified until checked.
+- **Session mode** per external agent (`default` / `accept-edits` / `auto`), chosen on the Agents page. It is a profile setting, not a per-call override, since it decides how much the agent does unasked. The preset now launches with `--sandbox`, so commands run inside agy's terminal sandbox; anything leaving it still comes back as an approval card.
+- Approval is remembered per action kind for the rest of the session, matching how the built-in `bash` tool asks once and then trusts `approved_tools`. A denial is never remembered.
+
+### Changed
+
+- `AgentProfile` gains `acp_check` (via `ensure_column`); `GET /api/agents` returns `availability`, `is_preset` and a `launch` block (resolved argv, fingerprint, check status — env values are never echoed).
+- The bundled `antigravity` profile is seeded **disabled** on new installs. Existing rows keep their enabled flag and sign-in.
+- Background delegation refuses external agents unconditionally: nobody may be watching to approve a shell command.
+
+---
+
 ## [0.20.0] — Antigravity as a conversational agent (ACP) (2026-12-04)
 
 ### Added

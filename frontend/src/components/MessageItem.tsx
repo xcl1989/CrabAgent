@@ -1,3 +1,4 @@
+import { parseApproval, shouldCollapse } from "../lib/toolApproval";
 import { terminalOutput } from "../lib/terminalOutput";
 import { getToolSummary } from "../lib/toolSummary";
 /**
@@ -26,6 +27,7 @@ import {
   CheckCircle2,
   XCircle,
   AlertTriangle,
+  ShieldAlert,
   MessageSquare,
   Loader2,
   Wrench,
@@ -365,9 +367,19 @@ const ToolConfirmItem = memo(function ToolConfirmItem({
   msg: ChatMessage;
   onToolConfirm?: (confirmId: string, approved: boolean) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   if (!msg.confirm_id) return null;
   const resolved = msg.confirmed !== undefined;
+  const [expanded, setExpanded] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+
+  // Surface the command itself; the raw payload's bookkeeping stays out of the way.
+  const view = parseApproval(msg.tool_name, msg.args_summary, i18n.language);
+  const agent = msg.origin?.display_name || msg.tool_name;
+  const heading = view.action || t("toolResult.tool");
+  const long = shouldCollapse(view.detail);
+  const detail = long && !expanded ? `${view.detail.slice(0, 160)}…` : view.detail;
+
   return (
     <div className="mb-3 ml-3">
       <div
@@ -380,47 +392,100 @@ const ToolConfirmItem = memo(function ToolConfirmItem({
             : "3px solid var(--warning)",
         }}
       >
-        <div className="flex items-center gap-2 mb-1.5">
-          <AlertTriangle size={14} className="text-[var(--warning)]" />
-          <span className="font-medium text-[var(--text-primary)]">
-            {t("chatPanel.toolRequiresPermission", { tool: msg.tool_name || t("toolResult.tool") })}
+        <div className="flex items-center gap-2 mb-2">
+          {resolved ? (
+            msg.confirmed ? (
+              <Check size={14} className="text-[var(--success)] shrink-0" />
+            ) : (
+              <X size={14} className="text-[var(--danger)] shrink-0" />
+            )
+          ) : (
+            <ShieldAlert size={14} className="text-[var(--warning)] shrink-0" />
+          )}
+          <span className="text-[13px] text-[var(--text-primary)]">
+            <span className="font-medium">{agent}</span>
+            <span className="text-[var(--text-secondary)]"> · {heading}</span>
           </span>
           <OriginBadge origin={msg.origin} />
           {resolved && (
             <span
               className={cn(
-                "text-xs flex items-center gap-1",
+                "text-xs flex items-center gap-1 ml-auto shrink-0",
                 msg.confirmed ? "text-[var(--success)]" : "text-[var(--danger)]",
               )}
             >
-              {msg.confirmed ? (
-                <><Check size={12} /> Allowed</>
-              ) : (
-                <><X size={12} /> Denied</>
-              )}
+              {msg.confirmed
+                ? t("chatPanel.approvalAllowed")
+                : t("chatPanel.approvalDenied")}
             </span>
           )}
         </div>
-        {msg.args_summary && (
-          <pre className="text-[11px] mb-2 whitespace-pre-wrap break-all font-mono text-[var(--text-secondary)] m-0 bg-transparent! p-0! border-0!">
-            {msg.args_summary}
+
+        {detail && (
+          <pre
+            className={cn(
+              "text-[12px] mb-2 whitespace-pre-wrap break-all font-mono m-0 border-0!",
+              "rounded-lg px-3 py-2 bg-[var(--bg-tertiary)] text-[var(--text-primary)]",
+            )}
+          >
+            {detail}
           </pre>
         )}
-        {!resolved && onToolConfirm && (
-          <div className="flex gap-2 mt-2">
-            <button
-              onClick={() => onToolConfirm(msg.confirm_id!, true)}
-              className="px-3 py-1.5 rounded-md text-xs font-medium bg-[var(--success-bg)] text-[var(--success)] border border-[var(--success-border)] hover:bg-[var(--success)] hover:text-white transition-colors flex items-center gap-1"
-            >
-              <Check size={12} /> Allow
-            </button>
-            <button
-              onClick={() => onToolConfirm(msg.confirm_id!, false)}
-              className="px-3 py-1.5 rounded-md text-xs font-medium bg-[var(--danger-bg)] text-[var(--danger)] border border-[var(--danger-border)] hover:bg-[var(--danger)] hover:text-white transition-colors flex items-center gap-1"
-            >
-              <X size={12} /> Deny
-            </button>
+
+        {(long || view.extra.length > 0) && !resolved && (
+          <div className="flex items-center gap-3 mb-2 text-[11px]">
+            {long && (
+              <button
+                onClick={() => setExpanded((v) => !v)}
+                className="text-[var(--brand)] hover:underline"
+              >
+                {expanded ? t("chatPanel.approvalCollapse") : t("chatPanel.approvalExpand")}
+              </button>
+            )}
+            {view.extra.length > 0 && (
+              <button
+                onClick={() => setShowDetails((v) => !v)}
+                className="text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] hover:underline"
+              >
+                {showDetails ? t("chatPanel.approvalHideDetails") : t("chatPanel.approvalDetails")}
+              </button>
+            )}
           </div>
+        )}
+
+        {showDetails && view.extra.length > 0 && (
+          <dl className="mb-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[11px]">
+            {view.extra.map((item) => (
+              <div key={item.label} className="contents">
+                <dt className="text-[var(--text-tertiary)]">{item.label}</dt>
+                <dd className="font-mono text-[var(--text-secondary)] break-all">{item.value}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+
+        {!resolved && onToolConfirm && (
+          <>
+            <div className="flex gap-2 mt-2">
+              <button
+                onClick={() => onToolConfirm(msg.confirm_id!, true)}
+                className="px-3 py-1.5 rounded-md text-xs font-medium bg-[var(--success-bg)] text-[var(--success)] border border-[var(--success-border)] hover:bg-[var(--success)] hover:text-white transition-colors flex items-center gap-1"
+              >
+                <Check size={12} /> {t("chatPanel.approvalAllow")}
+              </button>
+              <button
+                onClick={() => onToolConfirm(msg.confirm_id!, false)}
+                className="px-3 py-1.5 rounded-md text-xs font-medium bg-[var(--danger-bg)] text-[var(--danger)] border border-[var(--danger-border)] hover:bg-[var(--danger)] hover:text-white transition-colors flex items-center gap-1"
+              >
+                <X size={12} /> {t("chatPanel.approvalDeny")}
+              </button>
+            </div>
+            {msg.tool_name === "antigravity_delegate" && (
+              <p className="mt-1.5 text-[10px] text-[var(--text-tertiary)]">
+                {t("chatPanel.approvalRememberHint")}
+              </p>
+            )}
+          </>
         )}
       </div>
     </div>

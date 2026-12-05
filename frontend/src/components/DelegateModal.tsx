@@ -18,7 +18,9 @@ export function DelegateModal({ onClose, onDelegate }: Props) {
 
   useEffect(() => {
     listAgentProfiles()
-      .then((list) => setAgents(list.filter((a) => a.enabled)))
+      .then((list) =>
+        setAgents(list.filter((a) => (a.runtime === "acp" ? a.availability === "ready" : a.enabled))),
+      )
       .catch(() => {});
   }, []);
 

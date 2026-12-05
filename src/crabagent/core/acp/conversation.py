@@ -56,7 +56,7 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
     from crabagent.core.event import AgentEvent, EventType
 
     cfg = merge_options(runtime_config_of(agent_def), options)
-    argv = resolve_command(cfg)
+    argv = resolve_command(cfg, agent_def.get("name"))
     if argv is None:
         raise ACPConversationError(
             f"External agent binary not found ('{cfg.get('command') or 'agy'}'). "
@@ -104,6 +104,9 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
     context.metadata["resolved_model"] = str(cfg.get("default_model") or agent_def.get("model") or "agy-default")
     context.metadata["resolved_provider"] = "antigravity-acp"
     context.metadata["resolved_provider_type"] = "acp"
+    # Label usage rows with the external agent so the usage page can group them
+    # instead of filing every ACP turn under "default".
+    context.current_agent = agent_name
 
     async def _flush_text() -> None:
         if pending_text[0]:
@@ -255,7 +258,9 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
     async def _on_request(method: str, params: dict[str, Any]) -> Any:
         if method == "session/request_permission":
             confirm = context.confirm if context.confirm_callback else None
-            return await handle_permission_request(params, confirm=confirm, origin=origin)
+            return await handle_permission_request(
+                params, confirm=confirm, origin=origin, approved=getattr(context, "approved_tools", None)
+            )
         return {}
 
     await context.event_bus.emit(
@@ -353,14 +358,33 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
         cached = max(int(detail.get("cachedReadTokens") or 0), 0)
         completion = max(int(detail.get("outputTokens") or 0), 0)
         reasoning = max(int(detail.get("thoughtTokens") or 0), 0)
-        context.accumulated_prompt = uncached + cached
+        prompt = uncached + cached
+        context.accumulated_prompt = prompt
         context.accumulated_cached = cached
         context.accumulated_completion = completion
         context.accumulated_reasoning = reasoning
-        # Context occupancy as agy reports it; fall back to this turn's input when
-        # agy did not send a total (fake agents / older versions).
-        total = detail.get("totalTokens") or usage.get("used")
-        context.visible_tokens = int(total) if isinstance(total, int) and total > 0 else uncached + cached + completion
+
+        # What this turn actually consumed — NOT agy's ``totalTokens``, which is the
+        # agent's context-window *occupancy* (the whole accumulated history plus every
+        # file it read). Reporting that as the turn's cost made the stats bar and
+        # ``agent_runs.tokens_used`` grow into the hundreds of thousands for a turn
+        # that really spent a few thousand.
+        consumed = prompt + completion
+        context.visible_tokens = consumed
+
+        # Persist through the same pipeline the LLM loop uses, so the chat stats bar
+        # and the usage page show external agents too. One row per turn: agy reports a
+        # single aggregate for the whole turn rather than per iteration.
+        context.usage_records.append(
+            {
+                "iteration": 1,
+                "prompt_tokens": prompt,
+                "cached_tokens": cached,
+                "non_cached_tokens": uncached,
+                "completion_tokens": completion,
+                "reasoning_tokens": reasoning,
+            }
+        )
 
         # A placeholder (denied permission / silent agent / cancelled) was never
         # streamed, so no segment closed it: emit it here as the only TEXT_DONE.

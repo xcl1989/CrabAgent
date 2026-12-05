@@ -68,8 +68,11 @@ async def start(context, steps, auto_summary=False):
     mapping = _validate(steps)
     from crabagent.core.agent.agents import get_agent
     for step in mapping.values():
-        if not await get_agent(step["agent_name"]):
+        agent_def = await get_agent(step["agent_name"])
+        if not agent_def:
             raise ValueError("Agent not found")
+        if agent_def.get("runtime") == "acp":
+            raise ValueError("External agents cannot run in the background (permission prompts need a user)")
     try:
         await background._ensure_executor()
     except ValueError as exc:

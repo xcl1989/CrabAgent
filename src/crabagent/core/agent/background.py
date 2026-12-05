@@ -395,6 +395,8 @@ async def start(context, agent_name, task, allowed_tools=None, *, _group_step=No
     agent_def = await get_agent(agent_name)
     if not agent_def:
         raise ValueError("Agent not found")
+    if agent_def.get("runtime") == "acp":
+        raise ValueError("External agents cannot run in the background (permission prompts need a user)")
     if allowed_tools is None:
         allowed_tools = []
     if not isinstance(allowed_tools, list) or any(not isinstance(name, str) for name in allowed_tools):

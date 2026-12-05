@@ -278,9 +278,20 @@ async def _start_prompt(session_id, req, request, user, db, *, automatic=False):
     acp_saved_state: dict = {}
     if effective_agent != "default":
         from crabagent.core.agent.agents import get_agent as _get_agent_for_runtime
+        from crabagent.core.acp.setup import gate as _acp_gate, lookup_agent_for_gate
 
         _maybe = await _get_agent_for_runtime(effective_agent)
-        if _maybe and _maybe.get("runtime") == "acp":
+        if _maybe is None:
+            # The registry only lists enabled profiles. If the stored agent is a
+            # disabled external one, refuse instead of silently running the default
+            # LLM with the wrong model.
+            _stored = await lookup_agent_for_gate(effective_agent)
+            if _stored is not None:
+                raise HTTPException(status_code=409, detail=f"Error: {_acp_gate(_stored) or 'is unavailable.'}")
+        elif _maybe.get("runtime") == "acp":
+            _blocked = _acp_gate(_maybe)
+            if _blocked:
+                raise HTTPException(status_code=409, detail=f"Error: {_blocked}")
             acp_agent_def = _maybe
             try:
                 _parsed = json.loads(getattr(conv, "agent_state", "") or "{}")

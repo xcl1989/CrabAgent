@@ -12,13 +12,25 @@ Policy:
   which shows the same approval card as any other CrabAgent tool (phone push included).
   When no interactive channel exists (CLI without TTY, scheduler) the policy **denies**
   mutating actions rather than silently letting a black-box agent write to the workspace.
+
+Approval is remembered **per kind for the rest of the session**, mirroring how
+CrabAgent's own ``bash`` tool asks once and then trusts ``context.approved_tools``.
+Without this an agent that runs several shell commands in one task gets a fresh card
+for each one, and a single dismissal ends the whole turn. A *denial* is never remembered,
+so refusing an action still stops it. Permission to run shell commands at all is a
+session-level decision the user makes explicitly; we do not try to parse commands and
+guess which ones are "read-only" — ``find -exec``, redirections and pipes make that
+unreliable, and a wrong guess would silently skip the approval.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 SAFE_KINDS: frozenset[str] = frozenset({"read", "search", "think"})
 
@@ -83,21 +95,65 @@ def describe_tool_call(tool_call: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+async def _call_confirm(confirm, args: dict[str, Any], origin: dict[str, Any] | None) -> bool:
+    """Call the confirm channel with only the arguments it actually accepts.
+
+    ``AgentContext.confirm(self, tool_name, args)`` takes no origin — it reads one from
+    its own metadata. Passing an extra positional argument raised ``TypeError``, which
+    surfaced as a silent denial: the user saw no card and the agent was refused.
+    Sub-agent contexts pass a 3-arg lambda instead, so honour the real arity.
+    """
+    import inspect
+
+    if origin is None:
+        return bool(await confirm("antigravity_delegate", args))
+    try:
+        params = inspect.signature(confirm).parameters.values()
+    except (TypeError, ValueError):
+        params = ()
+    accepts = sum(
+        1
+        for p in params
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+    )
+    unlimited = any(p.kind is p.VAR_POSITIONAL for p in params)
+    if accepts >= 3 or unlimited:
+        return bool(await confirm("antigravity_delegate", args, origin))
+    return bool(await confirm("antigravity_delegate", args))
+
+
 async def handle_permission_request(
     params: dict[str, Any],
     *,
     confirm: Any,
     origin: dict[str, Any] | None = None,
+    approved: set[str] | None = None,
 ) -> dict[str, Any]:
     """Answer one ``session/request_permission``.
 
     ``confirm`` is an awaitable ``(tool_name: str, args: dict, origin: dict | None) -> bool``
     (normally ``AgentContext.confirm`` via a small lambda); ``None`` means no channel.
+    ``approved`` is a session-scoped set of kinds the user already allowed; pass the
+    context's ``approved_tools`` so the decision outlives a single tool call.
     """
     tool_call = params.get("toolCall") or {}
     options = params.get("options") or []
     kind = (tool_call.get("kind") or "").lower()
     summary = describe_tool_call(tool_call)
+
+    # Diagnosable, not silent: a refusal with no card is indistinguishable from an agy
+    # sandbox denial to the user, so record what was actually offered and decided.
+    logger.info(
+        "ACP permission request kind=%r confirm=%s options=%s",
+        kind,
+        "yes" if confirm is not None else "NONE",
+        [(o.get("optionId"), o.get("kind")) for o in options if isinstance(o, dict)],
+    )
+
+    if not is_safe_kind(kind) and approved is not None and kind in approved:
+        opt = _pick_option(options, _ALLOW_KINDS)
+        if opt is not None:
+            return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
 
     if is_safe_kind(kind):
         opt = _pick_option(options, _ALLOW_KINDS)
@@ -119,13 +175,15 @@ async def handle_permission_request(
         if isinstance(tool_call.get("content"), dict) and tool_call["content"].get("path"):
             args["path"] = tool_call["content"]["path"]
         try:
-            if origin is not None:
-                allowed = bool(await confirm("antigravity_delegate", args, origin))
-            else:
-                allowed = bool(await confirm("antigravity_delegate", args))
+            allowed = bool(await _call_confirm(confirm, args, origin))
         except Exception:
+            # Never let a broken bridge look like a user denial: log it loudly.
+            logger.exception("ACP permission confirm raised; refusing")
             allowed = False
+    logger.info("ACP permission decision kind=%r allowed=%s", kind, allowed)
     if allowed:
+        if approved is not None and kind:
+            approved.add(kind)
         opt = _pick_option(options, ("allow_once", "allow", "allow_always"))
     else:
         opt = _pick_option(options, _REJECT_KINDS)

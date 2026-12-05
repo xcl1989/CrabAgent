@@ -18,6 +18,8 @@ interface Props {
   disabled?: boolean;
   className?: string;
   dropdownUpward?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 export default function ModelSelector({
@@ -28,9 +30,13 @@ export default function ModelSelector({
   disabled,
   className,
   dropdownUpward = true,
+  open: controlledOpen,
+  onOpenChange,
 }: Props) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = controlledOpen ?? localOpen;
+  const setOpen = onOpenChange ?? setLocalOpen;
   const resolvedProvider = selectedProvider ?? providerModels.find((item) =>
     item.models.some((model) => model.id === selectedModel),
   )?.provider.name ?? null;
@@ -74,7 +80,7 @@ export default function ModelSelector({
     };
     document.addEventListener("mousedown", handleClick);
     return () => document.removeEventListener("mousedown", handleClick);
-  }, [open]);
+  }, [open, setOpen]);
 
   // Close on Escape / clear search
   useEffect(() => {
@@ -90,7 +96,7 @@ export default function ModelSelector({
     };
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
-  }, [open, searchQuery]);
+  }, [open, searchQuery, setOpen]);
 
   // Auto-focus search on open
   useEffect(() => {
@@ -121,7 +127,7 @@ export default function ModelSelector({
       onChange(modelId, providerName);
       setOpen(false);
     },
-    [onChange]
+    [onChange, setOpen]
   );
 
   const selectedLabel = (() => {
@@ -165,7 +171,7 @@ export default function ModelSelector({
         if (item) handleSelect(item.id, item.provider);
       }
     },
-    [open, filteredFlat, highlighted, handleSelect]
+    [open, filteredFlat, highlighted, handleSelect, setOpen]
   );
 
   if (providerModels.length === 0) {
@@ -188,7 +194,7 @@ export default function ModelSelector({
       <button
         onClick={() => {
           if (!disabled) {
-            setOpen((v) => !v);
+            setOpen(!open);
             highlightSource.current = "keyboard";
             const key = resolvedProvider
               ? `${resolvedProvider}/${selectedModel}`
@@ -196,6 +202,7 @@ export default function ModelSelector({
             setHighlighted(key);
           }
         }}
+        aria-expanded={open}
         onKeyDown={handleKeyDown}
         disabled={disabled}
         className={cn(

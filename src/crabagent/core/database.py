@@ -479,6 +479,7 @@ class AgentProfile(Base):
     # ({"command": "agy", "args": [...], "default_model": "...", "thinking_level": "..."}).
     runtime: Mapped[str] = mapped_column(String(20), default="llm")
     runtime_config: Mapped[str] = mapped_column(Text, default="")
+    acp_check: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -1240,6 +1241,7 @@ async def init_db() -> None:
         await ensure_column(conn, "agent_profiles", "tool_permissions", "TEXT DEFAULT '{}'")
         await ensure_column(conn, "agent_profiles", "runtime", "VARCHAR(20) DEFAULT 'llm'")
         await ensure_column(conn, "agent_profiles", "runtime_config", "TEXT DEFAULT ''")
+        await ensure_column(conn, "agent_profiles", "acp_check", "TEXT DEFAULT ''")
 
         await ensure_column(conn, "pet_packages", "config_json", "TEXT DEFAULT '{}'")
 
@@ -1550,24 +1552,12 @@ ANTIGRAVITY_AGENT_NAME = "antigravity"
 
 
 async def _ensure_antigravity_agent(db, _json) -> None:
-    """Seed the ACP-backed external agent profile once.
-
-    It is a regular ``AgentProfile`` with ``runtime="acp"`` so the main agent selects it
-    through the ordinary ``delegate_task`` path. The profile is created *disabled* when the
-    ``agy`` binary is missing; re-enabling it is a one-click action in the Agents page
-    once Antigravity CLI is installed. Existing rows are never overwritten.
-    """
-
+    """Seed Antigravity disabled and leave previous user settings intact."""
     from sqlalchemy import select
 
     result = await db.execute(select(AgentProfile).where(AgentProfile.name == ANTIGRAVITY_AGENT_NAME))
     if result.scalar_one_or_none():
         return
-    # Same lookup the runtime uses (PATH + Homebrew/local fallbacks): a packaged app
-    # started with a bare PATH must not seed the profile as disabled by mistake.
-    from crabagent.core.acp.manager import find_executable
-
-    available = find_executable("agy") is not None
     db.add(
         AgentProfile(
             user_id=1,
@@ -1585,7 +1575,7 @@ async def _ensure_antigravity_agent(db, _json) -> None:
             ),
             icon="🛰️",
             is_default=False,
-            enabled=available,
+            enabled=False,
             allow_delegation=False,
             model="",
             tool_permissions="{}",

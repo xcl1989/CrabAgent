@@ -486,3 +486,55 @@ async def test_conversation_missing_binary(tmp_path: Path):
     with pytest.raises(ACPConversationError) as exc:
         await run_acp_turn(ctx, bad, "t")
     assert exc.value.code == "acp_binary_missing"
+
+
+async def test_turn_records_what_it_consumed_not_context_occupancy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """``totalTokens`` is agy's context-window occupancy, not the turn's cost.
+
+    A long thread plus a few large files read into context pushed this number past
+    800k for a turn that really spent a few thousand tokens; it was being shown as
+    the turn's usage and written to ``agent_runs.tokens_used``.
+    """
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "done"}]))
+    # Occupancy is huge; the turn's actual work is 100 input + 20 output.
+    monkeypatch.setenv(
+        "FAKE_ACP_USAGE",
+        json.dumps({"inputTokens": 100, "outputTokens": 20, "totalTokens": 815_510, "cachedReadTokens": 0}),
+    )
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    ctx = _Ctx(tmp_path)
+    await run_acp_turn(ctx, _agent_def(), "list the ios directory")
+
+    assert ctx.visible_tokens == 120, "must report the turn's consumption, not occupancy"
+    assert ctx.accumulated_prompt == 100
+    assert ctx.accumulated_completion == 20
+
+    # A usage row is produced for the same persistence pipeline the LLM loop uses.
+    assert len(ctx.usage_records) == 1
+    record = ctx.usage_records[0]
+    assert record["prompt_tokens"] == 100
+    assert record["cached_tokens"] == 0
+    assert record["completion_tokens"] == 20
+
+    # Labelled so the usage page can group external agents.
+    assert ctx.current_agent == "antigravity"
+    assert ctx.metadata["resolved_provider"] == "antigravity-acp"
+
+
+async def test_cached_input_counts_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """``inputTokens`` excludes the cached part; prompt = uncached + cached."""
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", "[]")
+    monkeypatch.setenv(
+        "FAKE_ACP_USAGE",
+        json.dumps({"inputTokens": 40, "cachedReadTokens": 60, "outputTokens": 10, "totalTokens": 500}),
+    )
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    ctx = _Ctx(tmp_path)
+    await run_acp_turn(ctx, _agent_def(), "hi")
+
+    assert ctx.usage_records[0]["prompt_tokens"] == 100
+    assert ctx.usage_records[0]["cached_tokens"] == 60
+    assert ctx.usage_records[0]["non_cached_tokens"] == 40
+    assert ctx.visible_tokens == 110

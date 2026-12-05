@@ -8,6 +8,33 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.1] — Agent 团队：自有与外部，修复静默的权限拒绝（2026-12-05）
+
+### 修复
+
+- **Antigravity 的命令被拒绝，且不弹审批卡。** `AgentContext.confirm()` 的签名是 `(tool_name, args)`，origin 由它自己从 metadata 读取；而权限桥只要存在 origin 就多传一个位置参数，每次请求都抛 `TypeError`——异常被吞成了"拒绝"。用户看到 "permission check failed"、整轮终止，卡片从未渲染。现在桥按确认通道真实的参数个数调用，桥内部出错也会记录日志，而不是伪装成用户拒绝。
+- **`--sandbox` 对已安装的用户从未生效。** 预置 agent 的启动参数读的是数据库里存的配置，所以升级新增的 `--sandbox` 对已有 `antigravity` 行（用旧 argv 种入）毫无作用。现在预置 agent 的参数由代码持有；指向其他程序的配置保留自身参数，测试仍可替换为替身。
+- **显示的 token 数是上下文占用，不是消耗。** agy 的 `totalTokens` 是上下文窗口的占用（累积的对话历史 + 读过的每个文件），它被当成"本轮用量"显示并写进 `agent_runs.tokens_used`，让实际只花几千的一轮显示成 815,510。对话与委派两条路径现在都上报 `inputTokens + outputTokens`（缓存部分只计一次）。
+- **外部 agent 在用量统计里缺失。** ACP 路径从不写 `token_usage`，所以聊天统计条空白、用量页面没有外部 agent 的记录。现在每个 ACP 轮次都会通过与 LLM 循环相同的管道生成用量记录，带 `agent_name` 和 `provider="antigravity-acp"` 标识。
+- 选中外部 agent 后不再显示内部 agent 的模型：两套选择器按运行时分别保存状态，过期的供应商模型绝不会发给 ACP agent。Agent / 模型 / 思考强度三个下拉改为互斥，额度重置时间不再显示成字面的 `{time}`。
+- 审批卡不再倾倒原始 payload。改为在代码块里显示命令（去掉桥重复的工具名），长命令可折叠，`tool_call_id` 等内部字段收进「详情」。
+
+### 新增
+
+- **Agent 团队分为自有与外部两类。** Agents 页面分组展示，外部 agent 的可用性为 `disabled` / `missing_binary` / `unchecked` / `ready` / `auth_required` / `check_failed` 之一。只有 `ready` 的 agent 才出现在聊天选择器、委派名单和团队提示里；未验证的 agent 不会被探测，也不会启动进程。
+- **显式连接检查**（`POST /agents/{name}/acp/check`）。它在空目录里短暂启动 agent 自己的程序——不发 prompt、不调 `authenticate`、不触碰凭据——并把结果绑定到启动指纹（解析后的路径、argv、文件身份、env）。改动命令、env 或会话模式，替换程序文件，或禁用 agent，都会让检查失效。已有登录态会被复用，升级不会要求重新登录。
+- **自定义外部 agent**（仅主机管理员）：绝对可执行路径加逐项参数，不经 shell。注册后的配置默认关闭且未验证，直到检查通过。
+- **会话模式**（每个外部 agent 可设 `default` / `accept-edits` / `auto`），在 Agents 页面选择。它是配置项而非每次调用的覆盖，因为它决定 agent 无需询问即可执行多少操作。预置 agent 现在带 `--sandbox` 启动，命令在 agy 的终端沙箱内运行；离开沙箱的操作仍会回到审批卡。
+- 批准按操作类型在会话内记住，与内置 `bash` 工具"问一次、之后信任 `approved_tools`"一致。拒绝从不记住。
+
+### 变更
+
+- `AgentProfile` 新增 `acp_check`（经 `ensure_column`）；`GET /api/agents` 返回 `availability`、`is_preset` 和 `launch` 块（解析后的 argv、指纹、检查状态——env 值绝不回传）。
+- 全新安装时，内置的 `antigravity` 配置以**禁用**状态种入。已有行保留启用开关和登录态。
+- 后台委派无条件拒绝外部 agent：没有人可能在场批准一条 shell 命令。
+
+---
+
 ## [0.20.0] — Antigravity 对话模式（ACP）（2026-12-04）
 
 ### 新增

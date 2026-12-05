@@ -57,6 +57,7 @@ import { ResultCompare } from "../components/ResultCompare";
 import WorkspaceSwitcher from "../components/WorkspaceSwitcher";
 import ModelSelector from "../components/ModelSelector";
 import AcpModelPicker from "../components/AcpModelPicker";
+import { resolveAcpModel } from "../lib/acpModel";
 import { Modal, Button } from "../components/ui";
 import { useChatState } from "../hooks/useChatState";
 import { useAgentRunBoard } from "../hooks/useAgentRunBoard";
@@ -115,20 +116,33 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
   const [agentProfiles, setAgentProfiles] = useState<AgentProfileType[]>([]);
   const acpAgent = agentProfiles.find((a) => a.name === selectedAgent && a.runtime === "acp") ?? null;
-  const [acpCatalogue, setAcpCatalogue] = useState<AcpModelCatalogue | null>(null);
-  // ACP agents expose their own thinking levels (low/medium/high/xhigh) and ignore the
-  // provider-based reasoning options, which are keyed on litellm model metadata.
-  const effortOptions = acpAgent
+  const isAcp = selectedAgent === "antigravity" || acpAgent !== null;
+  const [acpResult, setAcpResult] = useState<{ agent: string; catalogue: AcpModelCatalogue } | null>(null);
+  const [acpChoices, setAcpChoices] = useState<Record<string, { model?: string; effort?: string }>>({});
+  const acpCatalogue = acpResult?.agent === selectedAgent ? acpResult.catalogue : null;
+  const acpChoice = acpChoices[selectedAgent];
+  const acpModel = resolveAcpModel(acpCatalogue, acpChoice?.model);
+  const promptModel = isAcp ? acpModel : selectedModel;
+  const promptProvider = isAcp ? undefined : selectedProvider ?? undefined;
+  const effortOptions = isAcp
     ? acpCatalogue?.thinking_levels ?? []
     : reasoningOptions(providerModels, providers, selectedProvider, selectedModel);
-  const activeEffort = effectiveEffort(reasoningEffort, effortOptions);
+  const activeEffort = isAcp
+    ? [acpChoice?.effort, acpCatalogue?.default_thinking_level].find((v) => v && effortOptions.includes(v)) ?? ""
+    : effectiveEffort(reasoningEffort, effortOptions);
 
+  // When an external (ACP) agent is selected it owns the whole turn, so the header's
+  // model + effort pickers must offer *its* models rather than the litellm providers'.
+  const [openMenu, setOpenMenu] = useState<"agent" | "model" | "effort" | null>(null);
+  const agentOpen = openMenu === "agent";
+  const effortOpen = openMenu === "effort";
+  const setModelOpen = useCallback((open: boolean) => {
+    setOpenMenu((current) => open ? "model" : current === "model" ? null : current);
+  }, []);
   const onAutoLoadSession = useCallback((session: Session) => {
-    if (session.model) setSelectedModel(session.model);
-    if (session.provider) setSelectedProvider(session.provider);
+    setSelectedAgent(session.agent || "default");
     if (session.workspace) setWorkspace(session.workspace);
-    if (session.agent) setSelectedAgent(session.agent);
-  }, [setSelectedModel]);
+  }, []);
 
   // ── Document panel state (must be before useChatState) ─────────
   const [docState, setDocState] = useState<DocState | null>(null);
@@ -341,6 +355,20 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     requestMessageImages,
   } = useChatState(wrappedOnEvent, workspace, onAutoLoadSession);
 
+  // Restore saved model state only after the session's runtime is known.
+  useEffect(() => {
+    if (!activeSession) return;
+    const name = activeSession.agent || "default";
+    const profile = agentProfiles.find((agent) => agent.name === name);
+    if (name === "antigravity" || profile?.runtime === "acp") {
+      setAcpChoices((prev) => ({ ...prev, [name]: { model: activeSession.model || undefined } }));
+    } else if (name === "default" || profile) {
+      if (activeSession.model) setSelectedModel(activeSession.model);
+      setSelectedProvider(activeSession.provider || null);
+    }
+    setOpenMenu(null);
+  }, [activeSession?.session_id, agentProfiles, setSelectedModel]);
+
   // External open request (desktop pet click, notification deep link): jump to
   // the session's own workspace first, then select it. The workspace-load
   // effect in useChatState picks up the pending target recorded by
@@ -353,9 +381,9 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         setWorkspace(s.workspace);
         return;
       }
-      void selectSessionById(sessionId, selectedModel, models).then(setSelectedModel);
+      void selectSessionById(sessionId, selectedModel, models);
     },
-    [prepareOpenSession, workspace, selectSessionById, selectedModel, models, setSelectedModel],
+    [prepareOpenSession, workspace, selectSessionById, selectedModel, models],
   );
 
   useEffect(() => {
@@ -472,8 +500,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         item.models.some((model) => model.id === selectedModel),
       )?.provider.name;
       const execution = {
-        execution_model: selectedModel,
-        execution_provider: provider ?? "",
+        execution_model: promptModel,
+        execution_provider: isAcp ? "" : provider ?? "",
         execution_agent: selectedAgent,
         reasoning_effort: activeEffort,
       };
@@ -503,6 +531,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     providerModels,
     selectedAgent,
     activeEffort,
+    isAcp,
+    promptModel,
   ]);
 
   const setGoalStatus = useCallback(async (status: "active" | "paused") => {
@@ -558,21 +588,24 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
   const handleEffortChange = useCallback(
     (effort: string) => {
-      setReasoningEffort(effort);
+      if (isAcp) {
+        setAcpChoices((prev) => ({ ...prev, [selectedAgent]: { ...prev[selectedAgent], effort } }));
+      } else {
+        setReasoningEffort(effort);
+      }
       void syncGoalExecution({ reasoning_effort: effort });
     },
-    [syncGoalExecution],
+    [syncGoalExecution, isAcp, selectedAgent],
   );
 
   // ACP agents: the model is a bare id from the agent's own catalogue, not a litellm
   // provider model, so there is no provider to pair with it.
   const handleAcpModelChange = useCallback(
     (modelId: string) => {
-      setSelectedModel(modelId);
-      setSelectedProvider(null);
+      setAcpChoices((prev) => ({ ...prev, [selectedAgent]: { ...prev[selectedAgent], model: modelId } }));
       void syncGoalExecution({ execution_model: modelId, execution_provider: "" });
     },
-    [setSelectedModel, setSelectedProvider, syncGoalExecution],
+    [selectedAgent, syncGoalExecution],
   );
 
   const [showProviders, setShowProviders] = useState(false);
@@ -607,10 +640,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const [showWorkFiles, setShowWorkFiles] = useState(false);
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [pendingFiles, setPendingFiles] = useState<{ name: string; path: string; size: number }[]>([]);
-  // When an external (ACP) agent is selected it owns the whole turn, so the header's
-  // model + effort pickers must offer *its* models rather than the litellm providers'.
-  const [agentOpen, setAgentOpen] = useState(false);
-  const [effortOpen, setEffortOpen] = useState(false);
   // 工作模式侧栏与主聊天区各渲染一份 Agent/Effort 工具栏，分别持有锚点 ref；
   // FloatingMenu 经 portal 渲染到 body，portal 菜单 ref 用于外点关闭判断。
   const sidebarAgentRef = useRef<HTMLDivElement>(null);
@@ -631,32 +660,32 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     listAgentProfiles().then(setAgentProfiles).catch(() => {});
   }, []);
 
+  // The server caches `agy usage` for a minute, so poll on the same cadence while an
+  // external agent is selected — otherwise the quota shown goes stale for the whole
+  // session until the user re-selects the agent.
   useEffect(() => {
-    if (!acpAgent) {
-      setAcpCatalogue(null);
-      return;
-    }
+    if (!isAcp) return;
     let cancelled = false;
-    getAcpModelCatalogue(acpAgent.name)
-      .then((c) => {
-        if (cancelled) return;
-        setAcpCatalogue(c);
-        // Default the pickers to the profile's defaults on first selection so the user
-        // sees what will actually run, not whatever litellm model was selected before.
-        if (c.available) {
-          const defModel = c.default_model || "";
-          if (defModel) setSelectedModel(defModel);
-          if (c.default_thinking_level) setReasoningEffort(c.default_thinking_level);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setAcpCatalogue({ available: false, models: [], thinking_levels: [], default_model: "", default_thinking_level: "", usage: null });
-      });
+
+    const load = () =>
+      getAcpModelCatalogue(selectedAgent)
+        .then((catalogue) => {
+          if (!cancelled) setAcpResult({ agent: selectedAgent, catalogue });
+        })
+        .catch(() => {
+          if (!cancelled) setAcpResult({ agent: selectedAgent, catalogue: { available: false, models: [], thinking_levels: [], default_model: "", default_thinking_level: "", usage: null } });
+        });
+
+    load();
+    const timer = window.setInterval(load, 60_000);
+    const onFocus = () => load();
+    window.addEventListener("focus", onFocus);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [acpAgent?.name]);
+  }, [isAcp, selectedAgent]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -694,12 +723,12 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       const inAgent = [sidebarAgentRef.current, mainAgentRef.current, agentMenuRef.current]
         .some((el) => el?.contains(target));
       if (agentOpen && !inAgent) {
-        setAgentOpen(false);
+        setOpenMenu(null);
       }
       const inEffort = [sidebarEffortRef.current, mainEffortRef.current, effortMenuRef.current]
         .some((el) => el?.contains(target));
       if (effortOpen && !inEffort) {
-        setEffortOpen(false);
+        setOpenMenu(null);
       }
     };
     document.addEventListener("mousedown", handler);
@@ -709,8 +738,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setAgentOpen(false);
-        setEffortOpen(false);
+        setOpenMenu(null);
       }
     };
     window.addEventListener("keydown", handler);
@@ -719,24 +747,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
   const onSelectSession = useCallback(
     async (session: Session) => {
-      const model = await selectSession(session, selectedModel, models);
-      setSelectedModel(model);
-      if (session.agent) {
-        setSelectedAgent(session.agent);
-      }
-      if (session.provider) {
-        setSelectedProvider(session.provider);
-      } else if (model && providerModels.length > 0) {
-        for (const pm of providerModels) {
-          if (pm.models.some((m) => m.id === model)) {
-            setSelectedProvider(pm.provider.name);
-            break;
-          }
-        }
-      }
+      await selectSession(session, selectedModel, models);
       clearAgentRunBoard();
     },
-    [selectSession, selectedModel, models, setSelectedModel, providerModels, clearAgentRunBoard],
+    [selectSession, selectedModel, models, clearAgentRunBoard],
   );
 
   const onNewSession = useCallback(async () => {
@@ -760,10 +774,9 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
   const onSelectSessionById = useCallback(
     async (sessionId: string) => {
-      const model = await selectSessionById(sessionId, selectedModel, models);
-      setSelectedModel(model);
+      await selectSessionById(sessionId, selectedModel, models);
     },
-    [selectSessionById, selectedModel, models, setSelectedModel],
+    [selectSessionById, selectedModel, models],
   );
 
   // ── Session menu: rename / pin / archive ─────────────────────
@@ -928,11 +941,11 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       await sessionsApi.sendPrompt(
         activeSession.session_id,
         text || "Please analyze this image",
-        selectedModel,
+        promptModel,
         images.length > 0 ? images : undefined,
         selectedAgent,
         activeEffort,
-        selectedProvider ?? undefined,
+        promptProvider,
         currentDocPath || undefined,
         mode === "work" ? workspaceType : undefined,
         mode === "work" && workspaceType !== "browser",
@@ -1051,7 +1064,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       } else {
         promptText = `[delegate_parallel] tasks=${JSON.stringify(tasks)}`;
       }
-      await sessionsApi.sendPrompt(activeSession.session_id, promptText, selectedModel, undefined, undefined, undefined, selectedProvider ?? undefined);
+      await sessionsApi.sendPrompt(activeSession.session_id, promptText, promptModel, undefined, selectedAgent, activeEffort, promptProvider);
     } catch {
       setSending(false);
     }
@@ -1100,7 +1113,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       ]);
       setSending(true);
       try {
-        const result = await sessionsApi.sendPrompt(targetSid, promptText, selectedModel, undefined, undefined, undefined, selectedProvider ?? undefined);
+        const result = await sessionsApi.sendPrompt(targetSid, promptText, activeSession ? promptModel : selectedModel, undefined, activeSession ? selectedAgent : "default", activeSession ? activeEffort : undefined, activeSession ? promptProvider : selectedProvider ?? undefined);
         // Adopt the persisted id so memory receipts (keyed by anchor id) can
         // locate this turn, and the end-of-run DB refresh keeps the same key.
         if (result?.user_message_id) {
@@ -1111,7 +1124,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         setSending(false);
       }
     },
-    [activeSession, selectedModel, models, selectedProvider, newSession, setMessages, setSending, setSelectedModel, quickActionPrompts],
+    [activeSession, selectedModel, models, selectedProvider, newSession, setMessages, setSending, setSelectedModel, quickActionPrompts, promptModel, promptProvider, selectedAgent, activeEffort],
   );
 
   const handleNotificationAction = useCallback(
@@ -1158,15 +1171,15 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", content: text }]);
       setSending(true);
       sessionsApi.sendPrompt(
-        activeSession.session_id, text, selectedModel, undefined, selectedAgent,
-        activeEffort, selectedProvider ?? undefined,
+        activeSession.session_id, text, promptModel, undefined, selectedAgent,
+        activeEffort, promptProvider,
         currentDocPath || undefined,
         mode === "work" ? workspaceType : undefined,
         mode === "work",
       )
         .catch(() => setSending(false));
     }
-  }, [activeSession, selectedModel, selectedAgent, activeEffort, selectedProvider, currentDocPath, mode, workspaceType, sending, setMessages, setSending]);
+  }, [activeSession, promptModel, selectedAgent, activeEffort, promptProvider, currentDocPath, mode, workspaceType, sending, setMessages, setSending]);
 
   const completedTasks = agentRunBoardRuns.filter((t) => t.status === "done");
 
@@ -1302,7 +1315,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                             Agent
                           </span>
                           <button
-                            onClick={() => setAgentOpen((v) => !v)}
+                            aria-expanded={agentOpen}
+                            onClick={() => setOpenMenu((v) => v === "agent" ? null : "agent")}
                             className="flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
                           >
                             <span className="truncate max-w-[80px]">
@@ -1331,7 +1345,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                                     key={a.name}
                                     onClick={async () => {
                                       setSelectedAgent(a.name);
-                                      setAgentOpen(false);
+                                      setOpenMenu(null);
                                       if (activeSession) {
                                         try { await sessionsApi.switchAgent(activeSession.session_id, a.name); } catch {}
                                       }
@@ -1351,8 +1365,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                           )}
                         </div>
                       )}
-                      {acpAgent ? (
-                        <AcpModelPicker catalogue={acpCatalogue} value={selectedModel} onChange={handleAcpModelChange} label={t("chatPage.model")} />
+                      {isAcp ? (
+                        <AcpModelPicker catalogue={acpCatalogue} value={acpModel} open={openMenu === "model"} onOpenChange={setModelOpen} onChange={handleAcpModelChange} label={t("chatPage.model")} />
                       ) : modelsLoading ? (
                         <div className="flex items-center gap-1.5">
                           <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
@@ -1368,6 +1382,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                             selectedModel={selectedModel}
                             selectedProvider={selectedProvider}
                             onChange={handleModelChange}
+                            open={openMenu === "model"}
+                            onOpenChange={setModelOpen}
                             disabled={modelsLoading}
                           />
                         </div>
@@ -1400,7 +1416,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                         </span>
                         <button
                           disabled={!effortOptions.length}
-                          onClick={() => setEffortOpen((v) => !v)}
+                          aria-expanded={effortOpen}
+                          onClick={() => setOpenMenu((v) => v === "effort" ? null : "effort")}
                           className="flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
                         >
                           <span>{activeEffort ? t(`chatPage.reasoning${activeEffort.charAt(0).toUpperCase() + activeEffort.slice(1)}`, { defaultValue: activeEffort }) : t("chatPage.reasoningUnavailable")}</span>
@@ -1423,7 +1440,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                                   key={effort}
                                   onClick={() => {
                                     handleEffortChange(effort);
-                                    setEffortOpen(false);
+                                    setOpenMenu(null);
                                   }}
                                   className={cn(
                                     "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left transition-colors",
@@ -1603,7 +1620,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     onPrompt={(text) => {
                       setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", content: text }]);
                       setSending(true);
-                      sessionsApi.sendPrompt(activeSession.session_id, text, selectedModel, undefined, selectedAgent, activeEffort, selectedProvider ?? undefined, currentDocPath || undefined)
+                      sessionsApi.sendPrompt(activeSession.session_id, text, promptModel, undefined, selectedAgent, activeEffort, promptProvider, currentDocPath || undefined)
                         .catch(() => setSending(false));
                     }}
                   />
@@ -1835,7 +1852,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                       Agent
                     </span>
                     <button
-                      onClick={() => setAgentOpen((v) => !v)}
+                      aria-expanded={agentOpen}
+                      onClick={() => setOpenMenu((v) => v === "agent" ? null : "agent")}
                       className="flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
                     >
                       <span className="truncate max-w-[100px]">
@@ -1864,7 +1882,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                               key={a.name}
                               onClick={async () => {
                                 setSelectedAgent(a.name);
-                                setAgentOpen(false);
+                                setOpenMenu(null);
                                 if (activeSession) {
                                   try { await sessionsApi.switchAgent(activeSession.session_id, a.name); } catch {}
                                 }
@@ -1884,8 +1902,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     )}
                   </div>
                 )}
-                {acpAgent ? (
-                  <AcpModelPicker catalogue={acpCatalogue} value={selectedModel} onChange={handleAcpModelChange} label={t("chatPage.model")} />
+                {isAcp ? (
+                  <AcpModelPicker catalogue={acpCatalogue} value={acpModel} open={openMenu === "model"} onOpenChange={setModelOpen} onChange={handleAcpModelChange} label={t("chatPage.model")} />
                 ) : modelsLoading ? (
                   <div className="flex items-center gap-1.5">
                     <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
@@ -1901,6 +1919,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                       selectedModel={selectedModel}
                       selectedProvider={selectedProvider}
                       onChange={handleModelChange}
+                      open={openMenu === "model"}
+                      onOpenChange={setModelOpen}
                       disabled={modelsLoading}
                     />
                   </div>
@@ -1933,7 +1953,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                   </span>
                   <button
                     disabled={!effortOptions.length}
-                          onClick={() => setEffortOpen((v) => !v)}
+                    aria-expanded={effortOpen}
+                    onClick={() => setOpenMenu((v) => v === "effort" ? null : "effort")}
                     className="flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
                   >
                     <span>{activeEffort ? t(`chatPage.reasoning${activeEffort.charAt(0).toUpperCase() + activeEffort.slice(1)}`, { defaultValue: activeEffort }) : t("chatPage.reasoningUnavailable")}</span>
@@ -1956,7 +1977,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                             key={effort}
                             onClick={() => {
                               handleEffortChange(effort);
-                              setEffortOpen(false);
+                              setOpenMenu(null);
                             }}
                             className={cn(
                               "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left transition-colors",

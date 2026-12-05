@@ -178,6 +178,8 @@ class _FakeContext:
         self.spans: list[dict] = []
         self._span_counter = 0
         self.current_agent = "default"
+        self.approved_tools: set[str] = set()
+        self.usage_records: list[dict] = []
 
     async def confirm(self, tool_name, args, *extra):
         self.confirmed.append(args)
@@ -237,10 +239,12 @@ async def test_run_acp_sub_agent_streams_and_returns(tmp_path: Path, monkeypatch
     tool_res = next(e.data for e in ctx.event_bus.events if e.type.value == "sub_agent_tool_result")
     assert tool_res["status"] == "completed" and "file body" in tool_res["result"]
     end = ctx.event_bus.events[-1].data
-    assert end["runtime"] == "acp" and end["tokens"] == 321 and end["result"] == "All done."
+    # 120 = the final usage breakdown (100 input + 20 output). The streamed
+    # usage_update value (321) is context occupancy and is no longer reported as cost.
+    assert end["runtime"] == "acp" and end["tokens"] == 120 and end["result"] == "All done."
 
     # Model + mode go through session/set_config_option with server-listed values.
-    # Mode must be pinned to "default" so permission requests keep reaching the user.
+    # No session_mode configured → "default", the mode that asks the most.
     sent = await _sent({"FAKE_ACP_LOG": str(tmp_path / "log")})
     set_cfg = {
         m["params"]["configId"]: m["params"]["value"] for m in sent if m.get("method") == "session/set_config_option"
@@ -311,6 +315,30 @@ async def test_run_acp_sub_agent_missing_binary_raises(tmp_path: Path):
         )
 
 
+async def test_session_mode_comes_from_profile_not_per_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The profile's session_mode is what gets sent; a per-call option cannot switch it."""
+    from crabagent.core.acp import manager as mgr
+    from crabagent.core.acp.manager import DEFAULT_ARGS, merge_options
+
+    assert "--sandbox" in DEFAULT_ARGS, "commands must run inside agy's terminal sandbox"
+
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "ok"}]))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _FakeContext(tmp_path)
+    agent_def = _agent_def(session_mode="accept-edits")
+    await mgr.run_acp_sub_agent(
+        "antigravity", "t", ctx, agent_def, sub_id="s", session_id="", options={"session_mode": "auto"}
+    )
+    sent = await _sent({"FAKE_ACP_LOG": str(tmp_path / "log")})
+    cfgs = [
+        (m["params"]["configId"], m["params"]["value"]) for m in sent if m.get("method") == "session/set_config_option"
+    ]
+    assert ("mode", "accept-edits") in cfgs
+    assert ("mode", "auto") not in cfgs
+    # merge_options only honours model / thinking level, so the mode can't be smuggled in.
+    assert "session_mode" not in merge_options({}, {"session_mode": "auto", "model": "gemini-a"})
+
+
 async def test_spawn_sub_agent_dispatches_acp_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """spawn_sub_agent routes runtime=acp profiles to the ACP branch."""
     from crabagent.core.agent import agents as agents_mod
@@ -321,9 +349,7 @@ async def test_spawn_sub_agent_dispatches_acp_runtime(tmp_path: Path, monkeypatc
         called["args"] = (agent_name, task, agent_def["runtime"], kw)
         return "acp says hi"
 
-    monkeypatch.setattr(
-        agents_mod, "get_agent", lambda name: _coro({"name": name, "display_name": "AG", "runtime": "acp"})
-    )
+    monkeypatch.setattr(agents_mod, "get_agent", lambda name: _coro(_ready_acp_profile(name)))
     from crabagent.core.acp import manager as mgr
 
     monkeypatch.setattr(mgr, "run_acp_sub_agent", fake_run)
@@ -339,9 +365,7 @@ async def test_spawn_sub_agent_refuses_background_for_acp(tmp_path: Path, monkey
     async def fake_run(*a, **k):
         raise AssertionError("must not run")
 
-    monkeypatch.setattr(
-        agents_mod, "get_agent", lambda name: _coro({"name": name, "display_name": "AG", "runtime": "acp"})
-    )
+    monkeypatch.setattr(agents_mod, "get_agent", lambda name: _coro(_ready_acp_profile(name)))
     from crabagent.core.acp import manager as mgr
 
     monkeypatch.setattr(mgr, "run_acp_sub_agent", fake_run)
@@ -352,6 +376,23 @@ async def test_spawn_sub_agent_refuses_background_for_acp(tmp_path: Path, monkey
 
 async def _coro(value):
     return value
+
+
+def _ready_acp_profile(name: str) -> dict:
+    """A profile whose recorded check matches its launch identity (i.e. runnable)."""
+    from crabagent.core.acp.setup import launch_identity
+
+    config = {"command": sys.executable, "args": [FAKE_AGENT]}
+    identity = launch_identity(name, config)
+    assert identity is not None, "test fake agent must resolve to a real executable"
+    return {
+        "name": name,
+        "display_name": "AG",
+        "runtime": "acp",
+        "enabled": True,
+        "acp_check": f"ready:{identity[1]}",
+        "runtime_config": json.dumps(config),
+    }
 
 
 def test_unwrap_update_handles_both_shapes():
@@ -528,3 +569,80 @@ def test_find_executable_falls_back_to_known_bin_dirs(tmp_path: Path, monkeypatc
     assert mgr.find_executable("definitely-not-here") is None
     assert mgr.resolve_command({"command": "/nope/agy"}) is None
     assert mgr.find_executable(str(agy)) == str(agy)
+
+
+async def test_permission_bridge_honours_confirm_arity():
+    """A bound ``AgentContext.confirm`` takes no origin; passing one raised TypeError.
+
+    That exception was swallowed into a denial, so the user saw no approval card while
+    the agent was refused — the exact failure seen with Antigravity in chat mode.
+    """
+    from crabagent.core.agent.context import AgentContext
+
+    params = {
+        "toolCall": {
+            "toolCallId": "tc",
+            "kind": "execute",
+            "title": "find",
+            "rawInput": {"CommandLine": "find ios | sort"},
+        },
+        "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}],
+    }
+
+    # 1) Chat mode: bound method (2 positional) with an origin supplied by the bridge.
+    ctx = AgentContext(workspace=Path("."))
+    asked: list[tuple] = []
+
+    async def cb(tool_name, args, origin=None):
+        asked.append(origin)
+        return True
+
+    ctx.confirm_callback = cb
+    decision = await perm_mod.handle_permission_request(
+        params, confirm=ctx.confirm, origin={"agent_name": "antigravity"}, approved=set()
+    )
+    assert decision["outcome"]["optionId"] == "allow"
+    assert asked == [None]  # AgentContext.confirm passes no origin; it reads its own metadata
+
+    # 2) Sub-agent mode: a 3-arg lambda does receive the origin.
+    origins: list = []
+
+    async def three(tool_name, args, origin=None):
+        origins.append(origin)
+        return True
+
+    decision = await perm_mod.handle_permission_request(
+        params, confirm=three, origin={"agent_name": "x"}, approved=set()
+    )
+    assert decision["outcome"]["optionId"] == "allow" and origins == [{"agent_name": "x"}]
+
+    # 3) A strict 2-arg callable is still called with two arguments.
+    async def strict(tool_name, args):
+        return True
+
+    decision = await perm_mod.handle_permission_request(params, confirm=strict, approved=set())
+    assert decision["outcome"]["optionId"] == "allow"
+
+
+async def test_sub_agent_usage_is_cost_not_context_occupancy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A delegated ACP call reports what it consumed, not agy's context occupancy."""
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "ok"}]))
+    monkeypatch.setenv(
+        "FAKE_ACP_USAGE",
+        json.dumps({"inputTokens": 300, "outputTokens": 50, "totalTokens": 700_000}),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    from crabagent.core.acp.manager import run_acp_sub_agent
+
+    ctx = _FakeContext(tmp_path)
+    await run_acp_sub_agent("antigravity", "t", ctx, _agent_def(), sub_id="s", session_id="")
+
+    end = next(e.data for e in ctx.event_bus.events if e.type.value == "sub_agent_end")
+    assert end["tokens"] == 350, "turn cost, not the 700k occupancy"
+
+    # The parent's usage pipeline receives the row, so the usage page can show it.
+    assert len(ctx.usage_records) == 1
+    record = ctx.usage_records[0]
+    assert record["prompt_tokens"] == 300
+    assert record["completion_tokens"] == 50
+    assert record["non_cached_tokens"] == 300

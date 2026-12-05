@@ -52,7 +52,16 @@ def find_executable(command: str) -> str | None:
     return None
 
 
-DEFAULT_ARGS = ("acp", "--stdio", "--process-per-session")
+# ``--sandbox`` keeps the agent's shell commands inside its terminal sandbox. Without it
+# every command counts as "unsandboxed", and in ``default`` mode agy then refuses
+# suspicious-looking ones outright instead of asking — read-only pipes such as
+# ``find … | sort`` were being rejected with no permission card at all.
+DEFAULT_ARGS = ("acp", "--stdio", "--process-per-session", "--sandbox")
+# agy session modes offered over ACP. ``default`` asks the most; ``accept-edits`` and
+# ``auto`` auto-approve progressively more (auto also clears sandboxed commands after its
+# own review). Anything leaving the sandbox still comes to the user as a permission card.
+ACP_SESSION_MODES = ("default", "accept-edits", "auto")
+DEFAULT_SESSION_MODE = "default"
 CLIENT_NAME = "crabagent"
 CONNECT_TIMEOUT = 30.0
 SESSION_TIMEOUT = 30.0
@@ -72,12 +81,26 @@ def runtime_config_of(agent_def: dict[str, Any]) -> dict[str, Any]:
     return dict(cfg) if isinstance(cfg, dict) else {}
 
 
-def resolve_command(cfg: dict[str, Any]) -> list[str] | None:
-    """Return argv for the agent server, or ``None`` when the binary is missing."""
-    command = str(cfg.get("command") or DEFAULT_COMMAND)
-    args = cfg.get("args")
-    if not isinstance(args, list) or not args:
-        args = list(DEFAULT_ARGS)
+def resolve_command(cfg: dict[str, Any], agent_name: str | None = None) -> list[str] | None:
+    """Return argv for the agent server, or ``None`` when the binary is missing.
+
+    The bundled Antigravity agent's launch command is owned by the code, not by the
+    stored profile: an upgrade that adds ``--sandbox`` must take effect on existing
+    installs, whose ``runtime_config`` still holds the argv from an older version.
+    Custom agents keep using their user-approved command and args.
+    """
+    from crabagent.core.acp.setup import PRESET_AGENT, launch_fields
+
+    if agent_name == PRESET_AGENT:
+        # Only the *arguments* are owned by the code; the command still comes from the
+        # profile so tests can point the preset at a stand-in binary.
+        fields = launch_fields(agent_name, cfg)
+        command, args = fields["command"], fields["args"]
+    else:
+        command = str(cfg.get("command") or DEFAULT_COMMAND)
+        args = cfg.get("args")
+        if not isinstance(args, list) or not args:
+            args = list(DEFAULT_ARGS)
     extra = cfg.get("extra_args")
     if isinstance(extra, list):
         args = list(args) + [str(a) for a in extra]
@@ -152,9 +175,12 @@ async def _apply_session_options(
 
     ``session/new`` returns ``configOptions`` with ids ``model``, ``thought_level`` and
     ``mode`` (Antigravity 1.5.x). We only send values the server listed, so an unknown
-    model never aborts the turn. The **mode is pinned to ``default``**: that is what makes
-    the agent ask before edits and commands so our permission bridge can route the
-    request to the user. ``accept-edits`` / ``auto`` would silently bypass approval.
+    model never aborts the turn.
+
+    The session mode is the profile's ``session_mode`` (default ``default``) — never a
+    per-call override, since it decides how much the agent does without asking. The user
+    picks it on the Agents page. Commands that leave agy's sandbox still arrive here as
+    ``session/request_permission`` and go to the user regardless of mode.
     """
     if not agy_session_id or not isinstance(sid_resp, dict):
         return
@@ -175,8 +201,9 @@ async def _apply_session_options(
         plan.append(("model", wanted_model))
     if wanted_level and "thought_level" in options and wanted_level in _allowed(options["thought_level"]):
         plan.append(("thought_level", wanted_level))
-    if "mode" in options and "default" in _allowed(options["mode"]):
-        plan.append(("mode", "default"))
+    wanted_mode = str(cfg.get("session_mode") or DEFAULT_SESSION_MODE).strip().lower()
+    if wanted_mode in ACP_SESSION_MODES and "mode" in options and wanted_mode in _allowed(options["mode"]):
+        plan.append(("mode", wanted_mode))
 
     for key, value in plan:
         try:
@@ -189,7 +216,7 @@ async def _apply_session_options(
             logger.debug("ACP set_config_option %s=%s ignored: %s", key, value, exc.message)
 
 
-OPTION_KEYS = frozenset({"model", "thinking_level", "default_model"})
+OPTION_KEYS = frozenset({"model", "thinking_level", "default_model"})  # session_mode is profile-only
 
 
 def merge_options(cfg: dict[str, Any], options: dict[str, Any] | None) -> dict[str, Any]:
@@ -238,7 +265,7 @@ async def run_acp_sub_agent(
     from crabagent.core.event import AgentEvent, EventType
 
     cfg = merge_options(runtime_config_of(agent_def), options)
-    argv = resolve_command(cfg)
+    argv = resolve_command(cfg, agent_name)
     if argv is None:
         raise RuntimeError(
             f"External agent binary not found ('{cfg.get('command') or DEFAULT_COMMAND}'). "
@@ -391,7 +418,11 @@ async def run_acp_sub_agent(
     async def _on_request(method: str, params: dict[str, Any]) -> Any:
         if method == "session/request_permission":
             return await handle_permission_request(
-                params, confirm=_confirm_proxy if parent_context.confirm_callback else None, origin=origin
+                params,
+                confirm=_confirm_proxy if parent_context.confirm_callback else None,
+                origin=origin,
+                # getattr: a context without the field must still get an answer, never hang.
+                approved=getattr(parent_context, "approved_tools", None),
             )
         # Unknown reverse requests (fs/read_text_file etc.): we advertise no such
         # capability, so answer with an empty result rather than stall the turn.
@@ -478,12 +509,36 @@ async def run_acp_sub_agent(
                 final_usage = result.get("usage")
                 if isinstance(final_usage, dict):
                     usage["details"] = final_usage
-                    total = final_usage.get("totalTokens")
-                    if isinstance(total, int) and total > 0:
-                        usage["used"] = total
             await _flush_text("")
         finally:
             await client.close()
+
+        # agy's ``totalTokens`` is context-window occupancy, not the cost of this call.
+        # Record what the call actually consumed, and hand it to the parent's usage
+        # pipeline so external agents appear in the stats bar and the usage page.
+        _detail = usage.get("details") if isinstance(usage.get("details"), dict) else {}
+        _uncached = max(int(_detail.get("inputTokens") or 0), 0)
+        _cached = max(int(_detail.get("cachedReadTokens") or 0), 0)
+        _completion = max(int(_detail.get("outputTokens") or 0), 0)
+        _reasoning = max(int(_detail.get("thoughtTokens") or 0), 0)
+        if _detail:
+            usage["used"] = _uncached + _cached + _completion
+        # else: no final breakdown was sent (older agents) — keep whatever the
+        # streamed usage_update reported rather than inventing a number.
+        if _detail:
+            try:
+                parent_context.usage_records.append(
+                    {
+                        "iteration": 1,
+                        "prompt_tokens": _uncached + _cached,
+                        "cached_tokens": _cached,
+                        "non_cached_tokens": _uncached,
+                        "completion_tokens": _completion,
+                        "reasoning_tokens": _reasoning,
+                    }
+                )
+            except Exception:
+                logger.debug("Could not attach ACP usage record to parent context", exc_info=True)
 
         elapsed = round(time.time() - t0, 1)
         final_text = "".join(text_parts).strip()

@@ -35,6 +35,7 @@ import {
   listTools,
   getDefaultToolPermissions,
   setDefaultToolPermissions,
+  checkAcpAgent,
 } from "../api/agents";
 import AgentGrowthChart from "../components/AgentGrowthChart";
 import { Button, Input, Textarea, ConfirmDialog, EmptyState } from "../components/ui";
@@ -76,6 +77,11 @@ type FormState = {
   runtime: string;
   default_model: string;
   thinking_level: string;
+  /** How much the external agent does without asking (agy session mode). */
+  session_mode: string;
+  /** Custom external agents only: absolute executable path + args. */
+  acp_command: string;
+  acp_args: string;
 };
 
 const emptyForm: FormState = {
@@ -89,7 +95,12 @@ const emptyForm: FormState = {
   runtime: "llm",
   default_model: "",
   thinking_level: "",
+  session_mode: "default",
+  acp_command: "",
+  acp_args: "",
 };
+
+const SESSION_MODES = ["default", "accept-edits", "auto"] as const;
 
 const ACP_THINKING_LEVELS = ["", "low", "medium", "high", "xhigh"] as const;
 
@@ -207,6 +218,9 @@ export default function AgentsPage() {
       // For ACP agents the default model lives in runtime_config (profile.model is the fallback).
       default_model: isAcp ? rc.default_model || selected.model || "" : "",
       thinking_level: isAcp ? rc.thinking_level || "" : "",
+      session_mode: isAcp ? rc.session_mode || "default" : "default",
+      acp_command: "",
+      acp_args: "",
     });
     setEditing(true);
     setError("");
@@ -225,7 +239,7 @@ export default function AgentsPage() {
     setSaving(true);
     setError("");
     try {
-      const { runtime: _runtime, default_model, thinking_level, ...base } = form;
+      const { runtime: _runtime, default_model, thinking_level, session_mode: _sm, acp_command: _ac, acp_args: _aa, ...base } = form;
       const payload: Parameters<typeof updateAgentProfile>[1] = { ...base };
       if (selected.runtime === "acp") {
         // External agent: model/thinking level go through runtime_config; the agent's own
@@ -233,7 +247,7 @@ export default function AgentsPage() {
         delete payload.tool_permissions;
         // Keep profile.model in sync so list_agents / run metadata show the effective default.
         payload.model = default_model;
-        payload.runtime_config = { default_model, thinking_level };
+        payload.runtime_config = { default_model, thinking_level, session_mode: form.session_mode };
       }
       await updateAgentProfile(selected.name, payload);
       toast.success(tr("agents.saved"));
@@ -269,6 +283,15 @@ export default function AgentsPage() {
         icon: form.icon,
         tool_permissions: form.tool_permissions,
         allow_delegation: true,
+        ...(form.runtime === "acp"
+          ? {
+              runtime: "acp",
+              runtime_config: {
+                command: form.acp_command.trim(),
+                args: form.acp_args.trim() ? form.acp_args.trim().split(/\s+/) : [],
+              },
+            }
+          : {}),
       });
       toast.success(tr("agents.created"));
       await fetchAgents();
@@ -301,6 +324,37 @@ export default function AgentsPage() {
       await fetchAgents();
     } catch {}
   };
+
+  // ── External agents: explicit connection check ──────────────────────────
+  const [checking, setChecking] = useState<string | null>(null);
+  const [checkError, setCheckError] = useState("");
+
+  const handleCheck = async (a: AgentProfile) => {
+    setChecking(a.name);
+    setCheckError("");
+    try {
+      // Send the fingerprint the UI saw so a config edited elsewhere is never
+      // confirmed under stale details.
+      const updated = await checkAcpAgent(a.name, a.launch?.identity ?? null);
+      setAgents((prev) => prev.map((x) => (x.name === a.name ? updated : x)));
+    } catch (e: any) {
+      setCheckError(e?.message || tr("agentsPage.checkFailed"));
+    } finally {
+      setChecking(null);
+    }
+  };
+
+  const AVAILABILITY: Record<string, { label: string; dot: string }> = {
+    ready: { label: "agentsPage.availReady", dot: "bg-[var(--success)]" },
+    disabled: { label: "agentsPage.availDisabled", dot: "bg-[var(--text-tertiary)]" },
+    missing_binary: { label: "agentsPage.availMissingBinary", dot: "bg-[var(--danger)]" },
+    unchecked: { label: "agentsPage.availUnchecked", dot: "bg-amber-500" },
+    auth_required: { label: "agentsPage.availAuthRequired", dot: "bg-amber-500" },
+    check_failed: { label: "agentsPage.availCheckFailed", dot: "bg-[var(--danger)]" },
+  };
+
+  const external = agents.filter((a) => a.runtime === "acp");
+  const own = agents.filter((a) => a.runtime !== "acp");
 
   const cancelForm = () => {
     setEditing(false);
@@ -534,8 +588,20 @@ export default function AgentsPage() {
               </div>
             )}
             {!initialLoading && (
-            <div className="space-y-0.5">
-              {agents.map((a) => (
+            <div className="space-y-3">
+              {[
+                { title: "agentsPage.groupOwn", list: own },
+                { title: "agentsPage.groupExternal", list: external },
+              ].map((group) => (
+                <div key={group.title}>
+                  <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+                    {tr(group.title)}
+                    <span className="ml-1.5 font-mono normal-case tracking-normal">
+                      {group.list.length}
+                    </span>
+                  </div>
+                  <div className="space-y-0.5">
+              {group.list.map((a) => (
                 <button
                   key={a.id}
                   onClick={() => {
@@ -558,11 +624,6 @@ export default function AgentsPage() {
                   <div className="flex-1 min-w-0">
                     <div className="text-[13px] font-medium text-[var(--text-primary)] truncate">
                       {a.display_name}
-                      {a.runtime === "acp" && (
-                        <span className="ml-1.5 text-[9px] px-1 py-px rounded align-middle bg-violet-500/15 text-violet-400 border border-violet-500/30">
-                          {tr("agentForm.acpBadges")}
-                        </span>
-                      )}
                     </div>
                     <div className="text-[10px] font-mono text-[var(--text-tertiary)] truncate">
                       {a.name}
@@ -576,10 +637,18 @@ export default function AgentsPage() {
                   <div
                     className={cn(
                       "w-2 h-2 rounded-full shrink-0",
-                      a.enabled ? "bg-[var(--success)]" : "bg-[var(--text-tertiary)]",
+                      a.runtime === "acp"
+                        ? AVAILABILITY[a.availability || "unchecked"].dot
+                        : a.enabled
+                          ? "bg-[var(--success)]"
+                          : "bg-[var(--text-tertiary)]",
                     )}
+                    title={a.runtime === "acp" ? tr(AVAILABILITY[a.availability || "unchecked"].label) : undefined}
                   />
                 </button>
+              ))}
+                  </div>
+                </div>
               ))}
             </div>
             )}
@@ -784,6 +853,98 @@ export default function AgentsPage() {
 
                   {/* Details */}
                   <div className="space-y-4">
+                    {selected.runtime === "acp" && (
+                      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] p-3 space-y-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+                              {tr("agentsPage.connectionTitle")}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                              {tr(AVAILABILITY[selected.availability || "unchecked"].label)}
+                            </div>
+                          </div>
+                          <Button
+                            size="xs"
+                            variant="brand"
+                            disabled={!selected.enabled || checking === selected.name}
+                            onClick={() => handleCheck(selected)}
+                          >
+                            {checking === selected.name ? tr("agentsPage.checking") : tr("agentsPage.checkConnection")}
+                          </Button>
+                        </div>
+
+                        {checkError && (
+                          <p className="text-[11px] text-[var(--danger)]">{checkError}</p>
+                        )}
+
+                        {!selected.enabled && (
+                          <p className="text-[11px] text-[var(--text-tertiary)]">
+                            {tr("agentsPage.enableBeforeCheck")}
+                          </p>
+                        )}
+                        {selected.availability === "auth_required" && (
+                          <p className="text-[11px] text-[var(--text-secondary)]">
+                            {tr("agentsPage.loginHint")}
+                          </p>
+                        )}
+
+                        {/* Launch details the user is trusting when they enable this agent */}
+                        <div className="rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] p-2.5">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)] mb-1.5">
+                            {tr("agentsPage.launchTitle")}
+                          </div>
+                          <code className="block text-[11px] font-mono text-[var(--text-primary)] break-all">
+                            {(selected.launch?.argv || []).join(" ") || tr("agentsPage.launchUnavailable")}
+                          </code>
+                          <div className="mt-1.5 text-[10px] text-[var(--text-tertiary)]">
+                            {tr("agentsPage.launchCwdHint")}
+                          </div>
+                        </div>
+
+                        {/* Session mode: how much the agent does without asking */}
+                        {!editing && (
+                          <div>
+                            <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)] mb-1.5">
+                              {tr("agentsPage.sessionMode")}
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {SESSION_MODES.map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={async () => {
+                                    setSaving(true);
+                                    try {
+                                      const updated = await updateAgentProfile(selected.name, {
+                                        runtime_config: { session_mode: m },
+                                      });
+                                      setAgents((prev) => prev.map((x) => (x.name === updated.name ? updated : x)));
+                                    } catch (e: any) {
+                                      setCheckError(e?.message || tr("agents.saveFailed"));
+                                    } finally {
+                                      setSaving(false);
+                                    }
+                                  }}
+                                  className={cn(
+                                    "text-[10px] px-2 py-1 rounded font-medium border transition-colors disabled:opacity-50",
+                                    (selected.launch?.session_mode || "default") === m
+                                      ? "bg-blue-500/15 text-blue-400 border-blue-500/40"
+                                      : "border-[var(--border)] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]",
+                                  )}
+                                >
+                                  {tr(`agentsPage.mode_${m.replace("-", "_")}`)}
+                                </button>
+                              ))}
+                            </div>
+                            <p className="mt-1.5 text-[10px] text-[var(--text-tertiary)] leading-relaxed">
+                              {tr("agentsPage.sessionModeHint")}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div>
                       <label className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
                         {tr("agentsPage.detailRole")}

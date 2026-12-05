@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -50,6 +51,14 @@ class AgentProfileResponse(BaseModel):
     # command/args/thinking_level; tool_permissions do not apply.
     runtime: str = "llm"
     runtime_config: dict = {}
+    # External agents only: why the agent can or cannot run right now, and the launch
+    # details the user approved (never env values). ``is_preset`` marks the bundled
+    # Antigravity entry, which cannot be deleted or have its command edited.
+    availability: str | None = None
+    is_preset: bool = False
+    # Launch details for the review panel (resolved argv; env values are never exposed)
+    # plus the fingerprint a connection check must be confirmed against.
+    launch: dict | None = None
 
 
 class CreateAgentRequest(BaseModel):
@@ -62,6 +71,9 @@ class CreateAgentRequest(BaseModel):
     icon: str = "🤖"
     allow_delegation: bool = True
     tool_permissions: dict[str, str] | None = None
+    runtime: str = "llm"
+    # Custom external agents only: {"command": "/abs/path", "args": [...]}.
+    runtime_config: dict | None = None
 
 
 class UpdateAgentRequest(BaseModel):
@@ -77,9 +89,6 @@ class UpdateAgentRequest(BaseModel):
     # Partial override for ACP agents. Only default_model / thinking_level / env are
     # merged; command and args stay as seeded so the UI cannot redirect the binary.
     runtime_config: dict | None = None
-
-
-ACP_RUNTIME_CONFIG_EDITABLE = {"default_model", "thinking_level", "env"}
 
 
 def _parse_json_dict(raw: str | None) -> dict:
@@ -104,6 +113,39 @@ def _parse_json_list(raw: str | None) -> list:
         return value if isinstance(value, list) else []
     except Exception:
         return []
+
+
+PRESET_EXTERNAL_AGENTS = {"antigravity"}
+ACP_RUNTIME_CONFIG_EDITABLE = {"default_model", "thinking_level", "env", "session_mode"}
+
+
+def _agent_state(a: AgentProfile) -> AgentProfileResponse:
+    """Build the response, decorating external agents with their availability."""
+    resp = _to_response(a)
+    if (a.runtime or "llm") == "acp":
+        from crabagent.core.acp.manager import runtime_config_of
+        from crabagent.core.acp.setup import PRESET_AGENT, describe
+
+        state = describe(
+            a.name,
+            runtime_config_of({"runtime_config": a.runtime_config}),
+            enabled=bool(a.enabled),
+            checked=a.acp_check,
+        )
+        resp.availability = state["availability"]
+        resp.is_preset = a.name == PRESET_AGENT
+        resp.launch = {
+            "argv": state["argv"],
+            "identity": state["identity"],
+            "check_status": state["check_status"],
+            "trusted": state["trusted"],
+            "command": resp.runtime_config.get("command", "agy" if resp.is_preset else ""),
+            "session_mode": resp.runtime_config.get("session_mode", ""),
+        }
+        # ``env`` can carry tokens; never echo its values back to the browser.
+        if "env" in resp.runtime_config:
+            resp.runtime_config["env"] = {k: "" for k in resp.runtime_config["env"]}
+    return resp
 
 
 def _to_response(a: AgentProfile) -> AgentProfileResponse:
@@ -132,7 +174,78 @@ async def list_agent_profiles(user: User = Depends(get_current_user), db: AsyncS
     result = await db.execute(
         select(AgentProfile).where(AgentProfile.name != "__default__").order_by(AgentProfile.name)
     )
-    return [_to_response(r) for r in result.scalars().all()]
+    return [_agent_state(r) for r in result.scalars().all()]
+
+
+def _require_custom_acp_admin(user: User) -> HTTPException | None:
+    """Registering a custom ACP launch command runs a program as the service user.
+
+    Only host administrators (the initial ``admin`` account and the CLI's admin
+    account, which shares that machine) may do this. Preset agents need no such check.
+    """
+    if user.id == 1 or user.role == "admin":
+        return None
+    return HTTPException(status_code=403, detail="Only an administrator can register a custom external agent")
+
+
+def _validated_custom_acp_config(config: dict | None) -> dict:
+    """Absolute executable + list of string args. No shell, no PATH lookup."""
+    config = config if isinstance(config, dict) else {}
+    command = config.get("command")
+    args = config.get("args", [])
+    if not isinstance(command, str) or not os.path.isabs(command) or not command.strip():
+        raise HTTPException(status_code=400, detail="External agent 'command' must be an absolute executable path")
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise HTTPException(status_code=400, detail="External agent 'args' must be a list of strings")
+    return {"command": command, "args": args}
+
+
+class CheckAcpRequest(BaseModel):
+    # Fingerprint the client saw when it asked to check, so a config edited in
+    # another tab cannot be confirmed under stale details.
+    identity: str | None = None
+
+
+@router.post("/{agent_name}/acp/check", response_model=AgentProfileResponse)
+async def check_acp_agent(
+    agent_name: str,
+    req: CheckAcpRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run one explicit connection check for an external agent and record the result.
+
+    Launches the agent's own binary briefly in an empty directory (no prompt, no
+    credentials handled here). The stored status is bound to the launch identity so
+    any later change to the command or the binary invalidates it.
+    """
+    from crabagent.core.acp.manager import runtime_config_of
+    from crabagent.core.acp.setup import PRESET_AGENT, check_connection, launch_identity
+
+    result = await db.execute(select(AgentProfile).where(AgentProfile.name == agent_name))
+    profile = result.scalar_one_or_none()
+    if not profile or (profile.runtime or "llm") != "acp":
+        raise HTTPException(status_code=404, detail="Not an external (ACP) agent")
+    if profile.name != PRESET_AGENT:
+        _denied = _require_custom_acp_admin(user)
+        if _denied:
+            raise _denied
+    if not profile.enabled:
+        raise HTTPException(status_code=409, detail="Enable the agent before checking its connection")
+
+    launch = launch_identity(profile.name, runtime_config_of({"runtime_config": profile.runtime_config}))
+    if launch is None:
+        raise HTTPException(status_code=409, detail="Agent binary not found. Install it on the host running CrabAgent.")
+    argv, identity = launch
+    if req.identity is not None and req.identity != identity:
+        raise HTTPException(status_code=409, detail="Launch configuration changed. Review it, then check again.")
+
+    status = await check_connection(argv)
+    profile.acp_check = f"{status}:{identity}"
+    await db.commit()
+    await db.refresh(profile)
+    invalidate_cache()
+    return _agent_state(profile)
 
 
 @router.post("", response_model=AgentProfileResponse, status_code=201)
@@ -153,6 +266,16 @@ async def create_agent_profile(
 
     import json as _json
 
+    runtime = req.runtime if req.runtime in ("llm", "acp") else "llm"
+    runtime_config = ""
+    if runtime == "acp":
+        _denied = _require_custom_acp_admin(user)
+        if _denied:
+            raise _denied
+        runtime_config = _json.dumps(_validated_custom_acp_config(req.runtime_config))
+        if name in PRESET_EXTERNAL_AGENTS:
+            raise HTTPException(status_code=409, detail="That name is reserved for the bundled agent")
+
     profile = AgentProfile(
         user_id=user.id,
         name=name,
@@ -162,15 +285,18 @@ async def create_agent_profile(
         backstory=req.backstory,
         model=req.model,
         icon=req.icon,
-        allow_delegation=req.allow_delegation,
+        # External agents run their own loop; CrabAgent tool permissions do not apply.
+        allow_delegation=req.allow_delegation if runtime == "llm" else False,
         is_default=False,
         tool_permissions=_json.dumps(req.tool_permissions) if req.tool_permissions else "{}",
+        runtime=runtime,
+        runtime_config=runtime_config,
     )
     db.add(profile)
     await db.commit()
     await db.refresh(profile)
     invalidate_cache()
-    return _to_response(profile)
+    return _agent_state(profile)
 
 
 @router.patch("/{agent_name}", response_model=AgentProfileResponse)
@@ -212,16 +338,35 @@ async def update_agent_profile(
         for key in ACP_RUNTIME_CONFIG_EDITABLE:
             if key in req.runtime_config:
                 value = req.runtime_config[key]
+                if key == "session_mode":
+                    from crabagent.core.acp.manager import ACP_SESSION_MODES
+
+                    value = str(value or "").strip().lower()
+                    if value not in ACP_SESSION_MODES:
+                        raise HTTPException(
+                            status_code=400, detail=f"session_mode must be one of {', '.join(ACP_SESSION_MODES)}"
+                        )
+                    merged["session_mode"] = value
+                    continue
                 if value in ("", None) and key != "env":
                     merged.pop(key, None)
                 else:
                     merged[key] = value
         profile.runtime_config = _json.dumps(merged)
 
+    # Disabling an external agent, or editing something that changes how it behaves
+    # unattended (env, session mode), drops the recorded check so it must be re-verified
+    # before running again. Default model / thinking level edits keep the existing check.
+    # (Command and args cannot be edited through this endpoint; the preset's are fixed.)
+    _runtime = getattr(profile, "runtime", None) or "llm"
+    _behaviour_keys = {"env", "session_mode"} & set(req.runtime_config or {})
+    if _runtime == "acp" and (req.enabled is False or _behaviour_keys):
+        profile.acp_check = ""
+
     await db.commit()
     await db.refresh(profile)
     invalidate_cache()
-    return _to_response(profile)
+    return _agent_state(profile)
 
 
 @router.delete("/{agent_name}")
@@ -236,6 +381,8 @@ async def delete_agent_profile(
         raise HTTPException(status_code=404, detail="Agent not found")
     if profile.is_default:
         raise HTTPException(status_code=403, detail="Default agents cannot be deleted. Disable them instead.")
+    if profile.name in PRESET_EXTERNAL_AGENTS:
+        raise HTTPException(status_code=403, detail="The bundled external agent cannot be deleted. Disable it instead.")
 
     from sqlalchemy import delete
 

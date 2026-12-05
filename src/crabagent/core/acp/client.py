@@ -74,6 +74,7 @@ class ACPClient:
     on_request: RequestHandler | None = None
     client_name: str = "crabagent"
 
+    initialize_result: dict[str, Any] | None = None
     _next_id: int = 1
     _pending: dict[int, asyncio.Future[Any]] = field(default_factory=dict)
     _reader_task: asyncio.Task | None = None
@@ -107,7 +108,11 @@ class ACPClient:
         client = cls(process=proc, on_notification=on_notification, on_request=on_request, client_name=client_name)
         client._reader_task = asyncio.create_task(client._read_loop(), name="acp-reader")
         client._stderr_task = asyncio.create_task(client._drain_stderr(), name="acp-stderr")
-        await client.initialize(client_version)
+        try:
+            client.initialize_result = await client.initialize(client_version)
+        except BaseException:
+            await client.close()
+            raise
         return client
 
     async def initialize(self, client_version: str = "0.0.0") -> dict[str, Any]:

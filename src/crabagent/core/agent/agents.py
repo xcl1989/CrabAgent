@@ -62,8 +62,16 @@ async def load_agent_registry() -> list[dict]:
                     "tool_permissions": tool_perms,
                     "runtime": r.runtime or "llm",
                     "runtime_config": r.runtime_config or "",
+                    "enabled": bool(r.enabled),
+                    "acp_check": r.acp_check or "",
                 }
             )
+    # One filter at the source: every consumer (team prompt, list_agents, CLI
+    # completion, delegation) then agrees on who is a usable team member. An external
+    # agent that is enabled but not verified is left out and never probed.
+    from crabagent.core.acp.setup import gate as _acp_gate
+
+    _registry_cache = [a for a in _registry_cache if not (a.get("runtime") == "acp" and _acp_gate(a))]
     _registry_loaded = True
     return _registry_cache
 
@@ -699,6 +707,16 @@ async def spawn_sub_agent(
         return BackgroundAgentResult("failed", error) if background or structured_result else error
 
     if agent_def.get("runtime") == "acp":
+        if background:
+            # Unconditional: nobody may be watching to approve a shell command.
+            return await _spawn_acp_sub_agent(
+                agent_name, task, parent_context, agent_def, background=True, structured_result=structured_result
+            )
+        from crabagent.core.acp.setup import gate as acp_gate
+
+        blocked = acp_gate(agent_def)
+        if blocked:
+            return BackgroundAgentResult("failed", f"Error: {blocked}") if structured_result else f"Error: {blocked}"
         return await _spawn_acp_sub_agent(
             agent_name,
             task,

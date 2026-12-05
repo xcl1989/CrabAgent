@@ -17,8 +17,21 @@ export interface AgentProfile {
   created_at: string;
   /** "llm" (default) | "acp" — external Agent Client Protocol agent (e.g. Antigravity). */
   runtime?: string;
-  /** For ACP agents: { command, args, default_model?, thinking_level?, env? }. */
+  /** For ACP agents: { command, args, default_model?, thinking_level?, session_mode?, env? }. */
   runtime_config?: Record<string, unknown>;
+  /** External agents only: why it can / cannot run right now. */
+  availability?: "disabled" | "missing_binary" | "unchecked" | "ready" | "auth_required" | "check_failed";
+  /** The bundled Antigravity entry: cannot be deleted, its launch command is fixed. */
+  is_preset?: boolean;
+  /** External agents: resolved launch details for review, plus the check fingerprint. */
+  launch?: {
+    argv: string[] | null;
+    identity: string | null;
+    check_status: string | null;
+    trusted: boolean;
+    command: string;
+    session_mode: string;
+  } | null;
 }
 
 export interface CreateAgentRequest {
@@ -31,6 +44,10 @@ export interface CreateAgentRequest {
   icon?: string;
   allow_delegation?: boolean;
   tool_permissions?: Record<string, string>;
+  /** "llm" (default) | "acp" for a custom external agent (admin only). */
+  runtime?: string;
+  /** Custom external agents: { command: "/abs/path", args: [...] }. */
+  runtime_config?: Record<string, unknown>;
 }
 
 export interface UpdateAgentRequest {
@@ -43,7 +60,7 @@ export interface UpdateAgentRequest {
   allow_delegation?: boolean;
   enabled?: boolean;
   tool_permissions?: Record<string, string>;
-  /** ACP agents only: partial merge of { default_model?, thinking_level?, env? }. */
+  /** ACP agents only: partial merge of { default_model?, thinking_level?, session_mode?, env? }. */
   runtime_config?: Record<string, unknown>;
 }
 
@@ -86,6 +103,16 @@ export function updateAgentProfile(name: string, req: UpdateAgentRequest): Promi
 
 export function deleteAgentProfile(name: string): Promise<void> {
   return api.del(`/agents/${name}`);
+}
+
+/**
+ * Run one explicit connection check for an external agent. Launches its own binary
+ * briefly (no prompt, no credentials handled here) and records the result bound to the
+ * launch identity. Pass the `identity` from the profile so a config edited elsewhere
+ * cannot be confirmed under stale details.
+ */
+export function checkAcpAgent(name: string, identity?: string | null): Promise<AgentProfile> {
+  return api.post(`/agents/${encodeURIComponent(name)}/acp/check`, { identity: identity ?? null });
 }
 
 export interface AgentMemoryItem {

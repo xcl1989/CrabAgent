@@ -203,7 +203,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
           activeSessionRef.current = target;
           setActiveSession(target);
           setActiveBranch(target.active_branch || "main");
-          if (target.model || target.workspace) onAutoLoadSession?.(target);
+          onAutoLoadSession?.(target);
           void loadSessionMessages(target.session_id, targetSeq);
           return;
         }
@@ -219,7 +219,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
         activeSessionRef.current = latest;
         setActiveSession(latest);
         setActiveBranch(latest.active_branch || "main");
-        if (latest.model) onAutoLoadSession?.(latest);
+        onAutoLoadSession?.(latest);
         void loadSessionMessages(latest.session_id, latestSeq);
       }
     }).catch(() => { /* A cancelled workspace load must not update the new view. */ });
@@ -378,6 +378,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       // by SSE before React has committed the new activeSession state.
       activeSessionRef.current = session;
       setActiveSession(session);
+      onAutoLoadSession?.(session);
       setActiveBranch(session.active_branch || "main");
       // Show empty messages immediately to avoid stale content flash
       setMessages([]);
@@ -391,7 +392,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
 
       return session.model || (models.length > 0 ? models[0].id : selectedModel);
     },
-    [loadSessionMessages, resetViewRequests, activeMonitors]
+    [loadSessionMessages, resetViewRequests, activeMonitors, onAutoLoadSession]
   );
 
   const newSession = useCallback(async (selectedModel: string, _models: { id: string }[]) => {
