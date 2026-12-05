@@ -53,5 +53,13 @@ struct AssistantWidget: Widget {
 
 @main
 struct CrabAgentWidgetBundle: WidgetBundle {
-    var body: some Widget { AssistantWidget() }
+    var body: some Widget {
+        AssistantWidget()
+        TodoWidget()
+        DesktopStatusWidget()
+        DesktopTaskLiveActivity()
+        if #available(iOS 18.0, *) {
+            VoiceNoteControlWidget()
+        }
+    }
 }

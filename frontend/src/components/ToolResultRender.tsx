@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { terminalOutput } from "../lib/terminalOutput";
 import { cn } from "../lib/cn";
+import { isAcpToolName, parseAcpCall, parseAcpResult, trimOutputBookkeeping, trimOutputPreamble } from "../lib/acpToolCall";
 import i18n from "../i18n";
 
 // Shorthand for i18n in non-component functions
@@ -110,6 +111,12 @@ export default function ToolResultRender({
 }: ToolResultRenderProps) {
   const args = parseArgs(argsJson);
 
+  // External (ACP) agents name their tools "{kind}:{title}" — route them before the
+  // per-tool switch, which only knows CrabAgent's own tool names.
+  if (isAcpToolName(name)) {
+    return <AcpToolRender name={name} args={args} result={result} accentVar={accentVar} />;
+  }
+
   // Dispatch to per-tool renderer
   switch (name) {
     case "edit":
@@ -171,17 +178,20 @@ function Container({ children, accentVar }: { children: ReactNode; accentVar?: s
   );
 }
 
-function Header({ icon, title, subtitle }: { icon: ReactNode; title: string; subtitle?: string }) {
+function Header({ icon, title, subtitle, right, accentVar }: {
+  icon: ReactNode; title: string; subtitle?: string; right?: ReactNode; accentVar?: string;
+}) {
   return (
     <div className="flex items-center gap-2 px-3 py-2 border-b border-[var(--border-subtle)]">
       <span className="flex items-center justify-center w-5 h-5 rounded shrink-0"
-        style={{ color: "var(--accent)", background: "var(--accent-bg)" }}>
+        style={{ color: accentVar || "var(--accent)", background: "var(--accent-bg)" }}>
         {icon}
       </span>
-      <span className="text-xs font-semibold text-[var(--accent)] truncate">{title}</span>
+      <span className="text-xs font-semibold truncate" style={{ color: accentVar || "var(--accent)" }}>{title}</span>
       {subtitle && (
         <span className="text-[10px] text-[var(--text-tertiary)] truncate font-mono">{subtitle}</span>
       )}
+      {right && <span className="ml-auto shrink-0">{right}</span>}
     </div>
   );
 }
@@ -832,6 +842,99 @@ function ImageIcon({ size = 16 }: { size?: number }) {
 // ---------------------------------------------------------------------------
 // 11. Generic fallback — key:value args + result text
 // ---------------------------------------------------------------------------
+
+/**
+ * External (ACP) agent tool call. agy's rawInput mixes the action with machinery
+ * (BypassSandbox, WaitMsBeforeAsync) and repeats the step description as toolSummary;
+ * show the command and the exit code, keep the rest behind a toggle.
+ */
+function AcpToolRender({ name, args, result, accentVar }: {
+  name: string; args: Record<string, unknown>; result: string; accentVar: string;
+}) {
+  const view = parseAcpCall(name, args);
+  const { output, exitCode } = parseAcpResult(result);
+  const err = isError(result);
+  const [showAll, setShowAll] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+
+  const lines = (output ? trimOutputBookkeeping(trimOutputPreamble(output)) : result).split("\n");
+  const MAX = 24;
+  const collapsible = lines.length > MAX + 2;
+  const visible = collapsible && !showAll ? lines.slice(0, MAX) : lines;
+
+  return (
+    <Container accentVar={accentVar}>
+      <Header
+        icon={view.isShell ? <Terminal size={13} /> : <Zap size={13} />}
+        title={view.action}
+        subtitle={view.summary || undefined}
+        accentVar={accentVar}
+        right={
+          exitCode !== null ? (
+            <span className={cn("text-[11px] font-mono", exitCode === 0 ? "text-[var(--success)]" : "text-[var(--danger)]")}>
+              exit {exitCode}
+            </span>
+          ) : undefined
+        }
+      />
+
+      {/* What actually ran */}
+      {view.primary && (
+        <div className="px-3 py-1.5 bg-[var(--code-bg)] border-b border-[var(--border-subtle)]">
+          {view.isShell && <span className="text-[var(--success)] font-mono text-[12px] font-bold">$ </span>}
+          <span className="text-[var(--text-primary)] font-mono text-[12px] break-all">{view.primary}</span>
+        </div>
+      )}
+
+      {/* Output */}
+      <div className="py-1 bg-[var(--code-bg)]">
+        {visible.length === 0 || (visible.length === 1 && visible[0] === "") ? (
+          <div className="px-3 py-1 text-[12px] text-[var(--text-tertiary)]">
+            {_t("toolResult.noOutput")}
+          </div>
+        ) : (
+          visible.map((line, i) => (
+            <div key={i} className="px-3 flex">
+              <span className="w-7 shrink-0 text-right pr-2 select-none text-[var(--text-tertiary)] font-mono text-[11px]">
+                {i + 1}
+              </span>
+              <span className={cn("whitespace-pre-wrap break-all font-mono text-[12px]", err ? "text-[var(--danger)]" : "text-[var(--text-secondary)]")}>
+                {line}
+              </span>
+            </div>
+          ))
+        )}
+        {collapsible && (
+          <button
+            onClick={() => setShowAll((v) => !v)}
+            className="px-3 py-1 text-[11px] text-[var(--brand)] hover:underline"
+          >
+            {showAll ? _t("toolResult.showLess") : _t("toolResult.showAll", { n: lines.length })}
+          </button>
+        )}
+      </div>
+
+      {/* Everything else, on demand */}
+      {view.extra.length > 0 && (
+        <div className="px-3 py-2 border-t border-[var(--border-subtle)]">
+          <button
+            onClick={() => setShowDetails((v) => !v)}
+            className="text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] hover:underline"
+          >
+            {showDetails ? _t("toolResult.hideDetails") : _t("toolResult.details", { n: view.extra.length })}
+          </button>
+          {showDetails && (
+            <div className="mt-1.5 space-y-0.5">
+              {view.extra.map((e) => (
+                <KVRow key={e.label} label={e.label} value={e.value} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </Container>
+  );
+}
 
 function GenericRender({ name, args, result, images, onPreviewImage, accentVar }: {
   name: string; args: Record<string, unknown>; result: string; images?: string[]; onPreviewImage?: (url: string) => void; accentVar: string;

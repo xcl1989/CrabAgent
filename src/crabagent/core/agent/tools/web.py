@@ -73,15 +73,22 @@ def _format_results(query: str, results: list[dict], limit: int) -> str:
     return "\n".join(lines)
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"localhost", "127.0.0.1", "::1"}
+
+
 async def _search_searxng(query: str, limit: int, searxng_url: str) -> list[dict]:
     import httpx
 
     from crabagent.core.proxy import resolve_category_proxy
 
-    client_kwargs: dict[str, Any] = {"timeout": 15.0, "follow_redirects": True}
-    proxy = await resolve_category_proxy("web")
-    if proxy:
-        client_kwargs["proxy"] = proxy
+    timeout: Any = httpx.Timeout(10.0, connect=3.0) if hasattr(httpx, "Timeout") else 10.0
+    client_kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
+    if not _is_loopback_url(searxng_url):
+        proxy = await resolve_category_proxy("web")
+        if proxy:
+            client_kwargs["proxy"] = proxy
     async with httpx.AsyncClient(**client_kwargs) as client:
         resp = await client.get(
             f"{searxng_url.rstrip('/')}/search",
@@ -373,6 +380,36 @@ def _extract_with_lxml(html: str, url: str, max_length: int) -> str:
 # ── Tool registrations ───────────────────────────────────────────────
 
 
+async def search_web_results(
+    query: str,
+    limit: int = 5,
+    *,
+    searxng_url: str | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Run web search with SearXNG (if configured) and automatic DDGS fallback."""
+    errors: list[str] = []
+    if searxng_url:
+        try:
+            results = await _search_searxng(query, limit, searxng_url)
+            if results:
+                return results, errors
+            errors.append("SearXNG returned no results")
+        except Exception as e:
+            errors.append(f"SearXNG: {type(e).__name__}: {e}")
+            logger.warning("SearXNG search failed, falling back to DDGS: %s", e)
+
+    try:
+        results = await _search_duckduckgo(query, limit)
+        if results:
+            return results, errors
+        errors.append("DDGS returned no results")
+    except Exception as e:
+        errors.append(f"DDGS: {type(e).__name__}: {e}")
+        logger.warning("DDGS search failed for %s: %s", query[:50], e)
+
+    return [], errors
+
+
 @registry.register(
     name="web_search",
     description=(
@@ -401,27 +438,10 @@ async def web_search(query: str, limit: int = 5) -> str:
     if not query:
         return "Error searching: query must not be empty."
     limit = max(1, min(limit, 10))
-    errors: list[str] = []
     searxng_url = await _get_setting("searxng_url")
-
-    if searxng_url:
-        try:
-            results = await _search_searxng(query, limit, searxng_url)
-            if results:
-                return _format_results(query, results, limit)
-            errors.append("SearXNG returned no results")
-        except Exception as e:
-            errors.append(f"SearXNG: {type(e).__name__}: {e}")
-            logger.warning("SearXNG search failed, falling back to DDGS: %s", e)
-
-    try:
-        results = await _search_duckduckgo(query, limit)
-        if results:
-            return _format_results(query, results, limit)
-        errors.append("DDGS returned no results")
-    except Exception as e:
-        errors.append(f"DDGS: {type(e).__name__}: {e}")
-        logger.warning("DDGS search failed for %s: %s", query[:50], e)
+    results, errors = await search_web_results(query, limit, searxng_url=searxng_url)
+    if results:
+        return _format_results(query, results, limit)
 
     detail = "; ".join(errors)
     return f'No results found for "{query}". Search providers failed or returned no usable results. {detail}'

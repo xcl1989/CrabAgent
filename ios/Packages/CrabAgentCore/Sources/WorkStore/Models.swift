@@ -304,6 +304,49 @@ public struct Todo: Codable, Sendable, Equatable, Identifiable {
     public var isFollowUp: Bool { !done && conversationID != nil }
 }
 
+// MARK: - Notes (Phase 3.1)
+
+/// First-class personal note produced from voice notes, chat capture, web
+/// articles, photos, or manual entry. Replaces the temporary `importWebPage`
+/// workaround in `VoiceNoteSheet`.
+public struct Note: Codable, Sendable, Equatable, Identifiable {
+    public enum Source: String, Codable, Sendable {
+        case voice, chat, web, photo, manual
+    }
+
+    public let id: String
+    public var title: String
+    public var body: String
+    public var tags: [String]
+    public var people: [String]
+    public var openQuestions: [String]
+    public var source: Source
+    public var conversationID: String?
+    public var sourceURL: String?
+    public let createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: String = "note-\(UUID().uuidString.lowercased())",
+        title: String, body: String, tags: [String] = [], people: [String] = [],
+        openQuestions: [String] = [], source: Source = .manual,
+        conversationID: String? = nil, sourceURL: String? = nil,
+        createdAt: Date = Date(), updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.body = body
+        self.tags = tags
+        self.people = people
+        self.openQuestions = openQuestions
+        self.source = source
+        self.conversationID = conversationID
+        self.sourceURL = sourceURL
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
 // MARK: - Conversations
 //
 // A conversation is a first-class entity (roadmap §2.2): it owns a
@@ -385,12 +428,21 @@ public struct Conversation: Codable, Sendable, Equatable, Identifiable {
     /// Separate from `memoryExtractionCursor` on purpose: the two passes
     /// send different prompts and must not advance each other.
     public var archiveCursor: UInt64
+    /// Context compression (upgrade design Phase 1.4): summary of older turns
+    /// up through `compressedUpToSeq` when a conversation approaches the
+    /// model's context budget.
+    public var compressedSummary: String?
+    public var compressedUpToSeq: UInt64
+    /// Whether the post-conversation "顺手记一笔" capture banner was offered/dismissed.
+    public var captureOffered: Bool
 
     public init(
         id: String = "conv-\(UUID().uuidString.lowercased())", title: String,
         lastMessageSeq: UInt64 = 0, lastActiveAt: Date, archived: Bool = false,
         documentIDs: [String] = [], memoryExtractionCursor: UInt64 = 0, createdAt: Date,
-        summary: String? = nil, tags: [String] = [], archiveCursor: UInt64 = 0
+        summary: String? = nil, tags: [String] = [], archiveCursor: UInt64 = 0,
+        compressedSummary: String? = nil, compressedUpToSeq: UInt64 = 0,
+        captureOffered: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -403,11 +455,15 @@ public struct Conversation: Codable, Sendable, Equatable, Identifiable {
         self.summary = summary
         self.tags = tags
         self.archiveCursor = archiveCursor
+        self.compressedSummary = compressedSummary
+        self.compressedUpToSeq = compressedUpToSeq
+        self.captureOffered = captureOffered
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, lastMessageSeq, lastActiveAt, archived, documentIDs
         case memoryExtractionCursor, followUp, createdAt, summary, tags, archiveCursor
+        case compressedSummary, compressedUpToSeq, captureOffered
     }
 
     public init(from decoder: any Decoder) throws {
@@ -424,7 +480,90 @@ public struct Conversation: Codable, Sendable, Equatable, Identifiable {
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         archiveCursor = try c.decodeIfPresent(UInt64.self, forKey: .archiveCursor) ?? 0
+        compressedSummary = try c.decodeIfPresent(String.self, forKey: .compressedSummary)
+        compressedUpToSeq = try c.decodeIfPresent(UInt64.self, forKey: .compressedUpToSeq) ?? 0
+        captureOffered = try c.decodeIfPresent(Bool.self, forKey: .captureOffered) ?? false
     }
+}
+
+/// Safe summary of one tool execution attached to an assistant turn for
+/// visual rendering in the transcript. Never carries container paths.
+public struct ToolTrace: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let name: String
+    public let summary: String
+    public let ok: Bool
+    public let outputPreview: String
+    public let durationMs: Int?
+
+    public init(
+        id: String, name: String, summary: String, ok: Bool,
+        outputPreview: String = "", durationMs: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.summary = summary
+        self.ok = ok
+        self.outputPreview = outputPreview
+        self.durationMs = durationMs
+    }
+}
+
+/// Multimodal attachment stored inside the app container under `Attachments/`.
+public struct MessageAttachment: Codable, Sendable, Equatable, Identifiable {
+    public enum Kind: String, Codable, Sendable { case image }
+
+    public let id: String
+    public let kind: Kind
+    public let relativePath: String
+    public let mimeType: String
+    public let width: Int
+    public let height: Int
+    public let byteCount: Int
+
+    public init(
+        id: String = "att-\(UUID().uuidString.lowercased())", kind: Kind = .image,
+        relativePath: String, mimeType: String = "image/jpeg",
+        width: Int, height: Int, byteCount: Int
+    ) {
+        self.id = id
+        self.kind = kind
+        self.relativePath = relativePath
+        self.mimeType = mimeType
+        self.width = width
+        self.height = height
+        self.byteCount = byteCount
+    }
+}
+
+/// Aggregated local token usage per (day, provider, model).
+public struct UsageRecord: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(dateKey)|\(providerType)|\(modelID)" }
+    public let dateKey: String
+    public let providerType: String
+    public let modelID: String
+    public var inputTokens: Int
+    public var outputTokens: Int
+    public var reasoningTokens: Int
+    public var requestCount: Int
+    public var updatedAt: Date
+
+    public init(
+        dateKey: String, providerType: String, modelID: String,
+        inputTokens: Int, outputTokens: Int, reasoningTokens: Int = 0,
+        requestCount: Int = 1, updatedAt: Date = Date()
+    ) {
+        self.dateKey = dateKey
+        self.providerType = providerType
+        self.modelID = modelID
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.reasoningTokens = reasoningTokens
+        self.requestCount = requestCount
+        self.updatedAt = updatedAt
+    }
+
+    public var totalTokens: Int { inputTokens + outputTokens }
 }
 
 /// Persisted transcript entry. Storage-shaped on purpose: the agent loop
@@ -443,6 +582,12 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let toolCallID: String?
     public let toolName: String?
     public let createdAt: Date
+    /// Optional reasoning trace captured for assistant replies (Phase 1.2).
+    public var reasoning: String?
+    /// Visual summaries of tool executions performed during this assistant turn.
+    public var toolTraces: [ToolTrace]
+    /// Multimodal attachments sent on this user turn (Phase 1.3).
+    public var attachments: [MessageAttachment]
 
     public enum Role: String, Codable, Sendable {
         case user, assistant, tool, system
@@ -451,7 +596,8 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public init(
         conversationID: String, seq: UInt64, role: Role, content: String,
         toolCallIDs: [String] = [], toolCallID: String? = nil, toolName: String? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(), reasoning: String? = nil,
+        toolTraces: [ToolTrace] = [], attachments: [MessageAttachment] = []
     ) {
         self.conversationID = conversationID
         self.seq = seq
@@ -461,5 +607,28 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         self.toolCallID = toolCallID
         self.toolName = toolName
         self.createdAt = createdAt
+        self.reasoning = reasoning
+        self.toolTraces = toolTraces
+        self.attachments = attachments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationID, seq, role, content, toolCallIDs, toolCallID, toolName, createdAt
+        case reasoning, toolTraces, attachments
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        conversationID = try c.decode(String.self, forKey: .conversationID)
+        seq = try c.decode(UInt64.self, forKey: .seq)
+        role = try c.decode(Role.self, forKey: .role)
+        content = try c.decode(String.self, forKey: .content)
+        toolCallIDs = try c.decodeIfPresent([String].self, forKey: .toolCallIDs) ?? []
+        toolCallID = try c.decodeIfPresent(String.self, forKey: .toolCallID)
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning)
+        toolTraces = try c.decodeIfPresent([ToolTrace].self, forKey: .toolTraces) ?? []
+        attachments = try c.decodeIfPresent([MessageAttachment].self, forKey: .attachments) ?? []
     }
 }

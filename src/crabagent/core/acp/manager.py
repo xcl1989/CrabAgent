@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from crabagent.core.acp.artifacts import clean_tool_title
 from crabagent.core.acp.client import ACPAuthRequired, ACPClient, ACPError
 from crabagent.core.acp.permission import handle_permission_request
 
@@ -328,7 +329,7 @@ async def run_acp_sub_agent(
                     await _flush_text("thinking")
         elif su == "tool_call":
             tc = params.get("toolCallId") or ""
-            title = params.get("title") or params.get("name") or ""
+            title = clean_tool_title(params.get("title") or params.get("name") or "")
             kind = params.get("kind") or ""
             raw = params.get("rawInput") or {}
             tool_calls[tc] = {"title": title, "kind": kind, "status": params.get("status", "")}
@@ -349,7 +350,11 @@ async def run_acp_sub_agent(
             tc = params.get("toolCallId") or ""
             status = str(params.get("status") or "")
             entry = tool_calls.setdefault(
-                tc, {"title": params.get("title") or params.get("name") or "", "kind": params.get("kind") or ""}
+                tc,
+                {
+                    "title": clean_tool_title(params.get("title") or params.get("name") or ""),
+                    "kind": params.get("kind") or "",
+                },
             )
             entry["status"] = status
             # Antigravity emits in_progress → pending → in_progress → completed/failed.
@@ -522,7 +527,13 @@ async def run_acp_sub_agent(
         _completion = max(int(_detail.get("outputTokens") or 0), 0)
         _reasoning = max(int(_detail.get("thoughtTokens") or 0), 0)
         if _detail:
-            usage["used"] = _uncached + _cached + _completion
+            # ``tokens`` on the end-of-turn event is the agent's context-window
+            # occupancy (agy's ``totalTokens``), not the turn's cost. The usage row
+            # below carries the full breakdown for the stats bar and usage page.
+            _occupancy = _detail.get("totalTokens")
+            usage["used"] = (
+                int(_occupancy) if isinstance(_occupancy, int) and _occupancy > 0 else _uncached + _cached + _completion
+            )
         # else: no final breakdown was sent (older agents) — keep whatever the
         # streamed usage_update reported rather than inventing a number.
         if _detail:

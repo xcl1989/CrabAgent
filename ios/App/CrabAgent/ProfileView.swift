@@ -58,6 +58,15 @@ struct ProfileView: View {
                     }
                 }
                 .accessibilityIdentifier("profile-search")
+                NavigationLink(destination: NotesPanelView()) {
+                    HStack {
+                        Label("我的笔记", systemImage: "note.text")
+                        Spacer()
+                        if !model.notes.isEmpty {
+                            Text("\(model.notes.count)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 NavigationLink(destination: MemoryPanelView()) {
                     HStack {
                         Label("助手记住的事", systemImage: "checkmark.bubble")
@@ -112,6 +121,7 @@ struct ProfileView: View {
                 Text(memory.content).font(.body)
                 HStack(spacing: 6) {
                     if memory.pinned { Text("常驻").font(.caption2).padding(.horizontal, 5).background(.teal.opacity(0.15), in: Capsule()) }
+                    if memory.syncScope == .sharedWithDesktop { Text("同步 Mac").font(.caption2).padding(.horizontal, 5).background(.blue.opacity(0.14), in: Capsule()).foregroundStyle(.blue) }
                     if !memory.allowsModelSend { Text("不发模型").font(.caption2).foregroundStyle(.orange) }
                     Text(memory.source == .userEdit ? "你添加的" : "来自对话").font(.caption2).foregroundStyle(.tertiary)
                 }
@@ -121,7 +131,17 @@ struct ProfileView: View {
                 .buttonStyle(.borderless).accessibilityLabel("编辑")
             Menu {
                 Button(memory.allowsModelSend ? "不再发给模型" : "允许发给模型") {
-                    Task { _ = await model.setMemorySendable(memory.id, !memory.allowsModelSend) }
+                    _Concurrency.Task { _ = await model.setMemorySendable(memory.id, !memory.allowsModelSend) }
+                }
+                if memory.allowsModelSend && memory.sensitivity != .private {
+                    Button(memory.syncScope == .sharedWithDesktop ? "改为仅保留本机" : "允许同步到 Mac") {
+                        _Concurrency.Task {
+                            let next: MemorySyncScope = memory.syncScope == .sharedWithDesktop ? .deviceOnly : .sharedWithDesktop
+                            if !(await model.setMemorySyncScope(memory.id, next)) {
+                                message = "含敏感信息的记忆不允许同步到桌面。"
+                            }
+                        }
+                    }
                 }
                 Button("删除", role: .destructive) {
                     Task { _ = await model.resolveMemory(memory.id, keep: false) }

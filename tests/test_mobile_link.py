@@ -299,3 +299,220 @@ async def test_fail_open_tasks_marks_only_this_sessions_open_agent_tasks(db):
     failed = (await db.execute(select(TaskRow).where(TaskRow.id == target["id"]))).scalar_one()
     assert "没有可用模型" in failed.warning_summary
     assert failed.active_run_id is None
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: workspace whitelist, capabilities, device SSE revocation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_handoff_workspace_whitelist_blocks_arbitrary_directories(db, tmp_path):
+    user = await _user(db)
+    ws_default = tmp_path / "default_ws"
+    ws_recent = tmp_path / "recent_ws"
+    ws_forbidden = tmp_path / "secret_dir"
+    for p in (ws_default, ws_recent, ws_forbidden):
+        p.mkdir()
+
+    await pairing.save_link_config(db, pairing.LinkConfig(default_workspace=str(ws_default)))
+    from crabagent.core.database import Conversation
+
+    db.add(Conversation(session_id="s-recent", user_id=user.id, title="recent", workspace=str(ws_recent)))
+    await db.commit()
+
+    assert await handoff._resolve_workspace(db, user, requested="") == str(ws_default.resolve())
+    assert await handoff._resolve_workspace(db, user, requested=str(ws_recent)) == str(ws_recent.resolve())
+
+    with pytest.raises(HTTPException) as exc:
+        await handoff._resolve_workspace(db, user, requested=str(ws_forbidden))
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_sse_device_revocation_check_blocks_revoked_device(db):
+    from crabagent.serve.api import event as event_api
+
+    pairing._pending.clear()
+    user = await _user(db)
+    issued = await pairing.create_pairing_code(user=user, db=db)
+    redeemed = await pairing.redeem_pairing_code(pairing.RedeemRequest(code=issued.code), db=db)
+    payload = decode_access_token(redeemed.access_token)
+    assert payload is not None
+
+    assert await event_api._check_device_not_revoked(db, payload, user.id) is True
+    await pairing.revoke_device(redeemed.device_id, user=user, db=db)
+    assert await event_api._check_device_not_revoked(db, payload, user.id) is False
+
+
+@pytest.mark.asyncio
+async def test_mobile_capabilities_lists_workspaces_agents_and_features(db, tmp_path):
+    from crabagent.core.database import AgentProfile, AppSetting, Conversation
+    from crabagent.serve.api import mobile_proxy
+
+    user = await _user(db)
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    await pairing.save_link_config(db, pairing.LinkConfig(default_workspace=str(ws)))
+    db.add(Conversation(session_id="s1", user_id=user.id, title="t", workspace=str(ws)))
+    db.add(
+        AgentProfile(
+            user_id=user.id,
+            name="coder",
+            display_name="Coder",
+            role="dev",
+            goal="code",
+            enabled=True,
+            icon="💻",
+        )
+    )
+    db.add(AgentProfile(user_id=user.id, name="disabled_one", display_name="Off", role="x", goal="x", enabled=False))
+    db.add(AppSetting(key="searxng_url", value="http://localhost:8080"))
+    await db.commit()
+
+    caps = await mobile_proxy.get_mobile_capabilities(user=user, db=db)
+    assert caps.default_workspace == str(ws)
+    assert str(ws.resolve()) in caps.recent_workspaces
+    names = [a.name for a in caps.agents]
+    assert "main" in names and "coder" in names and "disabled_one" not in names
+    assert caps.features.searxng is True
+
+
+@pytest.mark.asyncio
+async def test_memory_sync_upserts_pulls_remote_and_detects_conflicts(db):
+    from crabagent.core.database import AgentMemory
+    from crabagent.serve.api import memory as memory_api
+
+    user = await _user(db)
+    # Seed a desktop-side global memory
+    db.add(
+        AgentMemory(
+            user_id=user.id,
+            memory_type="user_profile",
+            agent_name="main",
+            category="preference",
+            key="desktop_pref",
+            content="桌面端偏好：代码用中文注释",
+            scope="global",
+            updated_at=datetime.datetime(2026, 12, 5, 10, 0, 0),
+        )
+    )
+    await db.commit()
+
+    # 1. Phone pushes a new shared memory and pulls desktop_pref
+    resp1 = await memory_api.sync_memories(
+        memory_api.MemorySyncRequest(
+            since=None,
+            upserts=[
+                memory_api.MobileMemoryUpsert(
+                    client_id="uuid-1", layer="profile", key="job", content="我是产品经理"
+                )
+            ],
+        ),
+        user=user,
+        db=db,
+    )
+    assert "uuid-1" in resp1.synced_ids
+    assert any(r.key == "desktop_pref" for r in resp1.remote_updates)
+    assert resp1.conflicts == []
+
+    # 2. Simulate desktop editing `job` after `since`, then phone pushing a conflicting edit
+    row = (
+        await db.execute(select(AgentMemory).where(AgentMemory.user_id == user.id, AgentMemory.key == "job"))
+    ).scalar_one()
+    row.content = "桌面修改：我是技术负责人"
+    row.updated_at = datetime.datetime(2026, 12, 5, 11, 30, 0)
+    await db.commit()
+
+    resp2 = await memory_api.sync_memories(
+        memory_api.MemorySyncRequest(
+            since="2026-12-05T11:00:00Z",
+            upserts=[
+                memory_api.MobileMemoryUpsert(
+                    client_id="uuid-1", layer="profile", key="job", content="手机修改：我是独立开发者"
+                )
+            ],
+        ),
+        user=user,
+        db=db,
+    )
+    assert len(resp2.conflicts) == 1
+    assert resp2.conflicts[0].desktop_content == "桌面修改：我是技术负责人"
+
+
+@pytest.mark.asyncio
+async def test_mobile_web_search_falls_back_to_ddgs_when_searxng_unavailable(db, monkeypatch):
+    from crabagent.core.agent.tools import web as web_tools
+    from crabagent.core.database import AppSetting
+    from crabagent.serve.api import mobile_proxy
+
+    user = await _user(db)
+    db.add(AppSetting(key="searxng_url", value="http://localhost:8888"))
+    await db.commit()
+
+    async def broken_searxng(query, limit, searxng_url):
+        raise RuntimeError("connection refused")
+
+    async def fake_ddgs(query, limit):
+        return [{"title": "DDGS Hit", "url": "https://example.com/ddgs", "snippet": "fallback ok"}]
+
+    monkeypatch.setattr(web_tools, "_search_searxng", broken_searxng)
+    monkeypatch.setattr(web_tools, "_search_duckduckgo", fake_ddgs)
+
+    resp = await mobile_proxy.mobile_web_search(
+        mobile_proxy.MobileWebSearchRequest(query="crabagent", limit=5),
+        user=user,
+        db=db,
+    )
+    assert len(resp.results) == 1
+    assert resp.results[0].title == "DDGS Hit"
+    assert resp.results[0].url == "https://example.com/ddgs"
+
+
+@pytest.mark.asyncio
+async def test_mobile_web_search_works_without_searxng_setting(db, monkeypatch):
+    from crabagent.core.agent.tools import web as web_tools
+    from crabagent.serve.api import mobile_proxy
+
+    user = await _user(db)
+
+    async def fake_ddgs(query, limit):
+        return [{"title": "Direct DDGS", "url": "https://example.com/direct", "snippet": "ok"}]
+
+    monkeypatch.setattr(web_tools, "_search_duckduckgo", fake_ddgs)
+
+    resp = await mobile_proxy.mobile_web_search(
+        mobile_proxy.MobileWebSearchRequest(query="hello", limit=3),
+        user=user,
+        db=db,
+    )
+    assert len(resp.results) == 1
+    assert resp.results[0].title == "Direct DDGS"
+
+
+@pytest.mark.asyncio
+async def test_mobile_web_fetch_scrapes_public_url_and_blocks_private_hosts(db, monkeypatch):
+    from crabagent.core.agent.tools import web as web_tools
+    from crabagent.serve.api import mobile_proxy
+
+    user = await _user(db)
+
+    async def fake_scrape(url: str, max_length: int = 10000, selector=None) -> str:
+        return f"# 上海天气\n{url}\n\n今天晴转多云，气温 12 到 19 度。"
+
+    monkeypatch.setattr(web_tools, "web_scrape", fake_scrape)
+
+    resp = await mobile_proxy.mobile_web_fetch(
+        mobile_proxy.MobileWebFetchRequest(url="https://example.com/weather"),
+        user=user,
+    )
+    assert resp.title == "上海天气"
+    assert "晴转多云" in resp.text
+
+    for bad_url in ("http://127.0.0.1:5210/api", "http://192.168.1.1/", "http://100.64.0.5/", "file:///etc/passwd"):
+        with pytest.raises(HTTPException) as exc:
+            await mobile_proxy.mobile_web_fetch(
+                mobile_proxy.MobileWebFetchRequest(url=bad_url),
+                user=user,
+            )
+        assert exc.value.status_code == 400

@@ -1,4 +1,5 @@
 import AgentCore
+import CoreSpotlight
 import EventKit
 import SwiftUI
 import UIKit
@@ -15,8 +16,9 @@ struct RootView: View {
     @State private var bootstrapped = false
     @State private var showingConversations = false
     @State private var personalPath: [PersonalPage] = []
-    private enum PersonalPage: Hashable { case memories, artifacts }
+    private enum PersonalPage: Hashable { case memories, artifacts, notes(String?) }
     @State private var ready = false
+    @State private var voiceTrigger = 0
     @State private var showBriefing = false
     @State private var prefillDraft: String?
     @State private var autoSend: AssistantAutoSend?
@@ -24,6 +26,7 @@ struct RootView: View {
     @State private var failedShares: [UUID] = []
     @State private var shareError: String?
     @State private var showingSearch = false
+    @State private var pendingDesktopNav: DesktopLinkInbox.Pending?
 
     enum Tab: Hashable { case today, desktop, chat, personal, settings }
 
@@ -33,14 +36,16 @@ struct RootView: View {
                 onChat: startChat,
                 onContinue: continueChat,
                 onMemories: { tab = .personal; personalPath = [.memories] },
+                onNotes: { tab = .personal; personalPath = [.notes(nil)] },
                 onSettings: { tab = .settings },
                 onOpenSuggestion: { openBriefing(id: $0) },
                 onTellAssistant: { tab = .personal; profileAddingRequested += 1 },
                 onSearch: { showingSearch = true },
-                prefillReminder: todayReminder
+                prefillReminder: todayReminder,
+                openVoiceRequest: voiceTrigger
             )
             .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
-            DesktopView()
+            DesktopView(pendingNavigation: $pendingDesktopNav)
                 .tabItem { Label("桌面", systemImage: "desktopcomputer") }.tag(Tab.desktop)
             ChatView(tab: $tab, ready: ready, autoSend: $autoSend) { showingConversations = true }
                 .sheet(isPresented: $showingConversations) { ConversationListView() }
@@ -58,7 +63,12 @@ struct RootView: View {
         ))
         .approvalSheet()
         .sheet(isPresented: $showingSearch) {
-            SearchView(tab: $tab, onOpenConversation: { id in continueChat(id) }, onOpenMemories: { personalPath = [.memories] })
+            SearchView(
+                tab: $tab,
+                onOpenConversation: { id in continueChat(id) },
+                onOpenMemories: { personalPath = [.memories] },
+                onOpenNotes: { personalPath = [.notes(nil)] }
+            )
         }
         .sheet(isPresented: $showBriefing) {
             BriefingCard(
@@ -92,8 +102,14 @@ struct RootView: View {
                 // once bootstrapped; warm: import right away.
                 OpenInInbox.revision &+= 1
                 _Concurrency.Task { await drainOpenIn() }
+            } else if url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "voice" {
+                tab = .today
+                voiceTrigger &+= 1
             } else if DesktopLinkInbox.handle(url: url) {
                 tab = .desktop
+                if let pending = DesktopLinkInbox.take() {
+                    pendingDesktopNav = pending
+                }
             } else if AssistantInbox.handle(url: url) {
                 // Cold start: the box is consumed by the drain loop once ready.
                 // Warm: wake the loop immediately so it does not wait a tick.
@@ -109,6 +125,16 @@ struct RootView: View {
         }
         .task(id: "siri-inbox") { await drainAssistantInbox() }
         .task(id: "desktop-inbox") { await openPendingDesktopLink() }
+        .onContinueUserActivity(CSSearchableItemActionType) { activity in
+            guard let target = SpotlightIndexer.parse(activity: activity) else { return }
+            switch target {
+            case .note(let id):
+                tab = .personal
+                personalPath = [.notes(id)]
+            case .conversation(let id):
+                continueChat(id)
+            }
+        }
     }
 
     /// Consume whatever Siri delivered. Cold start: the intent ran before
@@ -246,6 +272,13 @@ struct RootView: View {
             }
         }
         if phase == .active {
+            // Drain any todos completed from the interactive Home Screen widget.
+            let completedFromWidget = WidgetSnapshotStore.drainWidgetCompletions()
+            if !completedFromWidget.isEmpty {
+                _Concurrency.Task {
+                    for id in completedFromWidget { _ = await model.completeTodo(id, true) }
+                }
+            }
             // Documents imported before a model was configured get their
             // digest once one exists.
             _Concurrency.Task { await model.digestPendingDocuments() }
@@ -315,11 +348,12 @@ struct RootView: View {
 
     /// A notification tapped while the app was cold: route once the UI exists.
     private func openPendingDesktopLink() async {
-        guard let pending = DesktopLinkInbox.take() else { return }
-        tab = .desktop
-        if let requestKey = pending.requestKey {
-            // The DesktopView refreshes on appear; nothing else to do here.
-            _ = requestKey
+        while true {
+            if ready, let pending = DesktopLinkInbox.take() {
+                tab = .desktop
+                pendingDesktopNav = pending
+            }
+            do { try await _Concurrency.Task.sleep(for: .milliseconds(300)) } catch { return }
         }
     }
 
@@ -334,12 +368,13 @@ struct RootView: View {
     }
 
     private var personalView: some View {
-        NavigationStack {
+        NavigationStack(path: $personalPath) {
             ProfileView(addRequest: profileAddingRequested, onSearch: { showingSearch = true })
                 .navigationDestination(for: PersonalPage.self) { page in
                     switch page {
                     case .memories: MemoryPanelView()
                     case .artifacts: ArtifactPanelView()
+                    case .notes(let id): NotesPanelView(initialNoteID: id)
                     }
                 }
         }
@@ -368,8 +403,14 @@ struct RootView: View {
                     NavigationLink(destination: ProviderSettingsView()) {
                         Label("模型设置", systemImage: "sparkles")
                     }
+                    NavigationLink(destination: UsageStatsView()) {
+                        Label("用量统计", systemImage: "chart.bar")
+                    }
                     NavigationLink(destination: DesktopSettingsView()) {
                         Label("手机联动", systemImage: "desktopcomputer")
+                    }
+                    NavigationLink(destination: DiagnosticsView()) {
+                        Label("诊断与存储", systemImage: "internaldrive")
                     }
                 }
             }.navigationTitle("设置")

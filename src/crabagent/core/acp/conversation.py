@@ -21,7 +21,7 @@ import os
 import time
 from typing import Any
 
-from crabagent.core.acp.artifacts import inline_local_images
+from crabagent.core.acp.artifacts import clean_tool_title, drop_repeated_prefix, inline_local_images
 from crabagent.core.acp.client import ACPAuthRequired, ACPClient, ACPError
 from crabagent.core.acp.manager import (
     CLIENT_NAME,
@@ -91,6 +91,11 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
     # in step — finalising with the whole-turn text used to overwrite *every*
     # open bubble with the concatenated text, which rendered as a duplicated reply.
     segment_text = [""]
+    # The last closed bubble's text. agy sometimes announces a half sentence, dispatches
+    # a parallel sub-task in between, and then says the whole sentence again — the two
+    # bubbles then render as "Swift 全部" followed by "Swift 全部 118 个测试通过…". When a
+    # new segment *starts with* the previous one, that repeated prefix is dropped.
+    last_segment = [""]
     # Text already closed as a bubble but not yet persisted. It becomes the
     # ``content`` of the assistant row that *declares* the next tool call, so the
     # DB rows replay in the same order the stream showed:
@@ -119,11 +124,14 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
         seg = segment_text[0]
         segment_text[0] = ""
         if seg:
-            md = inline_local_images(seg)
+            md = drop_repeated_prefix(inline_local_images(seg), last_segment[0])
+            last_segment[0] = md
             pending_segment[0] = md
             # text_done replaces the bubble's streamed content wholesale, so this is
             # where bare image paths become inline Markdown (the streamed chunks may
             # have split a path across deltas, which is why we wait for the segment).
+            # It is also what corrects a prefix that was streamed twice before the
+            # segment closed — the bubble ends up with the de-duplicated text.
             await context.event_bus.emit(AgentEvent(type=EventType.TEXT_DONE, data={"text": md}))
 
     def _display_name(entry: dict[str, Any]) -> str:
@@ -136,7 +144,9 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
         tc = params.get("toolCallId") or f"tc{tool_seq}"
         tool_seq += 1
         entry = tool_calls.setdefault(tc, {})
-        entry.setdefault("title", params.get("title") or params.get("name") or "")
+        # agy serialises its orchestration tools' task list into ``title``; the card
+        # header must show the sub-task names, not a wall of JSON.
+        entry.setdefault("title", clean_tool_title(params.get("title") or params.get("name") or ""))
         entry.setdefault("kind", params.get("kind") or "")
         entry["status"] = params.get("status", entry.get("status", ""))
         if params.get("rawInput") is not None and "args" not in entry:
@@ -250,6 +260,17 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
             u = params.get("usage") if isinstance(params.get("usage"), dict) else params
             if isinstance(u.get("used"), int):
                 usage["used"] = u["used"]
+                context.visible_tokens = int(u["used"])
+                # Surface progress mid-turn: agy reports context occupancy as the turn
+                # runs, and without this the stats bar stays empty until the whole turn
+                # ends. The event carries the running total so the UI can show it
+                # without a DB write — the real breakdown is persisted once, at the end.
+                await context.event_bus.emit(
+                    AgentEvent(
+                        type=EventType.ITERATION_END,
+                        data={"iteration": 1, "visible_tokens": context.visible_tokens},
+                    )
+                )
 
     async def _on_notification(method: str, params: dict[str, Any]) -> None:
         if method == "session/update":
@@ -364,13 +385,14 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
         context.accumulated_completion = completion
         context.accumulated_reasoning = reasoning
 
-        # What this turn actually consumed — NOT agy's ``totalTokens``, which is the
-        # agent's context-window *occupancy* (the whole accumulated history plus every
-        # file it read). Reporting that as the turn's cost made the stats bar and
-        # ``agent_runs.tokens_used`` grow into the hundreds of thousands for a turn
-        # that really spent a few thousand.
-        consumed = prompt + completion
-        context.visible_tokens = consumed
+        # The end-of-turn capsule shows the agent's current context-window occupancy,
+        # which is what agy's ``totalTokens`` means (the whole accumulated history plus
+        # every file it read). It answers "how full is the window", not "what did this
+        # cost" — the chat stats bar reports cumulative spend from ``token_usage``.
+        total = detail.get("totalTokens") or usage.get("used")
+        context.visible_tokens = (
+            int(total) if isinstance(total, int) and total > 0 else uncached + cached + completion
+        )
 
         # Persist through the same pipeline the LLM loop uses, so the chat stats bar
         # and the usage page show external agents too. One row per turn: agy reports a

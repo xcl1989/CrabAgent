@@ -42,6 +42,29 @@ public final class ProviderStore: @unchecked Sendable {
         all.first { $0.enabled } ?? all.first
     }
 
+    /// Promote an existing provider to be the default (first enabled) entry
+    /// and optionally update its active model / reasoning effort.
+    @discardableResult
+    public func setDefault(id: String, model: String? = nil, reasoningEffort: String?? = nil) throws -> ProviderInstance? {
+        lock.lock(); defer { lock.unlock() }
+        guard let index = instances.firstIndex(where: { $0.id == id }) else { return nil }
+        let previous = instances
+        var target = instances.remove(at: index)
+        target.enabled = true
+        if let model, !model.isEmpty { target.defaultModel = model }
+        if let effort = reasoningEffort { target.reasoningEffort = effort }
+        target.revision += 1
+        instances.insert(target, at: 0)
+        do {
+            try persistLocked()
+        } catch {
+            instances = previous
+            throw error
+        }
+        notifyChanged()
+        return target
+    }
+
     /// Create or update. When `apiKey` is non-nil it is written to Keychain
     /// under a fresh ref (old ref removed) and never kept in memory.
     @discardableResult

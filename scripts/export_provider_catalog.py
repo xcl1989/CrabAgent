@@ -45,14 +45,40 @@ IOS_STATUS: dict[str, str] = {
     "chatgpt": "not_verified",       # needs official SIWC callback + commercial agreement
     "opencode-go": "supported",
     "openai": "gateway_required",    # user must run their own trusted gateway
-    "anthropic": "not_verified",
+    "anthropic": "supported",        # AnthropicAdapter (/v1/messages) added in Phase 1.5
     "zhipu": "supported",            # standard endpoint only; Coding Plan variant stays closed
     "deepseek": "supported",
-    "minimax": "not_verified",
-    "volcengine": "not_verified",
-    "bailian": "not_verified",
-    "kimi": "not_verified",          # Moonshot open platform; Kimi Code Plan needs vendor approval
+    "minimax": "supported",
+    "volcengine": "supported",
+    "bailian": "supported",
+    "kimi": "supported",             # Moonshot open platform; Kimi Code Plan stays in CLOSED_VARIANTS
     "stepfun": "not_verified",
+}
+
+PROTOCOL: dict[str, str] = {
+    "anthropic": "anthropic_messages",
+}
+
+PRESET_MODELS: dict[str, list[str]] = {
+    "deepseek": ["deepseek-chat", "deepseek-reasoner"],
+    "zhipu": ["glm-4.5", "glm-4.5-flash", "glm-4v-plus"],
+    "opencode-go": ["deepseek-v4.1-flash", "kimi-k2.5", "glm-5"],
+    "anthropic": ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+    "openai": ["gpt-4o", "gpt-4.1", "o4-mini"],
+    "bailian": ["qwen-max", "qwen-plus", "qwen-vl-max"],
+    "kimi": ["moonshot-v1-auto", "kimi-k2-0711-preview"],
+    "volcengine": ["doubao-1-5-pro-32k", "deepseek-r1"],
+    "minimax": ["MiniMax-M1", "MiniMax-Text-01"],
+}
+
+SUPPORTS_VISION: dict[str, bool] = {
+    "deepseek": False,
+}
+
+SUPPORTS_REASONING_EFFORT: dict[str, bool] = {
+    "openai": True,
+    "anthropic": True,
+    "zhipu": True,
 }
 
 # Billing channel overrides. Default: oauth → subscription, api_key → usage.
@@ -101,6 +127,10 @@ def build() -> dict:
                     ptype, "subscription" if entry.get("auth_type") == "oauth" else "usage"
                 ),
                 "ios_status": IOS_STATUS[ptype],
+                "protocol": PROTOCOL.get(ptype, "openai_chat"),
+                "preset_models": PRESET_MODELS.get(ptype, []),
+                "supports_vision": SUPPORTS_VISION.get(ptype, True),
+                "supports_reasoning_effort": SUPPORTS_REASONING_EFFORT.get(ptype, False),
             }
         )
     return {"version": 1, "providers": providers}

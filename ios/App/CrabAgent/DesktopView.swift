@@ -6,16 +6,40 @@ import UniformTypeIdentifiers
 /// Everything here degrades to a clear message when the Mac is off the tailnet.
 struct DesktopView: View {
     @Environment(AppModel.self) private var model
+    @Binding var pendingNavigation: DesktopLinkInbox.Pending?
     @State private var showPairing = false
-    @State private var detailTask: DesktopTask?
-    @State private var confirm: DesktopRequest?
+    @State private var showNewHandoff = false
+    @State private var detailTarget: DetailTarget?
+    @State private var confirmTarget: ConfirmTarget?
+    @State private var sessionTarget: SessionTarget?
+    @State private var deepLinkNotice: String?
 
-    private var link: DesktopLink { model.desktop }
+    private struct SessionTarget: Identifiable {
+        let desktopID: UUID?
+        let session: DesktopSessionSummary
+        var id: String { "\(desktopID?.uuidString ?? "legacy")-\(session.sessionID)" }
+    }
+
+    private struct DetailTarget: Identifiable {
+        let desktopID: UUID?
+        let task: DesktopTask
+        var id: String { "\(desktopID?.uuidString ?? "legacy")-\(task.id)" }
+    }
+
+    private struct ConfirmTarget: Identifiable {
+        let desktopID: UUID?
+        let request: DesktopRequest
+        var id: String { "\(desktopID?.uuidString ?? "legacy")-\(request.requestKey)" }
+    }
+
+    private var activeDesktopID: UUID? { model.desktops.activeID }
+    private var link: DesktopLink { model.desktops.activeLink ?? model.desktop }
+    private var isPaired: Bool { model.desktops.hasDesktop || model.desktop.isPaired }
 
     var body: some View {
         NavigationStack {
             Group {
-                if !link.isPaired {
+                if !isPaired {
                     unpaired
                 } else {
                     paired
@@ -24,8 +48,10 @@ struct DesktopView: View {
             .navigationTitle("桌面")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if link.isPaired {
-                    ToolbarItem(placement: .topBarTrailing) {
+                if isPaired {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button { showNewHandoff = true } label: { Image(systemName: "square.and.pencil") }
+                            .accessibilityLabel("交给 Mac 新任务")
                         Button { showPairing = true } label: { Image(systemName: "plus") }
                             .accessibilityLabel("添加电脑")
                     }
@@ -33,15 +59,34 @@ struct DesktopView: View {
             }
             .sheet(isPresented: $showPairing) {
                 PairingView()
-                    .onDisappear { Task { await link.refresh() } }
+                    .onDisappear { _Concurrency.Task { await link.probe(); await link.refresh() } }
             }
-            .sheet(item: $detailTask) { task in DesktopTaskView(task: task) }
-            .sheet(item: $confirm) { request in
-                RequestDecisionSheet(request: request) { decision, answer in
-                    Task { await decide(request, decision: decision, answer: answer) }
+            .sheet(isPresented: $showNewHandoff) {
+                DesktopHandoffSheet(desktopID: activeDesktopID) { _ in
+                    _Concurrency.Task { await link.refresh() }
                 }
             }
-            .task(id: link.isPaired) { await link.probe(); await link.refresh() }
+            .sheet(item: $detailTarget) { target in
+                DesktopTaskView(task: target.task, desktopID: target.desktopID)
+            }
+            .sheet(item: $sessionTarget) { target in
+                DesktopSessionView(session: target.session, desktopID: target.desktopID)
+            }
+            .sheet(item: $confirmTarget) { target in
+                RequestDecisionSheet(request: target.request) { decision, answer in
+                    _Concurrency.Task { await decide(target.request, desktopID: target.desktopID, decision: decision, answer: answer) }
+                }
+            }
+            .task(id: activeDesktopID) {
+                guard isPaired else { return }
+                await link.probe()
+                await link.refresh()
+                await handlePendingNavigationIfNeeded()
+                await subscribeGlobalSSE()
+            }
+            .task(id: pendingNavigation?.token) {
+                await handlePendingNavigationIfNeeded()
+            }
             .refreshable { await link.probe(); await link.refresh() }
         }
     }
@@ -70,18 +115,31 @@ struct DesktopView: View {
         List {
             desktopsSection
             statusSection
+            if let notice = deepLinkNotice {
+                Section {
+                    HStack {
+                        Label(notice, systemImage: "info.circle").foregroundStyle(.teal).font(.footnote)
+                        Spacer()
+                        Button("知道了") { deepLinkNotice = nil }.font(.caption)
+                    }
+                }
+            }
             if let error = link.lastError {
                 Section { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.footnote) }
             }
             requestsSection
             tasksSection
+            if !link.sessions.isEmpty { sessionsSection }
             Section {
                 Button(role: .destructive) {
-                    model.desktops.remove(model.desktops.activeID ?? UUID())
+                    if let activeID = model.desktops.activeID {
+                        model.desktops.remove(activeID)
+                    }
+                    if !model.desktops.hasDesktop { model.desktop.unpair() }
                 } label: { Text("移除这台电脑") }
-                    .disabled(model.desktops.activeID == nil)
+                    .disabled(!isPaired)
             } footer: {
-                Text("工作区：\(link.config?.defaultWorkspace ?? "未设置")")
+                Text("工作区：\(link.config?.defaultWorkspace.isEmpty == false ? link.config!.defaultWorkspace : "未设置")")
             }
         }
     }
@@ -108,6 +166,7 @@ struct DesktopView: View {
             }
             .onDelete { indexSet in
                 for index in indexSet { model.desktops.remove(model.desktops.desktops[index].id) }
+                if !model.desktops.hasDesktop { model.desktop.unpair() }
             }
         } header: { Text("已连接的电脑") } footer: {
             Text("在对话里让助手做事，它判断需要电脑时会问你要交给哪台。这里只管理连接。")
@@ -154,7 +213,7 @@ struct DesktopView: View {
                 Text("没有等你处理的事").foregroundStyle(.secondary).font(.footnote)
             }
             ForEach(link.requests) { request in
-                Button { confirm = request } label: { RequestRow(request: request) }
+                Button { confirmTarget = ConfirmTarget(desktopID: activeDesktopID, request: request) } label: { RequestRow(request: request) }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("desktop-request-\(request.requestKey)")
             }
@@ -168,26 +227,95 @@ struct DesktopView: View {
             if link.tasks.isEmpty {
                 Text("还没有任务").foregroundStyle(.secondary).font(.footnote)
             }
-            ForEach(openTasks) { task in TaskRow(task: task) { detailTask = task } }
+            ForEach(openTasks) { task in TaskRow(task: task) { detailTarget = DetailTarget(desktopID: activeDesktopID, task: task) } }
             if !doneTasks.isEmpty {
                 DisclosureGroup("已完成（\(doneTasks.count)）") {
-                    ForEach(doneTasks) { task in TaskRow(task: task) { detailTask = task } }
+                    ForEach(doneTasks) { task in TaskRow(task: task) { detailTarget = DetailTarget(desktopID: activeDesktopID, task: task) } }
                 }
             }
         } header: { Text("任务") }
     }
 
+    private var sessionsSection: some View {
+        Section("桌面最近会话") {
+            ForEach(link.sessions.prefix(6)) { session in
+                Button {
+                    sessionTarget = SessionTarget(desktopID: activeDesktopID, session: session)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(session.title.isEmpty ? "未命名会话" : session.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let ws = session.workspace, !ws.isEmpty {
+                            Text((ws as NSString).lastPathComponent)
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func subscribeGlobalSSE() async {
+        guard let stream = link.eventStream(sessionID: nil) else { return }
+        do {
+            for try await event in stream {
+                switch event {
+                case .taskUpdated, .confirmRequest, .inputRequest:
+                    await link.refresh()
+                default:
+                    break
+                }
+            }
+        } catch {
+            // Non-fatal: pull-to-refresh or foreground revisit restores state.
+        }
+    }
+
     private var openTasks: [DesktopTask] { link.tasks.filter(\.isOpen) }
     private var doneTasks: [DesktopTask] { link.tasks.filter { !$0.isOpen } }
 
-    private func decide(_ request: DesktopRequest, decision: DesktopLink.Decision, answer: String) async {
+    private func decide(_ request: DesktopRequest, desktopID: UUID?, decision: DesktopLink.Decision, answer: String) async {
+        let targetLink = desktopID.flatMap { model.desktops.link(for: $0) } ?? link
         do {
-            try await link.decide(request, decision: decision, answer: answer)
-            await link.refresh()
+            try await targetLink.decide(request, decision: decision, answer: answer)
+            await targetLink.refresh()
         } catch let e as DesktopLinkError {
             model.lastError = e.message
         } catch {
             model.lastError = error.localizedDescription
+        }
+    }
+
+    private func handlePendingNavigationIfNeeded() async {
+        guard let pending = pendingNavigation, isPaired else { return }
+        pendingNavigation = nil
+        if let host = pending.desktopHost, let matched = model.desktops.desktop(matchingHost: host) {
+            model.desktops.setActive(matched.id)
+        }
+        let targetDesktopID = model.desktops.activeID
+        let targetLink = targetDesktopID.flatMap { model.desktops.link(for: $0) } ?? link
+        await targetLink.refresh()
+        if let key = pending.requestKey, !key.isEmpty {
+            if let req = targetLink.requests.first(where: { $0.requestKey == key }) {
+                confirmTarget = ConfirmTarget(desktopID: targetDesktopID, request: req)
+                deepLinkNotice = nil
+                return
+            } else {
+                deepLinkNotice = "这条审批请求已在其他端处理或已过期。"
+            }
+        }
+        if let taskID = pending.taskID {
+            if let existing = targetLink.tasks.first(where: { $0.id == taskID }) {
+                detailTarget = DetailTarget(desktopID: targetDesktopID, task: existing)
+                return
+            }
+            if let fetched = try? await targetLink.task(id: taskID) {
+                detailTarget = DetailTarget(desktopID: targetDesktopID, task: fetched)
+                return
+            }
+            deepLinkNotice = "找不到任务 #\(taskID)（可能已被删除或桌面离线）。"
         }
     }
 }

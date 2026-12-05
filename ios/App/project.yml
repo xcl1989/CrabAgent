@@ -22,6 +22,10 @@ targets:
     platform: iOS
     sources:
       - path: CrabAgent
+        excludes:
+          - PrivacyInfo.xcprivacy
+      - path: CrabAgent/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: ShareSupport
       - path: ../../contracts/provider/catalog.json
         buildPhase: resources
@@ -54,6 +58,7 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         ITSAppUsesNonExemptEncryption: false
+        NSSupportsLiveActivities: true
         CFBundleURLTypes:
           - CFBundleURLName: com.crabagent.ios.assistant
             CFBundleURLSchemes: [crabagent]
@@ -82,6 +87,11 @@ targets:
               - public.bmp
               - org.webmproject.webp
               - public.image
+          - CFBundleTypeName: Office 文档
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.openxmlformats.wordprocessingml.document
+              - org.openxmlformats.spreadsheetml.sheet
           - CFBundleTypeName: 文本文件
             LSHandlerRank: Alternate
             LSItemContentTypes:
@@ -97,7 +107,7 @@ targets:
               - public.comma-separated-values-text
         LSSupportsOpeningDocumentsInPlace: false
         NSCalendarsFullAccessUsageDescription: 用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。
-        NSCameraUsageDescription: 用于扫描桌面 CrabAgent 的配对二维码。相机画面只在本机识别，不会保存或上传。
+        NSCameraUsageDescription: 用于扫描桌面配对二维码、扫描纸质文稿或拍照向助手提问。照片仅在用户主动发送时传给所选模型，不会自动上传。
         NSSpeechRecognitionUsageDescription: 用于把你说的话转成文字。识别优先在本机完成；只有系统没有当前语言的离线模型时才会经过苹果的服务器，此时界面会提示。录音不会保存。
         NSMicrophoneUsageDescription: 用于语音速记：按住说话，转成文字后可以整理成待办。录音不会保存，也不会上传。
         NSRemindersFullAccessUsageDescription: 用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。
@@ -120,6 +130,8 @@ targets:
     platform: iOS
     sources:
       - path: CrabAgentWidget
+      - path: ShareSupport/DesktopTaskActivityAttributes.swift
+      - path: ShareSupport/WidgetSnapshot.swift
     dependencies:
       - package: CrabAgentCore
         product: AgentCore
@@ -159,6 +171,8 @@ targets:
               extensionItems.@count == 1 AND SUBQUERY(extensionItems, $item,
                 ($item.attachments.@count == 1 AND SUBQUERY($item.attachments, $attachment,
                   ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf" OR
+                  ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.openxmlformats.wordprocessingml.document" OR
+                  ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.openxmlformats.spreadsheetml.sheet" OR
                   ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR
                   ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text"
                 ).@count == 1) OR ($item.attachments.@count == 0 AND $item.attributedContentText != nil)

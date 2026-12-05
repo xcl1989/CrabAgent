@@ -8,6 +8,7 @@ happened on the first attempt).
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from crabagent.core.acp.artifacts import inline_local_images
@@ -144,3 +145,57 @@ def test_parse_usage_handles_used_labels_and_junk():
         }
     ]
     assert parse_usage_output("") == []
+
+
+# ── tool title / repeated prefix (display clean-up) ──────────────────────────
+
+
+def test_clean_tool_title_extracts_subtask_names_from_json():
+    """Regression: agy's orchestration tools serialise the task list into ``title``;
+    the card header showed ``[{"status":"done","title":"Reproduce web`` cut mid-string."""
+    from crabagent.core.acp.artifacts import clean_tool_title
+
+    raw = '[{"status":"done","title":"Reproduce web crash"},{"status":"pending","title":"Fix it"}]'
+    assert clean_tool_title(raw) == "Reproduce web crash / Fix it"
+
+
+def test_clean_tool_title_folds_long_task_lists_and_counts_nameless_ones():
+    from crabagent.core.acp.artifacts import clean_tool_title
+
+    many = json.dumps([{"title": f"step {i}"} for i in range(5)])
+    assert clean_tool_title(many) == "step 0 / step 1 / step 2 +2"
+    assert clean_tool_title('[{"status":"done"},{"status":"pending"}]') == "2 个子任务"
+    assert clean_tool_title('{"title":"single object"}') == "single object"
+
+
+def test_clean_tool_title_leaves_prose_and_junk_alone():
+    from crabagent.core.acp.artifacts import clean_tool_title
+
+    assert clean_tool_title("ls -la") == "ls -la"
+    assert clean_tool_title("Build CrabAgent iOS app for iPhone") == "Build CrabAgent iOS app for iPhone"
+    assert clean_tool_title("") == ""
+    # Starts like JSON but does not parse: show it verbatim rather than hiding it.
+    assert clean_tool_title('[{"status":"done","title":"Reproduce web') == '[{"status":"done","title":"Reproduce web'
+
+
+def test_drop_repeated_prefix_strips_a_half_sentence_said_twice():
+    """Regression: "Swift 全部" → tool card → "Swift 全部 118 个测试通过…" rendered as
+    a stutter; the second bubble already contained everything the first one said."""
+    from crabagent.core.acp.artifacts import drop_repeated_prefix
+
+    prev = "Swift 全部"
+    full = "Swift 全部 118 个测试通过，正在增量编译 iOS App。"
+    assert drop_repeated_prefix(full, prev) == "118 个测试通过，正在增量编译 iOS App。"
+
+
+def test_drop_repeated_prefix_keeps_legitimate_text():
+    from crabagent.core.acp.artifacts import drop_repeated_prefix
+
+    # Not a prefix → a deliberate recap stays intact.
+    assert drop_repeated_prefix("B", "A") == "B"
+    # Too short to be a half sentence → a short answer is never eaten.
+    assert drop_repeated_prefix("好的，这就开始", "好的") == "好的，这就开始"
+    assert drop_repeated_prefix("anything", "") == "anything"
+    assert drop_repeated_prefix("", "prev") == ""
+    # Identical text has nothing left to say: keep it rather than blanking the bubble.
+    assert drop_repeated_prefix("Swift 全部", "Swift 全部") == "Swift 全部"

@@ -260,6 +260,32 @@ async def test_run_acp_sub_agent_streams_and_returns(tmp_path: Path, monkeypatch
     assert "## Your Task\nsummarize repo" in prompt["params"]["prompt"][0]["text"]
 
 
+async def test_sub_agent_tool_call_cleans_json_title(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: agy's orchestration tools serialise the task list into ``title``; the
+    sub-agent card must show the sub-task names, not ``[{"status":"done",...``."""
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {
+                    "notify": "tool_call",
+                    "title": '[{"status":"done","title":"Reproduce web crash"},{"status":"pending","title":"Fix it"}]',
+                    "kind": "other",
+                    "toolCallId": "m1",
+                },
+                {"notify": "tool_call_update", "toolCallId": "m1", "status": "completed", "content": []},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _FakeContext(tmp_path)
+    from crabagent.core.acp.manager import run_acp_sub_agent
+
+    await run_acp_sub_agent("antigravity", "go", ctx, _agent_def(), sub_id="antigravity_x", session_id="")
+    call = next(e.data for e in ctx.event_bus.events if e.type.value == "sub_agent_tool_call")
+    assert call["name"] == "other:Reproduce web crash / Fix it"
+
+
 async def test_run_acp_sub_agent_bubbles_permission_to_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv(
         "FAKE_ACP_SCRIPT",
@@ -624,8 +650,12 @@ async def test_permission_bridge_honours_confirm_arity():
     assert decision["outcome"]["optionId"] == "allow"
 
 
-async def test_sub_agent_usage_is_cost_not_context_occupancy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """A delegated ACP call reports what it consumed, not agy's context occupancy."""
+async def test_sub_agent_end_event_reports_context_occupancy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The end-of-turn event's ``tokens`` is context occupancy; the usage row has cost.
+
+    Two different questions: "how full is the window" (capsule / event) versus "what
+    did this spend" (the usage record the stats bar adds up).
+    """
     monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "ok"}]))
     monkeypatch.setenv(
         "FAKE_ACP_USAGE",
@@ -638,9 +668,9 @@ async def test_sub_agent_usage_is_cost_not_context_occupancy(tmp_path: Path, mon
     await run_acp_sub_agent("antigravity", "t", ctx, _agent_def(), sub_id="s", session_id="")
 
     end = next(e.data for e in ctx.event_bus.events if e.type.value == "sub_agent_end")
-    assert end["tokens"] == 350, "turn cost, not the 700k occupancy"
+    assert end["tokens"] == 700_000, "event carries context occupancy"
 
-    # The parent's usage pipeline receives the row, so the usage page can show it.
+    # ...while the usage row records what the call actually consumed.
     assert len(ctx.usage_records) == 1
     record = ctx.usage_records[0]
     assert record["prompt_tokens"] == 300

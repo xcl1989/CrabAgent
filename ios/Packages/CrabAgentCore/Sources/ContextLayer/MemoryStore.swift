@@ -200,7 +200,37 @@ public actor MemoryStore {
         mutate { state in
             guard let i = state.memories.firstIndex(where: { $0.id == id }) else { return }
             state.memories[i].allowsModelSend = allowed
+            if !allowed { state.memories[i].syncScope = .deviceOnly }
             state.memories[i].revision += 1
+        }
+    }
+
+    /// Toggle whether a memory participates in Tailscale desktop sync.
+    /// Sensitive, private, or unsent memories are locked to `.deviceOnly`.
+    @discardableResult
+    public func setSyncScope(id: UUID, _ scope: MemorySyncScope) -> Bool {
+        update { state in
+            guard let i = state.memories.firstIndex(where: { $0.id == id }) else { return false }
+            let m = state.memories[i]
+            if scope == .sharedWithDesktop {
+                guard m.allowsModelSend, m.sensitivity != .private, m.confidence == .asserted,
+                      !MemoryWriter.sensitivePatterns.contains(where: { m.content.localizedCaseInsensitiveContains($0) }) else {
+                    return false
+                }
+            }
+            state.memories[i].syncScope = scope
+            state.memories[i].revision += 1
+            return true
+        }
+    }
+
+    @discardableResult
+    public func markSynced(id: UUID, remoteID: Int?, at date: Date = Date()) -> Bool {
+        update { state in
+            guard let i = state.memories.firstIndex(where: { $0.id == id }) else { return false }
+            state.memories[i].remoteMemoryID = remoteID ?? state.memories[i].remoteMemoryID
+            state.memories[i].lastSyncedAt = date
+            return true
         }
     }
 

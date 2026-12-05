@@ -43,16 +43,28 @@ struct ApprovalSheet: ViewModifier {
     private var title: String {
         switch pending?.toolName {
         case "create_reminder": return "添加到提醒事项？"
+        case "create_todo": return "添加这条待办？"
+        case "complete_todo": return "标记这条待办已完成？"
         default: return "保存这份成果？"
         }
     }
 
     private func confirmLabel(for request: PendingApproval) -> String {
-        request.toolName == "create_reminder" ? "添加提醒" : "保存成果"
+        switch request.toolName {
+        case "create_reminder": return "添加提醒"
+        case "create_todo": return "添加待办"
+        case "complete_todo": return "标记完成"
+        default: return "保存成果"
+        }
     }
 
     private func cancelLabel(for request: PendingApproval) -> String {
-        request.toolName == "create_reminder" ? "不添加" : "不保存"
+        switch request.toolName {
+        case "create_reminder": return "不添加"
+        case "create_todo": return "不添加"
+        case "complete_todo": return "取消"
+        default: return "不保存"
+        }
     }
 
     private func decide(_ request: PendingApproval) async -> Bool {

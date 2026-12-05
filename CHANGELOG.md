@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.2] — iOS companion upgrade, Antigravity stream clean-up (2026-12-05)
+
+### Fixed
+
+- **Antigravity tool cards showed raw JSON as their title.** agy fills a tool call's `title` with a plain description for ordinary tools, but for its own orchestration tools it serialises the whole task list instead — the card header read `tool [{"status":"done","title":"Reproduce web` and was cut off mid-string. A title that parses as JSON is now reduced to its sub-task names (`Reproduce web crash / Fix it`, long lists folded to `+N`); every other title is untouched. Applies to both the conversation and the delegation path, and to the persisted rows so the card reads the same after a reload.
+- **Antigravity replies stuttered across tool cards.** agy sometimes announces a half sentence, dispatches a sub-task in between, and then says the whole sentence again — the chat showed "Swift 全部" followed by "Swift 全部 118 个测试通过…". When a new text bubble *starts with* the whole previous bubble (and that one is long enough to be a half sentence), the repeated prefix is dropped from the bubble's closing `TEXT_DONE` and from the stored message. A deliberate recap that is not a verbatim prefix is left alone.
+- **Chat stats bar for external agents.** Antigravity reports context-window occupancy while the turn runs and only persists usage when it ends, so the bar stayed empty throughout a long turn. It now shows the live occupancy mid-turn (labelled as such) and the real totals once the turn ends.
+- Tool card headers for external agents show a verb plus the step (`run`, `read`, `edit`…) instead of agy's internal `execute:…`; agy's machinery flags (`BypassSandbox`, `WaitMsBeforeAsync`, `Cwd`…) no longer leak into the header as a bare "true". Long results collapse behind "Show all N lines".
+- **Web search bypassed the proxy for the wrong host.** The category proxy was applied to every search, including a SearXNG instance on `localhost` / `127.0.0.1` — which a proxy cannot reach. Loopback SearXNG URLs now connect directly; remote ones keep the proxy. The SearXNG → DuckDuckGo fallback moved into a reusable `search_web_results()` (used by the mobile search proxy), with a shorter connect timeout.
+
+### Added
+
+- **iOS companion upgrade** (`ios/`, source only — not part of the pip package):
+  - **Richer chat**: a block-level Markdown renderer (headings, lists, tables, fenced code with copy, blockquotes), image attachments (downscaled, EXIF/GPS stripped), a local context-window budget with rolling summarisation so a long conversation never hits a context-length error, and a typed SSE stream from the desktop (`/api/events`) for live task progress.
+  - **Notes, briefings, search**: a first-class Notes manager; a morning briefing that correlates schedule, todos and recent notes into ≤ 3 actionable insights; a weekly review in Markdown; hybrid web search that uses the paired desktop's SearXNG first and falls back to on-device search; Spotlight indexing for notes and archived summaries (never for raw chats or memories).
+  - **Documents**: a system document scanner that combines pages into a PDF for OCR, on-device text extraction from `.docx` / `.xlsx`, Quick Look previews, and `CFBundleDocumentTypes` registration so Word / Excel files can be opened with the app from Files.
+  - **Settings**: usage statistics by day and model (local accounting only) and a diagnostics screen with SQLite / FTS metrics, container footprint, index rebuild and a sanitised report (no keys, tokens, memories or chat bodies). A privacy manifest (`PrivacyInfo.xcprivacy`) is bundled.
+  - **Widgets**: a Live Activity for desktop tasks and home / lock-screen widgets for todos and the assistant.
+  - **Providers**: an Anthropic adapter (`/v1/messages`) and model discovery; the provider catalog contract gains `protocol`, `preset_models`, `supports_vision` and `supports_reasoning_effort`.
+  - `scripts/build_ios_archive.sh` runs the catalog contract check, the Swift package tests, `xcodegen` and a Release `xcarchive` for TestFlight.
+- **Mobile companion endpoints** for the iOS app (desktop side): `GET /api/mobile/capabilities` (workspaces, agents with ACP readiness, feature flags), `POST /api/mobile/web-search` and `/api/mobile/web-fetch` (private hosts blocked), and `POST /api/memory/sync` (bidirectional incremental memory sync with conflict detection). Handoff accepts an optional workspace (default or a known user workspace only — arbitrary directories are refused) and a desktop agent / model. Device-scoped tokens are rejected on the next request after the device is revoked. Covered by `tests/test_mobile_link.py`.
+
+---
+
 ## [0.20.1] — Agent team: own vs. external, fix the silent permission denial (2026-12-05)
 
 ### Fixed

@@ -31,9 +31,13 @@ public final class AppModel {
     /// desktop session so repeated handoffs append instead of piling up
     /// sessions. Persisted in UserDefaults; not part of the work store.
     public private(set) var desktopSessions: [String: String] = [:]
-    /// Desktop task created by the most recent handoff in the active turn;
-    /// the chat waits on it so the desktop's real reply lands in this chat.
+    /// Desktop task created by the most recent handoff in the active turn,
+    /// paired with the exact desktop that accepted it so reply readback never
+    /// hits the wrong Mac.
     public var pendingDesktopTask: Int?
+    public var pendingDesktopID: UUID?
+    /// Pending multimodal images staged in the chat composer before sending.
+    public var pendingAttachments: [MessageAttachment] = []
     private let desktopSessionsKey = "com.crabagent.ios.desktop-sessions"
     private let shareStorageAvailable: Bool
 
@@ -86,7 +90,17 @@ public final class AppModel {
         }
         public let id: UUID
         public var kind: Kind
-        public init(id: UUID = UUID(), kind: Kind) { self.id = id; self.kind = kind }
+        public var attachments: [MessageAttachment]
+        public var toolTraces: [ToolTrace]
+        public init(
+            id: UUID = UUID(), kind: Kind,
+            attachments: [MessageAttachment] = [], toolTraces: [ToolTrace] = []
+        ) {
+            self.id = id
+            self.kind = kind
+            self.attachments = attachments
+            self.toolTraces = toolTraces
+        }
     }
 
     /// Persisted transcript of the active conversation (user/assistant
@@ -157,6 +171,7 @@ public final class AppModel {
     /// fresh one on first launch. Idempotent; called once at startup.
     public func bootstrapConversations() async {
         await bootstrapTodos()
+        await reloadNotes()
         await reloadConversations()
         if let first = activeConversations.first {
             await activate(first.id)
@@ -269,6 +284,7 @@ public final class AppModel {
         do {
             let orphaned = try await work.commit(ConversationMutations.delete(conversationID: conversationID, now: Date()))
             container.removeImported(relativePaths: orphaned)
+            container.imageAttachments.remove(relativePaths: orphaned)
             drafts[conversationID] = nil
         } catch WorkStoreError.activeRunExists {
             lastError = "这个对话还有任务在运行，等它结束再删除。"
@@ -325,16 +341,23 @@ public final class AppModel {
         transcriptRevision &+= 1
     }
 
-    /// Persisted messages → transcript rows. Only user/assistant text is
-    /// stored (tool traffic is live-only), so this is a straight map.
+    /// Persisted messages → transcript rows. Includes saved reasoning, tool
+    /// traces, and multimodal image attachments so reopening a conversation
+    /// preserves the full visual timeline.
     static func project(_ messages: [ConversationMessage]) -> [TranscriptItem] {
         messages.compactMap { m in
             switch m.role {
             case .user:
                 // Strip any legacy P2 context block. New messages are stored verbatim.
-                return .init(kind: .user(ContextRenderer.stripContextBlock(m.content)))
+                return .init(
+                    kind: .user(ContextRenderer.stripContextBlock(m.content)),
+                    attachments: m.attachments
+                )
             case .assistant where !m.content.isEmpty:
-                return .init(kind: .assistant(text: m.content, reasoning: ""))
+                return .init(
+                    kind: .assistant(text: m.content, reasoning: m.reasoning ?? ""),
+                    toolTraces: m.toolTraces
+                )
             case .assistant, .tool, .system:
                 return nil
             }
@@ -384,12 +407,83 @@ public final class AppModel {
 
     /// Shared by memory extraction and briefings: same provider, same headers.
     public func makeTextTransport() -> (any TextCompletionTransport)? {
-        guard let (instance, _) = configuredProvider(), let secret = providers.secret(for: instance) else { return nil }
-        let baseURL = URL(string: instance.resolvedBaseURL(catalog: catalog)) ?? URL(string: "https://invalid.local/v1")!
-        return HTTPTextTransport(config: .init(
+        guard let (instance, entry) = configuredProvider(), let secret = providers.secret(for: instance) else { return nil }
+        guard let baseURL = URL(string: instance.resolvedBaseURL(catalog: catalog)) else { return nil }
+        let cfg = HTTPTextTransport.Config(
             baseURL: baseURL, apiKey: secret, model: instance.defaultModel,
             extraHeaders: HTTPTransport.extraHeaders(catalogType: instance.catalogType, conversationID: "extraction")
+        )
+        if entry.isAnthropic {
+            return AnthropicTextTransport(config: cfg)
+        }
+        return HTTPTextTransport(config: cfg)
+    }
+
+    // MARK: - Multimodal image staging (Phase 1.3)
+
+    /// Stage a picked/captured image into the active conversation's attachment
+    /// folder so it is ready to send on the next message.
+    @discardableResult
+    public func stageImage(data: Data) throws -> MessageAttachment {
+        guard let conversationID = activeConversationID else { throw ContainerError.noActiveConversation }
+        let att = try container.imageAttachments.saveImage(data: data, conversationID: conversationID)
+        pendingAttachments.append(att)
+        return att
+    }
+
+    public func removeStagedAttachment(_ id: String) {
+        if let idx = pendingAttachments.firstIndex(where: { $0.id == id }) {
+            let removed = pendingAttachments.remove(at: idx)
+            container.imageAttachments.remove(relativePaths: [removed.relativePath])
+        }
+    }
+
+    public func clearStagedAttachments(deleteFiles: Bool = false) {
+        if deleteFiles {
+            container.imageAttachments.remove(relativePaths: pendingAttachments.map(\.relativePath))
+        }
+        pendingAttachments = []
+    }
+
+    // MARK: - Local usage stats (Phase 1.5)
+
+    public func usageSummary() async -> [UsageRecord] {
+        let records = (try? await work.read { Array($0.usageRecords.values) }) ?? []
+        return records.sorted { ($0.dateKey, $0.updatedAt) > ($1.dateKey, $1.updatedAt) }
+    }
+
+    public func recordUsage(
+        providerType: String, modelID: String,
+        inputTokens: Int, outputTokens: Int, reasoningTokens: Int = 0
+    ) async {
+        guard inputTokens > 0 || outputTokens > 0 else { return }
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.locale = Locale(identifier: "en_US_POSIX")
+        let key = df.string(from: Date())
+        _ = try? await work.commit(ConversationMutations.recordUsage(
+            dateKey: key, providerType: providerType, modelID: modelID,
+            inputTokens: inputTokens, outputTokens: outputTokens, reasoningTokens: reasoningTokens
         ))
+    }
+
+    /// Resolve an imported document's local container URL for QuickLook preview.
+    public func documentURL(for document: ImportedDocument) -> URL? {
+        let parts = document.relativePath.split(separator: "/").map(String.init)
+        guard parts.first == "Imports", !parts.contains("..") else { return nil }
+        return container.supportDirectory.appendingPathComponent(document.relativePath)
+    }
+
+    /// Re-run OCR on an imported document and update its cached text + digest.
+    public func retryOCR(for document: ImportedDocument) async -> String? {
+        guard let url = documentURL(for: document) else { return nil }
+        guard let text = try? await DocumentTextExtractor.extract(from: url) else { return nil }
+        try? Data(text.utf8).write(to: url.appendingPathExtension("ocr"), options: .atomic)
+        await container.invalidateCache(documentID: document.id)
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = await digestDocument(document, force: true)
+        }
+        return text
     }
 
     // MARK: - Todos (tools roadmap §2.2 / §3.1)
@@ -475,6 +569,84 @@ public final class AppModel {
         await VoiceNoteService(transport: makeTextTransport()).structure(transcript: transcript)
     }
 
+    // MARK: - Notes & Digestion Flywheel (Phase 3.1 / 3.2)
+
+    public private(set) var notesRevision = 0
+    private var notesCached: [Note] = []
+    public var notes: [Note] {
+        _ = notesRevision
+        return notesCached
+    }
+
+    public func reloadNotes() async {
+        notesCached = (try? await work.read { $0.notesSorted() }) ?? []
+        notesRevision &+= 1
+    }
+
+    @discardableResult
+    public func addNote(_ note: Note) async -> Note? {
+        guard let saved = try? await work.commit(NoteMutations.create(note)) else { return nil }
+        await reloadNotes()
+        return saved
+    }
+
+    @discardableResult
+    public func updateNote(id: String, title: String? = nil, body: String? = nil, tags: [String]? = nil) async -> Note? {
+        guard let updated = try? await work.commit(NoteMutations.update(id: id, title: title, body: body, tags: tags)) else { return nil }
+        await reloadNotes()
+        return updated
+    }
+
+    @discardableResult
+    public func deleteNote(_ id: String) async -> Bool {
+        guard (try? await work.commit(NoteMutations.delete(id: id))) == true else { return false }
+        await reloadNotes()
+        return true
+    }
+
+    public func markCaptureOffered(_ conversationID: String) async {
+        _ = try? await work.commit(ConversationMutations.markCaptureOffered(conversationID: conversationID))
+        await reloadConversations()
+    }
+
+    /// Generate cross-source "Today Insight" morning briefing (cached per day).
+    public func generateMorningBriefing(scheduleLines: [String], force: Bool = false) async -> MorningBriefing? {
+        let key = "com.crabagent.ios.morning-briefing." + MorningBriefingService.dayKey(.now)
+        if !force, let data = UserDefaults.standard.data(forKey: key),
+           let cached = try? JSONDecoder().decode(MorningBriefing.self, from: data) {
+            return cached
+        }
+        let allMemories = await memories.all()
+        let input = MorningBriefingService.Input(
+            scheduleLines: scheduleLines,
+            openTodos: openTodos,
+            recentConversations: activeConversations,
+            recentNotes: notes,
+            memories: allMemories
+        )
+        guard let briefing = await MorningBriefingService(transport: makeTextTransport()).generate(input: input) else {
+            return nil
+        }
+        if let data = try? JSONEncoder().encode(briefing) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+        return briefing
+    }
+
+    /// Generate this week's Markdown review and optionally save as an artifact.
+    public func generateWeeklyReview() async -> WeeklyReviewService.Outcome {
+        guard let state = try? await work.read({ $0 }) else { return .failed("无法读取本地数据") }
+        return await WeeklyReviewService(transport: makeTextTransport()).generate(from: state)
+    }
+
+    @discardableResult
+    public func saveWeeklyReviewArtifact(filename: String, markdown: String) async -> Artifact? {
+        guard let convID = activeConversationID ?? activeConversations.first?.id else { return nil }
+        let taskID = "\(convID):weekly-\(UUID().uuidString.lowercased())"
+        let store = ArtifactStore(root: container.supportDirectory)
+        return try? store.write(conversationID: convID, taskID: taskID, executionID: "weekly", filename: filename, format: "md", content: markdown)
+    }
+
     // MARK: - Auto-archive & digest (tools roadmap §2.1 / §2.3)
 
     /// Bumped after an archive pass so lists re-read `summary` / `tags`.
@@ -539,14 +711,39 @@ public final class AppModel {
 
     // MARK: - Global search (tools roadmap §2.3)
 
-    /// Pure read across conversations, documents, artifacts and memories.
+    /// Pure read across conversations, notes, documents, artifacts and memories.
+    /// Uses SQLite FTS5 when backed by `SQLiteWorkStore`, falling back to
+    /// in-memory `GlobalSearch` for tests.
     public func search(_ query: String) async -> [GlobalSearch.Hit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        let state = try? await work.read { $0 }
         let memories = await self.memories.all()
-        guard let state else { return [] }
+        if let sqlite = work as? SQLiteWorkStore,
+           let ftsRows = try? await sqlite.searchFTS(trimmed, limit: 30) {
+            var hits: [GlobalSearch.Hit] = ftsRows.compactMap { row in
+                guard let kind = GlobalSearch.Kind(rawValue: row.kind) else { return nil }
+                return GlobalSearch.Hit(
+                    id: row.entityID, kind: kind, conversationID: row.conversationID,
+                    title: row.title, snippet: row.snippet, date: row.date, tags: row.tags
+                )
+            }
+            // Append matching local memories (never indexed in SQLite work.sqlite).
+            let memHits = GlobalSearch().search(trimmed, in: WorkState(), memories: memories, limit: 10)
+            hits.append(contentsOf: memHits)
+            return Array(hits.sorted { $0.date > $1.date }.prefix(30))
+        }
+        guard let state = try? await work.read({ $0 }) else { return [] }
         return GlobalSearch().search(trimmed, in: state, memories: memories)
+    }
+
+    public func storageStats() async -> WorkStorageStats? {
+        guard let sqlite = work as? SQLiteWorkStore else { return nil }
+        return try? await sqlite.storageStats()
+    }
+
+    public func rebuildSearchIndex() async -> Bool {
+        guard let sqlite = work as? SQLiteWorkStore else { return true }
+        return (try? await sqlite.rebuildFTS()) != nil
     }
 
     // MARK: - Memory projections
@@ -610,6 +807,28 @@ public final class AppModel {
         guard await memories.setAllowsModelSend(id: id, allowed) else { return false }
         memoryRevision &+= 1
         return true
+    }
+
+    @discardableResult
+    public func setMemorySyncScope(_ id: UUID, _ scope: MemorySyncScope) async -> Bool {
+        guard await memories.setSyncScope(id: id, scope) else { return false }
+        memoryRevision &+= 1
+        return true
+    }
+
+    /// Incrementally sync opted-in memories with the active paired Mac over Tailscale.
+    public func syncMemoriesWithDesktop() async throws -> MemorySyncService.Report {
+        guard let link = desktops.activeLink else { throw DesktopLinkError.notPaired }
+        let cursorKey = "com.crabagent.ios.memory-sync-since." + (desktops.activeID?.uuidString ?? "default")
+        let since = UserDefaults.standard.string(forKey: cursorKey)
+        let report = try await MemorySyncService().sync(memories: memories, since: since) { req in
+            try await link.syncMemories(req)
+        }
+        if !report.serverTime.isEmpty {
+            UserDefaults.standard.set(report.serverTime, forKey: cursorKey)
+        }
+        memoryRevision &+= 1
+        return report
     }
 
     /// Readable summary for the profile header: what the assistant currently
@@ -755,6 +974,7 @@ public final class AppContainer: @unchecked Sendable, DocumentSource {
     public let importsDirectory: URL
     public let artifactsDirectory: URL
     public let workStoreURL: URL
+    public let imageAttachments: ImageAttachmentStore
     private let cache = TextCache()
 
     private actor TextCache {
@@ -781,6 +1001,7 @@ public final class AppContainer: @unchecked Sendable, DocumentSource {
         importsDirectory = base.appendingPathComponent("Imports", isDirectory: true)
         artifactsDirectory = base.appendingPathComponent("Artifacts", isDirectory: true)
         workStoreURL = base.appendingPathComponent("work.sqlite")
+        imageAttachments = ImageAttachmentStore(root: base)
         for dir in [base, importsDirectory, artifactsDirectory] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -852,6 +1073,10 @@ public final class AppContainer: @unchecked Sendable, DocumentSource {
             try? FileManager.default.removeItem(at: url.appendingPathExtension("ocr"))
             _Concurrency.Task { await cache.remove(id) }
         }
+    }
+
+    public func invalidateCache(documentID: String) async {
+        await cache.remove(documentID)
     }
 
     public func text(of document: ImportedDocument) async throws -> String {

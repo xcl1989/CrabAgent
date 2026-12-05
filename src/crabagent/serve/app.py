@@ -487,6 +487,7 @@ def create_app() -> FastAPI:
     from crabagent.serve.api.mcp_server import router as mcp_server_router
     from crabagent.serve.api.memory import router as memory_router
     from crabagent.serve.api.message import router as message_router
+    from crabagent.serve.api.mobile_proxy import router as mobile_proxy_router
     from crabagent.serve.api.molt import router as molt_router
     from crabagent.serve.api.notification import router as notification_router
     from crabagent.serve.api.officecli import router as officecli_router
@@ -545,6 +546,7 @@ def create_app() -> FastAPI:
     app.include_router(push_router, prefix="/api")
     app.include_router(pairing_router, prefix="/api")
     app.include_router(handoff_router, prefix="/api")
+    app.include_router(mobile_proxy_router, prefix="/api")
     app.include_router(tailscale_router, prefix="/api")
     app.include_router(chatgpt_router, prefix="/api")
     app.include_router(calendar_router, prefix="/api")

@@ -460,7 +460,12 @@
     "key": "键名",
     "bytes": "{{size}} 字节",
     "collabChanges": "其他会话修改过此文件（{{count}} 条）",
-    "showMoreChanges": "展开其余 {{count}} 条变更"
+    "showMoreChanges": "展开其余 {{count}} 条变更",
+    "noOutput": "无输出",
+    "showLess": "收起",
+    "showAll": "展开全部 {{n}} 行",
+    "details": "详情（{{n}}）",
+    "hideDetails": "收起详情"
   },
   "resultCompare": {
     "completed": "已完成",
@@ -956,5 +961,12 @@
     "imagesOnly": "[图片]",
     "loading": "加载中…",
     "workspaceHint": "工作空间对新建会话生效。"
+  },
+  "chatStats": {
+    "total": "累计 tokens",
+    "totalDetail": "本会话累计 {{n}} tokens",
+    "contextWindow": "上下文",
+    "contextWindowDetail": "当前上下文窗口占用（窗口有多满，不是消耗量）",
+    "inProgress": "进行中 · 整轮结束后显示累计"
   }
 }

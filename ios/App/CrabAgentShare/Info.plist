@@ -28,6 +28,8 @@
 			<string>extensionItems.@count == 1 AND SUBQUERY(extensionItems, $item,
   ($item.attachments.@count == 1 AND SUBQUERY($item.attachments, $attachment,
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf" OR
+    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.openxmlformats.wordprocessingml.document" OR
+    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.openxmlformats.spreadsheetml.sheet" OR
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text"
   ).@count == 1) OR ($item.attachments.@count == 0 AND $item.attributedContentText != nil)

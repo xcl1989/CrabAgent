@@ -197,11 +197,18 @@ struct VoiceNoteSheet: View {
             )) != nil { saved += 1 }
         }
         if !draftNotes.isEmpty {
-            let questions = draftQuestions.isEmpty ? "" : "\n\n待确认：\n" + draftQuestions.map { "• \($0)" }.joined(separator: "\n")
-            _ = try? await model.importWebPage(WebPage(
-                title: "语音速记 " + Date.now.formatted(Date.FormatStyle(date: .numeric, time: .shortened).locale(Locale(identifier: "zh_CN"))),
-                text: draftNotes + questions, url: ""
-            ))
+            let title = "语音速记 " + Date.now.formatted(Date.FormatStyle(date: .numeric, time: .shortened).locale(Locale(identifier: "zh_CN")))
+            let note = Note(
+                title: title,
+                body: draftNotes,
+                people: people,
+                openQuestions: draftQuestions,
+                source: .voice,
+                conversationID: model.activeConversationID
+            )
+            if let savedNote = await model.addNote(note) {
+                SpotlightIndexer.index(note: savedNote)
+            }
         }
         saveNotice = saved > 0 ? "已保存 \(saved) 条待办" : "已保存笔记"
         dismiss()

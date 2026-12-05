@@ -454,7 +454,12 @@
     "key": "Key",
     "bytes": "{{size}} bytes",
     "collabChanges": "Other sessions changed this file ({{count}})",
-    "showMoreChanges": "Show {{count}} more change(s)"
+    "showMoreChanges": "Show {{count}} more change(s)",
+    "noOutput": "No output",
+    "showLess": "Show less",
+    "showAll": "Show all {{n}} lines",
+    "details": "Details ({{n}})",
+    "hideDetails": "Hide details"
   },
   "resultCompare": {
     "completed": "Completed",
@@ -950,5 +955,12 @@
     "imagesOnly": "[images]",
     "loading": "Loading…",
     "workspaceHint": "Applies to newly created sessions."
+  },
+  "chatStats": {
+    "total": "Total tokens",
+    "totalDetail": "Cumulative {{n}} tokens across this session",
+    "contextWindow": "Context",
+    "contextWindowDetail": "Context-window occupancy right now (how full the window is, not what was spent)",
+    "inProgress": "in progress · totals appear when the turn ends"
   }
 }

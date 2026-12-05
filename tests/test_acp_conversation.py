@@ -333,7 +333,10 @@ async def test_usage_maps_agy_semantics_not_openai(tmp_path: Path, monkeypatch: 
     assert ctx.accumulated_non_cached == 2162  # never negative
     assert ctx.accumulated_completion == 22
     assert ctx.accumulated_total_consumed == 2162 + 22
-    assert ctx.visible_tokens == 15757  # context occupancy, what the stats bar shows
+    # The capsule shows the agent's context-window occupancy — "how full is the
+    # window", which is what a reader wants at the end of a turn. Spend lives in the
+    # chat stats bar (fed by token_usage), not here.
+    assert ctx.visible_tokens == 15757
 
 
 async def test_usage_falls_back_when_agy_omits_cached_and_total(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -345,7 +348,72 @@ async def test_usage_falls_back_when_agy_omits_cached_and_total(tmp_path: Path, 
 
     await run_acp_turn(ctx, _agent_def(), "x")
     assert ctx.accumulated_prompt == 40 and ctx.accumulated_cached == 0
-    assert ctx.visible_tokens == 45  # input + output when agy reported no occupancy
+    # agy sent no occupancy, so fall back to this turn's input + output.
+    assert ctx.visible_tokens == 45
+
+
+async def test_json_tool_title_shows_subtask_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: an orchestration tool's ``title`` is its serialised task list, and
+    the card header read ``tool [{"status":"done","title":"Reproduce web``."""
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {
+                    "notify": "tool_call",
+                    "title": '[{"status":"done","title":"Reproduce web crash"},{"status":"pending","title":"Fix it"}]',
+                    "kind": "other",
+                    "toolCallId": "m1",
+                    "rawInput": [{"title": "Reproduce web crash"}],
+                },
+                {"notify": "tool_call_update", "toolCallId": "m1", "status": "completed", "content": []},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    await run_acp_turn(ctx, _agent_def(), "go")
+    calls = [e.data for e in ctx.event_bus.events if e.type.value == "tool_call"]
+    assert calls[0]["name"] == "other:Reproduce web crash / Fix it"
+    # The persisted declaration and result rows carry the same clean name, so the
+    # card reads the same after a reload.
+    decl = ctx.messages[0]["tool_calls"][0]
+    assert decl["function"]["name"] == "other:Reproduce web crash / Fix it"
+    assert ctx.messages[1]["name"] == "other:Reproduce web crash / Fix it"
+
+
+async def test_half_sentence_repeated_across_tool_call_is_not_duplicated(tmp_path, monkeypatch):
+    """Regression: agy announces a half sentence, dispatches a sub-task, then says the
+    whole sentence again — the chat showed "Swift 全部" and then "Swift 全部 118 个…".
+
+    The second bubble already contains everything the first one said, so its repeated
+    prefix is dropped from the segment's ``text_done`` (which replaces the bubble's
+    streamed content) and from the persisted row.
+    """
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"notify": "agent_message_chunk", "text": "Swift 全部"},
+                {"notify": "tool_call", "title": "Wait for swift tests", "kind": "other", "toolCallId": "w1"},
+                {"notify": "tool_call_update", "toolCallId": "w1", "status": "completed", "content": []},
+                {"notify": "agent_message_chunk", "text": "Swift 全部 118 个测试通过，完成后安装到手机。"},
+            ]
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    ctx = _Ctx(tmp_path)
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    await run_acp_turn(ctx, _agent_def(), "build")
+    done = [e.data["text"] for e in ctx.event_bus.events if e.type.value == "text_done"]
+    assert done == ["Swift 全部", "118 个测试通过，完成后安装到手机。"]
+    bubbles = [m["content"] for m in ctx.messages if m["role"] == "assistant" and m["content"]]
+    assert bubbles == ["Swift 全部", "118 个测试通过，完成后安装到手机。"]
+    # Distinct bubbles are untouched: only a segment that *starts with* the previous
+    # one is trimmed (checked by the artifact-level tests).
 
 
 async def test_placeholder_reply_is_streamed_when_nothing_was_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -506,7 +574,11 @@ async def test_turn_records_what_it_consumed_not_context_occupancy(tmp_path: Pat
     ctx = _Ctx(tmp_path)
     await run_acp_turn(ctx, _agent_def(), "list the ios directory")
 
-    assert ctx.visible_tokens == 120, "must report the turn's consumption, not occupancy"
+    # cachedReadTokens is 0 here, so the charged total equals prompt + completion.
+    # agy reported a 815k occupancy but the turn only read 100 tokens in; the capsule
+    # reflects the occupancy agy sent, not the (tiny) cost of this turn.
+    assert ctx.visible_tokens == 815_510
+
     assert ctx.accumulated_prompt == 100
     assert ctx.accumulated_completion == 20
 
@@ -537,4 +609,5 @@ async def test_cached_input_counts_once(tmp_path: Path, monkeypatch: pytest.Monk
     assert ctx.usage_records[0]["prompt_tokens"] == 100
     assert ctx.usage_records[0]["cached_tokens"] == 60
     assert ctx.usage_records[0]["non_cached_tokens"] == 40
-    assert ctx.visible_tokens == 110
+    # The capsule shows the occupancy agy sent (500), not the turn's cost.
+    assert ctx.visible_tokens == 500

@@ -55,7 +55,7 @@ func liveModelReadsImportedDocument() async throws {
         case .toolStarted(_, let name): log.add("start:\(name)")
         case .toolFinished(_, let ok): log.add("finish:\(ok)")
         case .textDelta: break
-        case .reasoningDelta, .turnCompleted, .approvalRequested: break
+        case .reasoningDelta, .toolTrace, .usage, .turnCompleted, .approvalRequested: break
         }
     }
 

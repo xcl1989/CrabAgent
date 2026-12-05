@@ -103,18 +103,27 @@ struct CrabShortcuts: AppShortcutsProvider {
 }
 
 
-/// `crabagent://pair?code=…` (a scanned QR opened via URL) and
-/// `crabagent://task?id=…` / `crabagent://task?request=…` (notification taps).
+/// `crabagent://pair?code=…` (a scanned QR opened via URL),
+/// `crabagent://task/<id>?request=…&desktop=…` / `crabagent://task?id=…&request=…`
+/// and `crabagent://request/<key>?desktop=…` (notification taps).
 enum DesktopLinkInbox: Sendable {
     nonisolated(unsafe) static var pending: Pending?
     nonisolated(unsafe) static var pendingPair: Pair?
 
-    struct Pending: Equatable, Sendable { var requestKey: String?; var taskID: String? }
+    struct Pending: Equatable, Sendable {
+        var requestKey: String?
+        var taskID: Int?
+        var desktopHost: String?
+        var token: Int
+    }
     struct Pair: Equatable, Sendable { var code: String; var servers: [URL] }
 
     static func handle(url: URL) -> Bool {
         guard url.scheme?.lowercased() == "crabagent" else { return false }
-        switch url.host?.lowercased() {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let pathParts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        let host = url.host?.lowercased() ?? ""
+        switch host {
         case "pair":
             if let parsed = try? PairingQR.parse(url) {
                 pendingPair = .init(code: parsed.code, servers: parsed.servers)
@@ -122,12 +131,34 @@ enum DesktopLinkInbox: Sendable {
             }
             return true
         case "task":
-            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let idFromPath = pathParts.first.flatMap(Int.init)
+            let idFromQuery = items.first(where: { $0.name == "id" })?.value.flatMap(Int.init)
+            revision &+= 1
             pending = .init(
                 requestKey: items.first(where: { $0.name == "request" })?.value,
-                taskID: items.first(where: { $0.name == "id" })?.value
+                taskID: idFromPath ?? idFromQuery,
+                desktopHost: items.first(where: { $0.name == "desktop" })?.value,
+                token: revision
             )
+            return true
+        case "request":
+            let key = pathParts.first ?? items.first(where: { $0.name == "key" || $0.name == "request" })?.value
             revision &+= 1
+            pending = .init(
+                requestKey: key,
+                taskID: items.first(where: { $0.name == "task" || $0.name == "id" })?.value.flatMap(Int.init),
+                desktopHost: items.first(where: { $0.name == "desktop" })?.value,
+                token: revision
+            )
+            return true
+        case "desktop":
+            revision &+= 1
+            pending = .init(
+                requestKey: nil,
+                taskID: nil,
+                desktopHost: items.first(where: { $0.name == "desktop" })?.value,
+                token: revision
+            )
             return true
         default:
             return false

@@ -8,7 +8,15 @@
       "variants": [],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "not_verified"
+      "ios_status": "supported",
+      "protocol": "anthropic_messages",
+      "preset_models": [
+        "claude-sonnet-4-5",
+        "claude-opus-4-1",
+        "claude-haiku-4-5"
+      ],
+      "supports_vision": true,
+      "supports_reasoning_effort": true
     },
     {
       "type": "bailian",
@@ -17,7 +25,15 @@
       "variants": [],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "not_verified"
+      "ios_status": "supported",
+      "protocol": "openai_chat",
+      "preset_models": [
+        "qwen-max",
+        "qwen-plus",
+        "qwen-vl-max"
+      ],
+      "supports_vision": true,
+      "supports_reasoning_effort": false
     },
     {
       "type": "chatgpt",
@@ -26,7 +42,11 @@
       "variants": [],
       "auth_type": "oauth",
       "billing": "subscription",
-      "ios_status": "not_verified"
+      "ios_status": "not_verified",
+      "protocol": "openai_chat",
+      "preset_models": [],
+      "supports_vision": true,
+      "supports_reasoning_effort": false
     },
     {
       "type": "deepseek",
@@ -35,7 +55,14 @@
       "variants": [],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "supported"
+      "ios_status": "supported",
+      "protocol": "openai_chat",
+      "preset_models": [
+        "deepseek-chat",
+        "deepseek-reasoner"
+      ],
+      "supports_vision": false,
+      "supports_reasoning_effort": false
     },
     {
       "type": "kimi",
@@ -50,7 +77,14 @@
       ],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "not_verified"
+      "ios_status": "supported",
+      "protocol": "openai_chat",
+      "preset_models": [
+        "moonshot-v1-auto",
+        "kimi-k2-0711-preview"
+      ],
+      "supports_vision": true,
+      "supports_reasoning_effort": false
     },
     {
       "type": "minimax",
@@ -70,7 +104,14 @@
       ],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "not_verified"
+      "ios_status": "supported",
+      "protocol": "openai_chat",
+      "preset_models": [
+        "MiniMax-M1",
+        "MiniMax-Text-01"
+      ],
+      "supports_vision": true,
+      "supports_reasoning_effort": false
     },
     {
       "type": "openai",
@@ -79,7 +120,15 @@
       "variants": [],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "gateway_required"
+      "ios_status": "gateway_required",
+      "protocol": "openai_chat",
+      "preset_models": [
+        "gpt-4o",
+        "gpt-4.1",
+        "o4-mini"
+      ],
+      "supports_vision": true,
+      "supports_reasoning_effort": true
     },
     {
       "type": "opencode-go",
@@ -88,7 +137,15 @@
       "variants": [],
       "auth_type": "api_key",
       "billing": "subscription",
-      "ios_status": "supported"
+      "ios_status": "supported",
+      "protocol": "openai_chat",
+      "preset_models": [
+        "deepseek-v4.1-flash",
+        "kimi-k2.5",
+        "glm-5"
+      ],
+      "supports_vision": true,
+      "supports_reasoning_effort": false
     },
     {
       "type": "stepfun",
@@ -118,7 +175,11 @@
       ],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "not_verified"
+      "ios_status": "not_verified",
+      "protocol": "openai_chat",
+      "preset_models": [],
+      "supports_vision": true,
+      "supports_reasoning_effort": false
     },
     {
       "type": "volcengine",
@@ -127,7 +188,14 @@
       "variants": [],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "not_verified"
+      "ios_status": "supported",
+      "protocol": "openai_chat",
+      "preset_models": [
+        "doubao-1-5-pro-32k",
+        "deepseek-r1"
+      ],
+      "supports_vision": true,
+      "supports_reasoning_effort": false
     },
     {
       "type": "zhipu",
@@ -142,7 +210,15 @@
       ],
       "auth_type": "api_key",
       "billing": "usage",
-      "ios_status": "supported"
+      "ios_status": "supported",
+      "protocol": "openai_chat",
+      "preset_models": [
+        "glm-4.5",
+        "glm-4.5-flash",
+        "glm-4v-plus"
+      ],
+      "supports_vision": true,
+      "supports_reasoning_effort": true
     }
   ]
 }

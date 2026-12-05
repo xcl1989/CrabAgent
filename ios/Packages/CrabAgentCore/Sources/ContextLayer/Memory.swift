@@ -50,6 +50,13 @@ public enum Sensitivity: String, Codable, Sendable {
     case `private`
 }
 
+/// Device-layering policy for Tailscale memory sync (upgrade design Phase 4.2).
+/// Default is `.deviceOnly`; sensitive or unsent entries can never opt in.
+public enum MemorySyncScope: String, Codable, Sendable {
+    case deviceOnly = "device_only"
+    case sharedWithDesktop = "shared_with_desktop"
+}
+
 public struct Memory: Codable, Sendable, Equatable, Identifiable {
     public let id: UUID
     public var layer: MemoryLayer
@@ -72,13 +79,18 @@ public struct Memory: Codable, Sendable, Equatable, Identifiable {
     public var revision: Int
     public var supersedes: UUID?
     public var archived: Bool
+    /// Cross-device sync metadata (Phase 4.2, tolerant decoding for older stores).
+    public var syncScope: MemorySyncScope
+    public var remoteMemoryID: Int?
+    public var lastSyncedAt: Date?
 
     public init(
         id: UUID = UUID(), layer: MemoryLayer, key: String, content: String,
         confidence: Confidence = .asserted, source: MemorySource,
         sourceRef: String, now: Date = Date(),
         sensitivity: Sensitivity = .normal, allowsModelSend: Bool? = nil,
-        pinned: Bool = false, supersedes: UUID? = nil
+        pinned: Bool = false, supersedes: UUID? = nil,
+        syncScope: MemorySyncScope = .deviceOnly, remoteMemoryID: Int? = nil, lastSyncedAt: Date? = nil
     ) {
         self.id = id
         self.layer = layer
@@ -102,6 +114,38 @@ public struct Memory: Codable, Sendable, Equatable, Identifiable {
         self.revision = 1
         self.supersedes = supersedes
         self.archived = false
+        self.syncScope = syncScope
+        self.remoteMemoryID = remoteMemoryID
+        self.lastSyncedAt = lastSyncedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, layer, key, content, confidence, source, sourceRef, validFrom, validUntil
+        case lastConfirmedAt, sensitivity, allowsModelSend, pinned, revision, supersedes, archived
+        case syncScope, remoteMemoryID, lastSyncedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        layer = try c.decode(MemoryLayer.self, forKey: .layer)
+        key = try c.decode(String.self, forKey: .key)
+        content = try c.decode(String.self, forKey: .content)
+        confidence = try c.decode(Confidence.self, forKey: .confidence)
+        source = try c.decode(MemorySource.self, forKey: .source)
+        sourceRef = try c.decode(String.self, forKey: .sourceRef)
+        validFrom = try c.decode(Date.self, forKey: .validFrom)
+        validUntil = try c.decodeIfPresent(Date.self, forKey: .validUntil)
+        lastConfirmedAt = try c.decodeIfPresent(Date.self, forKey: .lastConfirmedAt)
+        sensitivity = try c.decode(Sensitivity.self, forKey: .sensitivity)
+        allowsModelSend = try c.decode(Bool.self, forKey: .allowsModelSend)
+        pinned = try c.decode(Bool.self, forKey: .pinned)
+        revision = try c.decode(Int.self, forKey: .revision)
+        supersedes = try c.decodeIfPresent(UUID.self, forKey: .supersedes)
+        archived = try c.decode(Bool.self, forKey: .archived)
+        syncScope = try c.decodeIfPresent(MemorySyncScope.self, forKey: .syncScope) ?? .deviceOnly
+        remoteMemoryID = try c.decodeIfPresent(Int.self, forKey: .remoteMemoryID)
+        lastSyncedAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
     }
 
     /// Archived or out-of-window entries are not eligible for automatic recall.

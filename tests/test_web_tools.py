@@ -64,6 +64,39 @@ async def test_search_searxng_builds_url_and_parses_results(monkeypatch: pytest.
 
 
 @pytest.mark.asyncio
+async def test_search_searxng_bypasses_proxy_for_loopback(monkeypatch: pytest.MonkeyPatch):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"results": [{"title": "Local", "url": "https://example.com", "content": "ok"}]}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setitem(__import__("sys").modules, "httpx", SimpleNamespace(AsyncClient=FakeClient))
+    monkeypatch.setattr("crabagent.core.proxy.resolve_category_proxy", _async_return("http://127.0.0.1:7897"))
+
+    results = await web_module._search_searxng("hello", 5, "http://localhost:8888")
+
+    assert len(results) == 1
+    assert "proxy" not in captured
+
+
+@pytest.mark.asyncio
 async def test_fetch_html_rejects_invalid_url():
     html, error = await web_module._fetch_html("file:///etc/passwd")
 

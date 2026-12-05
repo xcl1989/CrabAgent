@@ -8,6 +8,30 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.2] — iOS 端升级，Antigravity 流式输出清理（2026-12-05）
+
+### 修复
+
+- **Antigravity 工具卡片的标题显示成了原始 JSON。** 普通工具的 `title` 是一句描述，但 agy 对自己的编排类工具会把整个任务列表序列化后塞进 `title`——卡片标题读作 `tool [{"status":"done","title":"Reproduce web`，然后在半截处被截断。能解析为 JSON 的标题现在被压成子任务名（`Reproduce web crash / Fix it`，长列表折叠为 `+N`）；其他标题原样保留。对话与委派两条路径、以及落库的行都已覆盖，刷新后卡片显示一致。
+- **Antigravity 的回复在工具卡片两侧结巴。** agy 有时先播报半句话，中间派发一个子任务，然后把整句再完整说一遍——聊天里就出现「Swift 全部」后面紧跟「Swift 全部 118 个测试通过…」。当新的文本气泡以**整个**上一个气泡开头（且上一段长到足以算半句话）时，重复的前缀会从气泡闭合的 `TEXT_DONE` 和落库消息中去掉。不是逐字前缀的有意重述不受影响。
+- **外部 agent 的聊天统计条。** Antigravity 在轮次进行中只上报上下文窗口占用，用量要到轮次结束才落库，所以一整轮里统计条都是空的。现在轮次进行中显示实时占用（并标明是占用），结束后切换为真实用量。
+- 外部 agent 的工具卡片标题改为「动词 + 步骤」（`run` / `read` / `edit`…），不再显示 agy 内部的 `execute:…`；agy 的机器参数（`BypassSandbox`、`WaitMsBeforeAsync`、`Cwd`…）不再以一个孤零零的 "true" 漏进标题。长结果折叠在「显示全部 N 行」后面。
+- **网页搜索把代理用错了对象。** 分类代理被套在每一次搜索上，包括部署在 `localhost` / `127.0.0.1` 的 SearXNG——而代理根本连不上本机回环地址。回环地址的 SearXNG 现在直连，远程的照常走代理。SearXNG → DuckDuckGo 的回退逻辑抽成可复用的 `search_web_results()`（移动端搜索代理也在用），并缩短了连接超时。
+
+### 新增
+
+- **iOS 端升级**（`ios/`，仅源码——不在 pip 包里）：
+  - **对话更完整**：块级 Markdown 渲染（标题、列表、表格、可复制的代码块、引用）；图片附件（缩放、剥离 EXIF/GPS）；本地上下文窗口预算 + 滚动摘要，长对话不再撞上上下文长度错误；来自桌面 `/api/events` 的类型化 SSE 流，实时显示任务进度。
+  - **笔记、简报、搜索**：一等公民的笔记管理；早报把日程、待办和最近笔记关联成 ≤ 3 条可执行建议；Markdown 周报；混合网页搜索——先用已配对桌面的 SearXNG，不可用时回退到设备端搜索；Spotlight 索引笔记和已归档摘要（绝不索引原始聊天或记忆）。
+  - **文档**：系统文稿扫描把多页合成 PDF 交给 OCR；设备端提取 `.docx` / `.xlsx` 文本；Quick Look 预览；注册 `CFBundleDocumentTypes`，Word / Excel 文件可以在「文件」里用本 App 打开。
+  - **设置**：按天、按模型的用量统计（纯本地记账）；诊断页展示 SQLite / FTS 指标、容器占用、索引重建和一份脱敏报告（不含密钥、token、记忆和聊天正文）。随包附带隐私清单（`PrivacyInfo.xcprivacy`）。
+  - **小组件**：桌面任务的 Live Activity，以及待办和助理的桌面 / 锁屏小组件。
+  - **Provider**：Anthropic 适配器（`/v1/messages`）与模型发现；Provider 目录契约新增 `protocol`、`preset_models`、`supports_vision`、`supports_reasoning_effort`。
+  - `scripts/build_ios_archive.sh` 依次跑目录契约检查、Swift 包测试、`xcodegen` 和用于 TestFlight 的 Release `xcarchive`。
+- **移动端配套接口**（iOS App 的桌面侧）：`GET /api/mobile/capabilities`（工作区、agent 及其 ACP 就绪状态、功能开关）、`POST /api/mobile/web-search` 与 `/api/mobile/web-fetch`（拦截内网地址）、`POST /api/memory/sync`（双向增量记忆同步，带冲突检测）。转交（handoff）接受可选的工作区（只允许默认或已知的用户工作区——任意目录会被拒绝）和桌面 agent / 模型。设备被吊销后，设备级 token 在下一次请求即被拒绝。测试见 `tests/test_mobile_link.py`。
+
+---
+
 ## [0.20.1] — Agent 团队：自有与外部，修复静默的权限拒绝（2026-12-05）
 
 ### 修复

@@ -150,10 +150,11 @@ struct PairingView: View {
         defer { working = false }
         do {
             try await model.desktop.pair(code: code, servers: servers)
-            // Register with the manager so the assistant can offer this desktop.
+            // Register with the manager and make the newly paired Mac active.
             if let cfg = model.desktop.config {
                 let host = cfg.serverURL.host ?? "Mac"
-                model.desktops.add(name: host, config: cfg)
+                let added = model.desktops.add(name: host, config: cfg)
+                model.desktops.setActive(added.id)
             }
             dismiss()
         } catch let e as DesktopLinkError {

@@ -59,7 +59,8 @@ public enum ConversationMutations {
                     conversationID: conversationID, seq: seq, role: message.role,
                     content: message.content, toolCallIDs: message.toolCallIDs,
                     toolCallID: message.toolCallID, toolName: message.toolName,
-                    createdAt: message.createdAt
+                    createdAt: message.createdAt, reasoning: message.reasoning,
+                    toolTraces: message.toolTraces, attachments: message.attachments
                 ))
             }
             state.messageSeq[conversationID] = seq
@@ -163,6 +164,7 @@ public enum ConversationMutations {
             for run in state.runs.values where run.taskID.map(taskIDs.contains) == true && run.status == .running {
                 throw WorkStoreError.activeRunExists(run.id)
             }
+            let removedMessages = state.messages[conversationID] ?? []
             state.conversations[conversationID] = nil
             state.messages[conversationID] = nil
             state.messageSeq[conversationID] = nil
@@ -172,6 +174,9 @@ public enum ConversationMutations {
                 state.todos[id] = todo
             }
             var orphaned: [String] = []
+            for msg in removedMessages {
+                for att in msg.attachments { orphaned.append(att.relativePath) }
+            }
             for documentID in conversation.documentIDs {
                 let stillReferenced = state.conversations.values.contains { $0.documentIDs.contains(documentID) }
                 if !stillReferenced, let document = state.importedDocuments[documentID] {
@@ -232,6 +237,53 @@ public enum ConversationMutations {
             document.autoSummary = summary
             state.importedDocuments[documentID] = document
             return document
+        }
+    }
+
+    /// Persist a rolling conversation summary for context-window compression
+    /// (upgrade design Phase 1.4). Only moves `compressedUpToSeq` forward.
+    public static func setCompressedSummary(
+        conversationID: String, summary: String, upToSeq seq: UInt64
+    ) -> WorkMutation<Conversation> {
+        WorkMutation(type: "conversation.context_compressed") { state in
+            guard var conversation = state.conversations[conversationID] else {
+                throw WorkStoreError.conversationNotFound(conversationID)
+            }
+            if seq >= conversation.compressedUpToSeq {
+                conversation.compressedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                conversation.compressedUpToSeq = seq
+            }
+            state.conversations[conversationID] = conversation
+            return conversation
+        }
+    }
+
+    /// Accumulate token usage into the daily (date, provider, model) bucket.
+    public static func recordUsage(
+        dateKey: String, providerType: String, modelID: String,
+        inputTokens: Int, outputTokens: Int, reasoningTokens: Int = 0, now: Date = Date()
+    ) -> WorkMutation<UsageRecord> {
+        WorkMutation(type: "usage.recorded") { state in
+            let key = "\(dateKey)|\(providerType)|\(modelID)"
+            var record = state.usageRecords[key] ?? UsageRecord(
+                dateKey: dateKey, providerType: providerType, modelID: modelID,
+                inputTokens: 0, outputTokens: 0, reasoningTokens: 0, requestCount: 0, updatedAt: now
+            )
+            record.inputTokens += max(0, inputTokens)
+            record.outputTokens += max(0, outputTokens)
+            record.reasoningTokens += max(0, reasoningTokens)
+            record.requestCount += 1
+            record.updatedAt = now
+            state.usageRecords[key] = record
+            return record
+        }
+    }
+
+    public static func markCaptureOffered(conversationID: String) -> WorkMutation<Void> {
+        WorkMutation(type: "conversation.capture_offered") { state in
+            guard var conversation = state.conversations[conversationID] else { return }
+            conversation.captureOffered = true
+            state.conversations[conversationID] = conversation
         }
     }
 

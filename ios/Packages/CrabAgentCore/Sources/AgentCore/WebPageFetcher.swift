@@ -20,16 +20,13 @@ public enum HTMLTextExtractor {
     /// Returns nil when nothing readable is left (bot challenge, empty
     /// page, video-only post).
     public static func extract(html: String, url: String) -> WebPage? {
-        let title = contentAttribute(html, name: "og:title")
-            ?? firstMatch(html, pattern: #"<title[^>]*>([^<]+)</title>"#)
+        let rawTitle = contentAttribute(html, name: "og:title")
+            ?? titleTag(in: html)
             ?? url
-        let cleaned = title
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = decodeEntities(rawTitle)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
         guard let body = readableBody(html) else { return nil }
         return WebPage(title: String(cleaned.prefix(120)), text: body, url: url)
     }
@@ -51,14 +48,14 @@ public enum HTMLTextExtractor {
         let stripped = stripNoise(html)
         // 1. A real article container.
         for tag in ["article", "main"] {
-            if let inner = innermost(stripped, tag: tag), let text = paragraphs(in: inner), text.count >= 200 {
+            if let inner = innermost(stripped, tag: tag), let text = paragraphs(in: inner), text.count >= 120 {
                 return text
             }
         }
         // 2. WeChat puts the post in `<div id="js_content">`.
-        if let range = stripped.range(of: #"<div[^>]+id=["']js_content["'][^>]*>"#, options: .regularExpression) {
+        if let range = stripped.range(of: #"<div[^>]+id=["']js_content["'][^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
             let after = String(stripped[range.upperBound...])
-            if let text = paragraphs(in: after), text.count >= 200 { return text }
+            if let text = paragraphs(in: after), text.count >= 120 { return text }
         }
         // 3. Paragraph runs. `<p>` elements do not nest, so they can be
         //    matched reliably; group the ones that sit close together in
@@ -72,7 +69,7 @@ public enum HTMLTextExtractor {
             guard let range = Range(nsRange, in: stripped) else { continue }
             guard let text = paragraphs(in: String(stripped[range])), text.count >= 2 else { continue }
             let gap = stripped.distance(from: lastEnd, to: range.lowerBound)
-            if !current.isEmpty, gap > 400 { runs.append(current); current = [] }
+            if !current.isEmpty, gap > 1200 { runs.append(current); current = [] }
             current.append(text)
             lastEnd = range.upperBound
         }
@@ -84,23 +81,33 @@ public enum HTMLTextExtractor {
             let short = run.filter { $0.count < 8 }.count
             return total - short * 20
         }
-        guard let best = runs.max(by: { score($0) < score($1) }) else { return nil }
-        let joined = best.joined(separator: "\n")
-        return joined.count >= 200 ? String(joined.prefix(60_000)) : nil
+        if let best = runs.max(by: { score($0) < score($1) }) {
+            let joined = best.joined(separator: "\n")
+            if joined.count >= 120 {
+                return String(joined.prefix(60_000))
+            }
+        }
+        // 4. General body fallback for pages whose content lives in divs,
+        //    lists or tables (weather, finance, portals, docs, forums).
+        let bodyChunk = innermost(stripped, tag: "body") ?? stripped
+        if let fallback = paragraphs(in: bodyChunk), fallback.count >= 40 {
+            return String(fallback.prefix(60_000))
+        }
+        return nil
     }
 
     private static func stripNoise(_ html: String) -> String {
         var s = html
         for tag in ["script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form", "iframe"] {
-            s = s.replacingOccurrences(of: #"<\#(tag)\b[^>]*>.*?</\#(tag)>"#, with: " ", options: [.regularExpression, .caseInsensitive])
+            s = Self.removeAll(s, pattern: #"<\#(tag)\b[^>]*>.*?</\#(tag)>"#)
         }
         s = Self.removeAll(s, pattern: #"<!--.*?-->"#)
         return s
     }
 
     private static func innermost(_ html: String, tag: String) -> String? {
-        guard let open = html.range(of: #"<\#(tag)\b[^>]*>"#, options: .regularExpression) else { return nil }
-        guard let close = html.range(of: "</\(tag)>", range: open.upperBound..<html.endIndex) else { return nil }
+        guard let open = html.range(of: #"<\#(tag)\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) else { return nil }
+        guard let close = html.range(of: "</\(tag)>", options: .caseInsensitive, range: open.upperBound..<html.endIndex) else { return nil }
         return String(html[open.upperBound..<close.lowerBound])
     }
 
@@ -109,17 +116,20 @@ public enum HTMLTextExtractor {
     private static func paragraphs(in chunk: String) -> String? {
         var s = chunk
         s = s.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
-        s = s.replacingOccurrences(of: #"</(?:p|div|section|h[1-6]|li|blockquote|tr)>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+        s = s.replacingOccurrences(of: #"</(?:td|th)>"#, with: " | ", options: [.regularExpression, .caseInsensitive])
+        s = s.replacingOccurrences(of: #"</(?:p|div|section|h[1-6]|li|blockquote|tr|dd|dt)>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
         s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
         s = decodeEntities(s)
         let lines = s.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { $0.components(separatedBy: .whitespaces).filter { !$0.isEmpty }.joined(separator: " ") }
             .filter { !$0.isEmpty }
         guard !lines.isEmpty else { return nil }
         // Drop lines that are obviously chrome: share prompts, "阅读原文".
         let chrome = ["点击上方", "关注我们", "扫码", "二维码", "分享到", "阅读原文", "喜欢此内容的人还喜欢", "微信扫一扫", "赞", "在看"]
-        let kept = lines.filter { line in
-            line.count > 1 && !chrome.contains { line.contains($0) }
+        var kept: [String] = []
+        for line in lines {
+            guard line.count > 1, !chrome.contains(where: { line.contains($0) }) else { continue }
+            if kept.last != line { kept.append(line) }
         }
         let joined = kept.joined(separator: "\n")
         return joined.isEmpty ? nil : String(joined.prefix(60_000))
@@ -180,12 +190,16 @@ public enum HTMLTextExtractor {
         return nil
     }
 
-    private static func firstMatch(_ s: String, pattern: String) -> String? {
-        guard let range = s.range(of: pattern, options: .regularExpression) else { return nil }
-        let full = String(s[range])
-        guard let open = full.firstIndex(of: "\"") ?? full.firstIndex(of: "'"),
-              let close = full.lastIndex(of: "\"") ?? full.lastIndex(of: "'"), open < close else { return nil }
-        return String(full[full.index(after: open)..<close])
+    private static func titleTag(in html: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<title\b[^>]*>(.*?)</title>"#,
+            options: [.caseInsensitive, .dotMatchesLineSeparators]
+        ) else { return nil }
+        guard let m = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              m.numberOfRanges > 1,
+              let range = Range(m.range(at: 1), in: html) else { return nil }
+        let value = String(html[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
 }
 
@@ -193,11 +207,20 @@ public enum HTMLTextExtractor {
 /// because some hosts (WeChat included) serve an interstitial to
 /// `CFNetwork` default UA.
 public struct WebPageFetcher: Sendable {
-    public enum Failure: Error, Equatable {
+    public enum Failure: Error, Equatable, LocalizedError {
         case badURL
         case http(Int)
         case unreadable
         case tooLarge
+
+        public var errorDescription: String? {
+            switch self {
+            case .badURL: return "链接格式无效（仅支持 http/https）"
+            case .http(let code): return "目标网站返回 HTTP \(code)"
+            case .unreadable: return "未能从该页面提取可读正文（可能需要登录或纯脚本渲染）"
+            case .tooLarge: return "网页内容过大"
+            }
+        }
     }
 
     private let session: URLSession
@@ -210,7 +233,8 @@ public struct WebPageFetcher: Sendable {
             let config = URLSessionConfiguration.ephemeral
             config.httpCookieStorage = nil
             config.urlCache = nil
-            config.timeoutIntervalForRequest = 20
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 20
             config.waitsForConnectivity = false
             self.session = URLSession(configuration: config)
         }
@@ -219,35 +243,69 @@ public struct WebPageFetcher: Sendable {
 
     public func fetch(_ url: URL) async throws -> WebPage {
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else { throw Failure.badURL }
-        var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-        request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
-        let (data, response) = try await session.data(for: request)
+        let (data, response, effectiveURL): (Data, URLResponse, URL)
+        do {
+            let (d, r) = try await performRequest(url)
+            (data, response, effectiveURL) = (d, r, r.url ?? url)
+        } catch let err as URLError where scheme == "http" && err.code == .appTransportSecurityRequiresSecureConnection {
+            // iOS ATS blocks plain http:// by default; try upgrading to https:// automatically.
+            guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw err }
+            comps.scheme = "https"
+            guard let httpsURL = comps.url else { throw err }
+            let (d, r) = try await performRequest(httpsURL)
+            (data, response, effectiveURL) = (d, r, r.url ?? httpsURL)
+        }
         guard let http = response as? HTTPURLResponse else { throw Failure.unreadable }
         guard (200...299).contains(http.statusCode) else { throw Failure.http(http.statusCode) }
         guard data.count <= limit else { throw Failure.tooLarge }
-        let html = Self.decode(data, http: http) ?? String(decoding: data, as: UTF8.self)
-        guard let page = HTMLTextExtractor.extract(html: html, url: url.absoluteString), page.text.count >= 200 else { throw Failure.unreadable }
+        let text = Self.decode(data, http: http) ?? String(decoding: data, as: UTF8.self)
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if contentType.contains("text/plain") || contentType.contains("application/json") || contentType.contains("text/markdown") {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 20 else { throw Failure.unreadable }
+            return WebPage(title: effectiveURL.host ?? effectiveURL.absoluteString, text: String(trimmed.prefix(60_000)), url: effectiveURL.absoluteString)
+        }
+        guard let page = HTMLTextExtractor.extract(html: text, url: effectiveURL.absoluteString), page.text.count >= 40 else { throw Failure.unreadable }
         return page
+    }
+
+    private func performRequest(_ url: URL) async throws -> (Data, URLResponse) {
+        var request = URLRequest(url: url)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5", forHTTPHeaderField: "Accept")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        return try await session.data(for: request)
     }
 
     static func decode(_ data: Data, http: HTTPURLResponse) -> String? {
         let header = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         func charset(_ s: String) -> String? {
             guard let r = s.range(of: "charset=") else { return nil }
-            return String(s[r.upperBound...].prefix(12)).split(whereSeparator: { $0 == ";" || $0 == " " }).first.map(String.init)
+            let raw = String(s[r.upperBound...].prefix(24))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            let token = raw.split(whereSeparator: { $0 == ";" || $0 == " " || $0 == "\"" || $0 == "'" || $0 == ">" || $0 == "/" }).first
+            guard let token, !token.isEmpty else { return nil }
+            return String(token)
         }
-        if let cs = charset(header) {
-            let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringConvertIANACharSetNameToEncoding(cs as CFString)))
-            if let decoded = String(data: data, encoding: enc) { return decoded }
+        func decodeWithIANACharset(_ name: String) -> String? {
+            let cfEnc = CFStringConvertIANACharSetNameToEncoding(name as CFString)
+            guard cfEnc != kCFStringEncodingInvalidId else { return nil }
+            let nsEnc = CFStringConvertEncodingToNSStringEncoding(cfEnc)
+            return String(data: data, encoding: String.Encoding(rawValue: nsEnc))
         }
-        // Meta charset sniff (first 2 KB).
-        let head = String(decoding: data.prefix(2048), as: UTF8.self)
-        if let cs = charset(head.lowercased()) {
-            let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringConvertIANACharSetNameToEncoding(cs as CFString)))
-            if let decoded = String(data: data, encoding: enc) { return decoded }
+        if let cs = charset(header), let decoded = decodeWithIANACharset(cs) {
+            return decoded
         }
-        return String(data: data, encoding: .utf8)
+        // Meta charset sniff (first 4 KB).
+        let head = String(decoding: data.prefix(4096), as: UTF8.self)
+        if let cs = charset(head.lowercased()), let decoded = decodeWithIANACharset(cs) {
+            return decoded
+        }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+        // Fallback for legacy Chinese GBK/GB2312/GB18030 pages without charset headers.
+        let gbEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        return String(data: data, encoding: String.Encoding(rawValue: gbEnc))
     }
 }

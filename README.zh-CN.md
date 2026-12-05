@@ -16,7 +16,7 @@ CrabAgent 将 AI 对话、任务执行和工作区放在一起。你可以让 Ag
 - **渠道与扩展**：支持 MCP、自定义工具、邮件、微信、Tailscale 远程访问，以及 Bark / ntfy 任务推送；相关能力需要各自配置。
 - **外部 agent（ACP）**：在聊天顶部直接选 Antigravity（Gemini），或像团队成员一样委派给它。Google 官方的 `agy acp` 以子进程原样运行——CrabAgent 不接触 OAuth token——流式输出进对话、通过常规确认卡请求权限、跨轮次恢复会话，模型选择器里还能看到账号剩余额度。它生成的图片在对话中内联显示。
 - **项目协作**：认领只是编辑意向；同一文件展示在改和已保存的变更，保存时校验版本，避免覆盖。
-- **iOS 端（`ios/`）**：独立的 iPhone 个人助理 App，以**今天**为首屏——日历、一键系统提醒、标记为跟进的对话——Agent 在设备上执行，写入类工具需审批，个人记忆由你确认后才使用。日历数据不出设备。
+- **iOS 端（`ios/`）**：独立的 iPhone 个人助理 App，以**今天**为首屏——日历、一键系统提醒、待办——Agent 在设备上执行，写入类工具需审批，个人记忆由你确认后才使用；支持富 Markdown 对话、笔记、早报、混合网页搜索和 Spotlight。日历数据不出设备。可与桌面配对（扫码，局域网或 Tailscale 哪个通用哪个），需要电脑时把活转交给 Mac。分享扩展可从其他 App 导入文本、PDF、Office 文件和图片，设备端 OCR 与文稿扫描。
 
 ## 两种工作模式
 
@@ -64,13 +64,17 @@ crabagent --build-desktop
 
 ## iOS App（源码）
 
-`ios/` 是一个独立的 iPhone 个人助理 App（Swift 包 + xcodegen 工程）。运行时不依赖 Mac：Agent 循环、工具、审批和存储都在手机上，模型走与桌面相同的 Provider 目录（API Key 或订阅）。
+`ios/` 是一个独立的 iPhone 个人助理 App（Swift 包 + xcodegen 工程）。运行时不依赖 Mac：Agent 循环、工具、审批和存储都在手机上，模型走与桌面相同的 Provider 目录（API Key）。
 
-- **今天**是首页：当日日历（关闭 / 仅忙碌时段 / 本机显示详情——详情标记为隐私敏感，绝不发给模型）、一键保存到 iOS 提醒事项的**系统提醒**，以及标记为跟进的对话「继续处理」。
+- **今天**是首页：当日日历（关闭 / 仅忙碌时段 / 本机显示详情——详情标记为隐私敏感，绝不发给模型）、一键保存到 iOS 提醒事项的**系统提醒**，以及待办的「继续处理」。
+- **助手 → 桌面**：需要电脑时，助手调用 `handoff_to_desktop`，内联卡片列出已配对的 Mac，点一下就把活转交过去。一个手机会话对应一个桌面会话，回复回到对话里，锁屏 Live Activity 跟进桌面任务进度。在桌面**设置 → 手机联动**扫码配对——手机会同时探测 Tailscale 和局域网地址，保留能通的那个。
+- **分享扩展**：从任何 App 分享文本、PDF、Word / Excel 文件或图片，各自进入独立会话并带好附件。图片和扫描页在设备端 OCR，Office 文件用内置提取器读取。系统文稿扫描可把纸质页面合成 PDF。
+- **对话**渲染 Markdown（标题、列表、表格、可复制代码块），支持图片附件（缩放、剥离位置信息），并在本地维护上下文预算 + 滚动摘要，长对话不会因上下文长度失败。
+- **笔记、简报、搜索**：笔记管理；早报把今天的日程、待办和最近笔记整理成几条可执行建议；周报；混合网页搜索——优先用已配对桌面的 SearXNG，不可用时回退到设备端搜索；Spotlight 索引笔记和已归档摘要（绝不索引原始聊天或记忆）。
 - **助手**是需要自然语言时的入口。起点按钮只填草稿。模型只能读取你在当前会话导入的文档，创建成果或提醒前会弹出对话框展示将要写入的内容，经你确认后才执行。
-- 关于你的**记忆**存在设备上，先进入待确认收件箱，只有你确认后才会发给模型。
+- 关于你的**记忆**存在设备上，先进入待确认收件箱，只有你确认后才会发给模型。配对桌面后，已确认的记忆双向同步（`POST /api/memory/sync`，冲突交给你决定）。
 
-在 `ios/Packages/CrabAgentCore` 里运行 `swift test`，用 `xcodebuild -project ios/App/CrabAgent.xcodeproj -scheme CrabAgent -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build` 构建；Swift 包测试与模拟器构建也由 `.github/workflows/ios.yml` 执行。
+在 `ios/Packages/CrabAgentCore` 里运行 `swift test`，用 `xcodebuild -project ios/App/CrabAgent.xcodeproj -scheme CrabAgent -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build` 构建。`scripts/build_ios_archive.sh` 依次跑 Provider 目录契约检查、包测试、`xcodegen` 和用于 TestFlight 的 Release 归档。
 
 ## AI 团队、目标与记忆
 

@@ -17,11 +17,12 @@ import WorkStore
 /// mention it.
 public struct GlobalSearch: Sendable {
     public enum Kind: String, Sendable, CaseIterable, Identifiable {
-        case conversation, document, artifact, memory
+        case conversation, note, document, artifact, memory
         public var id: String { rawValue }
         public var title: String {
             switch self {
             case .conversation: "对话"
+            case .note: "笔记"
             case .document: "文件"
             case .artifact: "成果"
             case .memory: "记忆"
@@ -64,6 +65,14 @@ public struct GlobalSearch: Sendable {
             hits.append(Hit(
                 id: conversation.id, kind: .conversation, conversationID: conversation.id,
                 title: conversation.title, snippet: snippet, date: conversation.lastActiveAt, tags: conversation.tags
+            ))
+        }
+        for note in state.notes.values {
+            let haystack = Self.normalize(([note.title, note.body] + note.tags + note.people).joined(separator: "\n"))
+            guard terms.allSatisfy({ haystack.contains($0) }) else { continue }
+            hits.append(Hit(
+                id: note.id, kind: .note, conversationID: note.conversationID,
+                title: note.title, snippet: Self.firstLine(note.body), date: note.updatedAt, tags: note.tags
             ))
         }
         for document in state.importedDocuments.values {

@@ -1,6 +1,7 @@
 import AgentCore
 import SwiftUI
 import UIKit
+import WidgetKit
 import WorkStore
 
 struct TodayView: View {
@@ -10,17 +11,23 @@ struct TodayView: View {
     let onChat: () -> Void
     let onContinue: (String) -> Void
     let onMemories: () -> Void
+    let onNotes: () -> Void
     let onSettings: () -> Void
     let onOpenSuggestion: (String) -> Void
     let onTellAssistant: () -> Void
     let onSearch: () -> Void
     @State private var addReminder = false
     @State private var showVoiceNote = false
+    @State private var showWeeklyReview = false
+    @State private var morningBriefing: MorningBriefing?
+    @State private var loadingBriefing = false
     @State private var pending = 0
     @State private var notice: String?
     @State private var workError = false
     /// Set by the owner (e.g. from a briefing "加提醒"); consumed once.
     var prefillReminder: ReminderDraft? = nil
+    /// Bumped by `crabagent://voice` from Control Center / Widget.
+    var openVoiceRequest: Int = 0
     @State private var pendingPrefill: ReminderDraft?
 
     /// Open todos from the store (follow-ups first). Re-reads on every
@@ -39,6 +46,14 @@ struct TodayView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.sectionSpacing) {
                     header
+                    if let briefing = morningBriefing, !briefing.insights.isEmpty {
+                        morningBriefingCard(briefing)
+                    } else if model.canChat && (todos.count + recent.count >= 2) {
+                        morningBriefingTrigger
+                    }
+                    if WeeklyReviewService.isFridayAfternoon() {
+                        weeklyReviewCard
+                    }
                     scheduleCard
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) { shortcuts }
@@ -69,12 +84,18 @@ struct TodayView: View {
             .toolbar(.hidden, for: .navigationBar)
             .refreshable { schedule.refresh(); await refreshInbox() }
             .task(id: model.memoryRevision) { await refreshInbox() }
+            .task(id: model.todoRevision) { syncWidgetSnapshot() }
+            .task { await loadMorningBriefing(force: false) }
+            .onChange(of: openVoiceRequest) { _, v in if v > 0 { showVoiceNote = true } }
             .alert("没有更新跟进状态", isPresented: $workError) { Button("好", role: .cancel) {} }
             .onChange(of: prefillReminder?.title) { _, _ in
                 if let draft = prefillReminder { pendingPrefill = draft; addReminder = true }
             }
             .sheet(isPresented: $showVoiceNote) {
                 VoiceNoteSheet()
+            }
+            .sheet(isPresented: $showWeeklyReview) {
+                WeeklyReviewSheet()
             }
             .sheet(isPresented: $addReminder) {
                 ReminderEditor(initialTitle: pendingPrefill?.title ?? "", initialDue: pendingPrefill?.due ?? .now.addingTimeInterval(3600)) { draft in
@@ -355,6 +376,124 @@ struct TodayView: View {
         let startText = day.map { start < $0.start } == true ? "00:00" : start.formatted(format)
         let endText = day.map { end >= $0.end } == true ? "当日结束" : end.formatted(format)
         return "\(startText)–\(endText)"
+    }
+
+    private var morningBriefingTrigger: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Label("今日洞察", systemImage: "sparkles").font(.subheadline.weight(.semibold))
+                Text("跨日程、待办、笔记和近 3 天对话提炼今天最该关注的事。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if loadingBriefing {
+                ProgressView()
+            } else {
+                Button("生成") { _Concurrency.Task { await loadMorningBriefing(force: true) } }
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
+        }
+        .themeCard(inset: 14)
+    }
+
+    private func morningBriefingCard(_ briefing: MorningBriefing) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("今日洞察", systemImage: "sparkles").font(.headline).foregroundStyle(.teal)
+                Spacer()
+                if loadingBriefing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button { _Concurrency.Task { await loadMorningBriefing(force: true) } } label: {
+                        Image(systemName: "arrow.clockwise").font(.caption)
+                    }.accessibilityLabel("刷新今日洞察")
+                }
+            }
+            ForEach(briefing.insights) { insight in
+                Button { openInsight(insight) } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(insight.headline).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        if !insight.rationale.isEmpty {
+                            Text(insight.rationale).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(.teal.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .themeCard(inset: 14)
+    }
+
+    private var weeklyReviewCard: some View {
+        Button { showWeeklyReview = true } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "doc.text.magnifyingglass").font(.title3).foregroundStyle(.teal)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("生成本周周报").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    Text("自动汇总本周待办、笔记与对话要点，一键导出。").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }
+            .themeCard(inset: 14)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func openInsight(_ insight: MorningBriefing.Insight) {
+        switch insight.targetKind {
+        case .conversation:
+            if let id = insight.targetID { onContinue(id) }
+        case .note:
+            onNotes()
+        default:
+            break
+        }
+    }
+
+    private func loadMorningBriefing(force: Bool) async {
+        guard model.canChat, !loadingBriefing else { return }
+        loadingBriefing = true
+        defer { loadingBriefing = false }
+        let scheduleLines: [String]
+        if schedule.state == .ready {
+            if schedule.mode == .detailed {
+                scheduleLines = schedule.entries.prefix(6).map { e in
+                    let time = e.isAllDay ? "全天" : timeRange(start: e.start, end: e.end)
+                    let loc = e.location.map { " @ \($0)" } ?? ""
+                    return "\(time) \(e.title)\(loc)"
+                }
+            } else if schedule.mode == .basic {
+                scheduleLines = schedule.busy.prefix(6).map { "\(timeRange(start: $0.start, end: $0.end)) 忙碌时段" }
+            } else {
+                scheduleLines = []
+            }
+        } else {
+            scheduleLines = []
+        }
+        if let result = await model.generateMorningBriefing(scheduleLines: scheduleLines, force: force) {
+            morningBriefing = result
+        }
+    }
+
+    private func syncWidgetSnapshot() {
+        let link = model.desktops.activeLink
+        let online: Bool = {
+            if case .reachable = link?.reachability { return true }
+            return false
+        }()
+        let snap = WidgetSnapshot(
+            todos: model.openTodos.prefix(6).map { .init(id: $0.id, title: $0.title, dueAt: $0.dueAt) },
+            desktopName: model.desktops.active?.name,
+            desktopOnline: online,
+            openDesktopTasks: link?.tasks.filter(\.isOpen).count ?? 0,
+            pendingApprovals: link?.requests.count ?? 0
+        )
+        WidgetSnapshotStore.save(snap)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private func refreshInbox() async {

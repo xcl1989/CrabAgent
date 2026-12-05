@@ -1,5 +1,8 @@
 import AgentCore
+import PhotosUI
+import ProviderKit
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import WorkStore
 
@@ -15,11 +18,23 @@ struct ChatView: View {
     let ready: Bool
     @Binding var autoSend: AssistantAutoSend?
     let onConversations: () -> Void
+
     @State private var turn: _Concurrency.Task<Void, Never>?
     @State private var viewModel: ChatViewModel?
     @State private var showingImporter = false
+    @State private var showingPhotos = false
+    @State private var showingCamera = false
+    @State private var showingScanner = false
+    @State private var showingModelPicker = false
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var previewDocument: ImportedDocument?
+    @State private var previewImageURL: URL?
     @State private var importError: String?
     @State private var fetchingPage = false
+    @State private var recorder = VoiceRecorder()
+    @State private var dictationBaseDraft = ""
+    @State private var capturingChat = false
+    @State private var captureNotice: String?
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -31,8 +46,6 @@ struct ChatView: View {
                             if model.transcript.isEmpty {
                                 if model.documents.isEmpty { header } else { documentHeader }
                             } else if let first = model.documents.first, model.documents.count == 1 {
-                                // A shared document with a digest stays visible above the
-                                // chat so the conclusion is one scroll away.
                                 if let summary = first.autoSummary, !summary.isEmpty {
                                     DigestCard(documentName: first.displayName, summary: summary, isGenerating: false, modelConfigured: model.canChat) { text in
                                         model.draft = text
@@ -41,8 +54,18 @@ struct ChatView: View {
                                 }
                             }
                             ForEach(model.transcript) { item in
-                                TranscriptRow(item: item)
-                                    .id(item.id)
+                                TranscriptRow(
+                                    item: item,
+                                    isStreaming: model.isRunning && item.id == model.liveItems.first?.id,
+                                    imageURLFor: { model.container.imageAttachments.url(for: $0) },
+                                    onTapImage: { previewImageURL = $0 },
+                                    onHandoffText: { text in
+                                        model.draft = "请帮我在电脑上处理：\(text)"
+                                        composerFocused = true
+                                    },
+                                    onRegenerate: canRegenerate(item) ? { regenerateLast() } : nil
+                                )
+                                .id(item.id)
                             }
                             if let error = model.lastError {
                                 Label(error, systemImage: "exclamationmark.triangle")
@@ -59,52 +82,66 @@ struct ChatView: View {
                     }
                 }
                 Divider()
-                if !model.documents.isEmpty {
-                    documentStrip
+                if shouldShowCaptureBanner { chatCaptureBanner }
+                if let captureNotice {
+                    Text(captureNotice).font(.caption).foregroundStyle(.teal).padding(.vertical, 4)
                 }
+                if !model.documents.isEmpty { documentStrip }
+                if !model.pendingAttachments.isEmpty { stagedAttachmentStrip }
                 composer
             }
             .navigationTitle(model.activeConversation?.title ?? "新对话")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        onConversations()
-                    } label: {
+                    Button { onConversations() } label: {
                         Label("对话列表", systemImage: "sidebar.left").labelStyle(.iconOnly)
                     }
-                    .accessibilityLabel("对话列表").disabled(model.isRunning || model.isImportingShare || turn != nil || !ready)
+                    .accessibilityLabel("对话列表")
+                    .disabled(model.isRunning || model.isImportingShare || turn != nil || !ready)
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if let conversation = model.activeConversation, conversation.lastMessageSeq > 0 || !conversation.documentIDs.isEmpty {
-                    HStack {
-                        Spacer()
-                        Button {
-                            _Concurrency.Task {
-                                if !(await model.setFollowUp(conversation.id, marked: conversation.followUp != true)) {
-                                    model.lastError = "没有更改跟进状态，请再试一次。"
-                                }
+            .safeAreaInset(edge: .top, spacing: 0) { topControlStrip }
+            .fileImporter(
+                isPresented: $showingImporter,
+                allowedContentTypes: [
+                    .pdf, .plainText, .text, .json, .commaSeparatedText, .image,
+                    UTType(filenameExtension: "docx") ?? .data,
+                    UTType(filenameExtension: "xlsx") ?? .data,
+                ],
+                allowsMultipleSelection: false
+            ) { handleFileImport($0) }
+            .photosPicker(isPresented: $showingPhotos, selection: $selectedPhotos, maxSelectionCount: 3, matching: .images)
+            .onChange(of: selectedPhotos) { _, items in
+                guard !items.isEmpty else { return }
+                _Concurrency.Task { await loadPickedPhotos(items) }
+            }
+            .fullScreenCover(isPresented: $showingCamera) {
+                CameraPhotoPicker { data in stageImageData(data) }
+            }
+            .fullScreenCover(isPresented: $showingScanner) {
+                DocumentScannerView(
+                    onScanPDF: { url in
+                        _Concurrency.Task {
+                            do {
+                                let doc = try await model.importDocument(from: url)
+                                _Concurrency.Task { await model.digestDocument(doc) }
+                            } catch {
+                                importError = "导入扫描件失败：\(error.localizedDescription)"
                             }
-                        } label: {
-                            Label(conversation.followUp == true ? "跟进中" : "标记跟进",
-                                  systemImage: conversation.followUp == true ? "flag.fill" : "flag")
-                                .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-                        }.accessibilityIdentifier("chat-follow-up")
-                    }.padding(.horizontal, 16).background(.background)
-                }
+                        }
+                    },
+                    onError: { importError = $0 }
+                )
             }
-            .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.pdf, .plainText, .text, .json, .commaSeparatedText], allowsMultipleSelection: false) { result in
-                switch result {
-                case .success(let urls):
-                    guard let url = urls.first else { return }
-                    _Concurrency.Task {
-                        do { _ = try await model.importDocument(from: url); importError = nil }
-                        catch { importError = "导入失败：\(error)" }
-                    }
-                case .failure(let error):
-                    importError = "导入失败：\(error.localizedDescription)"
-                }
+            .sheet(isPresented: $showingModelPicker) {
+                QuickModelPickerSheet { tab = .settings }
+            }
+            .sheet(item: $previewDocument) { doc in
+                DocumentPreviewSheet(document: doc) { stageImageData($0) }
+            }
+            .sheet(item: Binding(get: { previewImageURL.map { URLSheetItem(url: $0) } }, set: { if $0 == nil { previewImageURL = nil } })) { item in
+                QuickLookPreview(url: item.url)
             }
             .alert("导入", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
                 Button("好", role: .cancel) {}
@@ -112,12 +149,16 @@ struct ChatView: View {
             .task {
                 if viewModel == nil { viewModel = ChatViewModel(model: model) }
             }
+            .onChange(of: recorder.transcript) { _, newText in
+                guard recorder.isRecording, !newText.isEmpty else { return }
+                model.draft = dictationBaseDraft.isEmpty ? newText : dictationBaseDraft + " " + newText
+            }
+            .onDisappear { if recorder.isRecording { recorder.cancel() } }
             .task(id: autoSend?.id) {
                 guard let request = autoSend else { return }
                 do { try await _Concurrency.Task.sleep(for: .milliseconds(250)) } catch { return }
                 guard autoSend?.id == request.id else { return }
                 autoSend = nil
-                // A later share or manual switch must not auto-send its draft.
                 guard model.activeConversationID == request.conversationID, model.draft == request.text,
                       !model.isRunning, turn == nil else { return }
                 send()
@@ -125,10 +166,60 @@ struct ChatView: View {
         }
     }
 
+    // MARK: - Top strip (model badge + follow-up)
+
+    private var topControlStrip: some View {
+        HStack(spacing: 10) {
+            Button {
+                showingModelPicker = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(model.providerNeedsKey ? .orange : .teal)
+                    Text(model.providerShortLabel)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.quaternary, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isRunning)
+            .accessibilityIdentifier("chat-model-picker")
+
+            Spacer()
+
+            if let conversation = model.activeConversation, conversation.lastMessageSeq > 0 || !conversation.documentIDs.isEmpty {
+                let marked = model.isFollowUp(conversation.id)
+                Button {
+                    _Concurrency.Task {
+                        if !(await model.setFollowUp(conversation.id, marked: !marked)) {
+                            model.lastError = "没有更改跟进状态，请再试一次。"
+                        }
+                    }
+                } label: {
+                    Label(marked ? "跟进中" : "标记跟进", systemImage: marked ? "flag.fill" : "flag")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 36)
+                }
+                .accessibilityIdentifier("chat-follow-up")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(.background)
+    }
+
+    // MARK: - Empty / Document headers
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("今天有什么要交给我？").font(.title2.bold())
-            Text("可以先写下来，再决定要不要交给助手。")
+            Text("可以先写下来、拍张照，或直接说，再决定要不要交给助手。")
                 .font(.subheadline).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 8) {
                 suggestion("整理工作", icon: "list.bullet.clipboard", draft: "帮我把下面这些事整理成待办：")
@@ -151,7 +242,7 @@ struct ChatView: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("文件已就绪").font(.title2.bold())
-                Text("只有你发消息时，文件才会发给模型。")
+                Text("只有你发消息时，文件才会发给模型。点文件名可预览原文。")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             if let first = model.documents.first, model.documents.count == 1 {
@@ -166,33 +257,73 @@ struct ChatView: View {
                 }
             } else {
                 ForEach(model.documents) { doc in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(doc.displayName).font(.subheadline.weight(.semibold))
-                        if let s = doc.autoSummary { Text(s).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
-                    }.themeCard(inset: 12)
+                    Button { previewDocument = doc } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(doc.displayName).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                            if let s = doc.autoSummary { Text(s).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
+                        }.themeCard(inset: 12)
+                    }.buttonStyle(.plain)
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 14)
     }
 
+    // MARK: - Attachment & document strips
+
     private var documentStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(model.documents) { doc in
+                    let emptyOCR = doc.textDigest == Digest.sha256Hex("")
                     HStack(spacing: 4) {
-                        Label(doc.displayName, systemImage: "doc.fill")
+                        Button { previewDocument = doc } label: {
+                            Label(
+                                emptyOCR ? "\(doc.displayName)（未识别到文字）" : doc.displayName,
+                                systemImage: emptyOCR ? "exclamationmark.triangle.fill" : "doc.fill"
+                            )
+                            .foregroundStyle(emptyOCR ? .orange : .primary)
+                        }
+                        .buttonStyle(.plain)
                         Button {
                             _Concurrency.Task { await removeDocument(doc) }
                         } label: { Image(systemName: "xmark.circle.fill").font(.caption2) }
                             .accessibilityLabel("移除文档 \(doc.displayName)")
                             .disabled(model.isRunning || model.isImportingShare)
                     }
-                    .font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(.quaternary, in: Capsule())
+                    .font(.caption).padding(.horizontal, 8).padding(.vertical, 5)
+                    .background((emptyOCR ? Color.orange.opacity(0.14) : Color.secondary.opacity(0.14)), in: Capsule())
                 }
             }.padding(.horizontal)
         }.padding(.vertical, 6)
     }
+
+    private var stagedAttachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(model.pendingAttachments) { att in
+                    ZStack(alignment: .topTrailing) {
+                        AttachmentThumbnail(url: model.container.imageAttachments.url(for: att), size: 58)
+                            .onTapGesture {
+                                if let url = model.container.imageAttachments.url(for: att) { previewImageURL = url }
+                            }
+                        Button {
+                            model.removeStagedAttachment(att.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.white, .black.opacity(0.7))
+                        }
+                        .offset(x: 4, y: -4)
+                        .accessibilityLabel("移除图片")
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+    }
+
+    // MARK: - Composer
 
     private var composer: some View {
         VStack(spacing: 6) {
@@ -214,6 +345,20 @@ struct ChatView: View {
                 .padding(.horizontal, 8)
                 .transition(.opacity)
             }
+            if recorder.isRecording {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform").foregroundStyle(.red)
+                    Text(recorder.onServer ? "正在语音输入（经苹果服务器）…" : "正在本机语音输入…")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("完成") {
+                        _Concurrency.Task { _ = await recorder.stop() }
+                    }.font(.caption.weight(.semibold)).foregroundStyle(.red)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(.red.opacity(0.08), in: Capsule())
+                .padding(.horizontal, 8)
+            }
             if !model.canChat {
                 HStack {
                     Text("聊天需要连接模型；日程和快捷提醒不用。")
@@ -222,27 +367,172 @@ struct ChatView: View {
                     Button("去设置") { tab = .settings }.font(.footnote.weight(.semibold))
                 }.padding(.horizontal)
             }
-            HStack(spacing: 8) {
-                Button { showingImporter = true } label: {
-                    Image(systemName: "plus.circle.fill").font(.title2).frame(width: 44, height: 44)
-                }.disabled(model.isRunning || model.isImportingShare || !ready).accessibilityLabel("添加文件")
+            HStack(spacing: 6) {
+                Menu {
+                    if CameraPhotoPicker.isAvailable {
+                        Button { showingCamera = true } label: { Label("拍照提问", systemImage: "camera") }
+                    }
+                    Button { showingPhotos = true } label: { Label("从相册选图", systemImage: "photo.on.rectangle") }
+                    if DocumentScannerView.isSupported {
+                        Button { showingScanner = true } label: { Label("扫描文稿", systemImage: "doc.viewfinder") }
+                    }
+                    Button { showingImporter = true } label: { Label("导入文件", systemImage: "doc.badge.plus") }
+                } label: {
+                    Image(systemName: "plus.circle.fill").font(.title2).frame(width: 40, height: 40)
+                }
+                .disabled(model.isRunning || model.isImportingShare || !ready)
+                .accessibilityLabel("添加图片或文件")
+
                 TextField("说点什么", text: Binding(get: { model.draft }, set: { model.draft = $0 }), axis: .vertical)
                     .textFieldStyle(.plain).lineLimit(1...5).focused($composerFocused)
                     .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
                     .accessibilityIdentifier("chat-composer")
+
+                if turn == nil {
+                    Button {
+                        _Concurrency.Task { await toggleDictation() }
+                    } label: {
+                        Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic.circle")
+                            .font(.title2)
+                            .foregroundStyle(recorder.isRecording ? .red : .secondary)
+                            .frame(width: 36, height: 40)
+                    }
+                    .disabled(model.isRunning || model.isImportingShare || !ready)
+                    .accessibilityLabel(recorder.isRecording ? "结束语音输入" : "语音输入")
+                }
+
                 Button(action: send) {
                     Image(systemName: turn != nil ? "stop.circle.fill" : "arrow.up.circle.fill")
-                        .font(.title2).frame(width: 44, height: 44)
+                        .font(.title2).frame(width: 40, height: 40)
                 }
-                .disabled(turn == nil && (!ready || model.isImportingShare || !model.canChat || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .disabled(sendDisabled)
                 .accessibilityLabel(turn != nil ? "停止回复" : "发送")
             }.padding(.horizontal, 8)
         }.padding(.vertical, 6)
     }
 
-    /// Unbind a document from the active conversation. The file is deleted
-    /// only when no other conversation references it; the store tells us
-    /// by returning a path.
+    private var shouldShowCaptureBanner: Bool {
+        guard !model.isRunning, turn == nil, model.canChat,
+              let conv = model.activeConversation,
+              !conv.captureOffered,
+              conv.lastMessageSeq >= 4 else { return false }
+        return true
+    }
+
+    private var chatCaptureBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "note.text.badge.plus").foregroundStyle(.teal)
+            Text("顺手从这段对话记待办或笔记？").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            if capturingChat {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("记一笔") { _Concurrency.Task { await runChatCapture() } }
+                    .font(.caption.weight(.semibold)).foregroundStyle(.teal)
+                Button("不用了") {
+                    if let id = model.activeConversationID {
+                        _Concurrency.Task { await model.markCaptureOffered(id) }
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .background(.teal.opacity(0.08))
+    }
+
+    private func runChatCapture() async {
+        guard let convID = model.activeConversationID else { return }
+        capturingChat = true
+        defer { capturingChat = false }
+        let lines = model.transcript.compactMap { item -> String? in
+            switch item.kind {
+            case .user(let t): return "用户：\(t)"
+            case .assistant(let t, _): return "助手：\(String(t.prefix(600)))"
+            default: return nil
+            }
+        }.suffix(10)
+        let joined = lines.joined(separator: "\n")
+        await model.markCaptureOffered(convID)
+        if case .structured(let out) = await model.structureVoiceNote(joined) {
+            var todoCount = 0
+            for t in out.todos.prefix(3) where !t.title.isEmpty {
+                if await model.addTodo(Todo(title: t.title, dueAt: t.due, conversationID: convID, source: .chat)) != nil {
+                    todoCount += 1
+                }
+            }
+            if !out.notes.isEmpty {
+                let title = model.activeConversation?.title ?? "对话笔记"
+                if let saved = await model.addNote(Note(
+                    title: title, body: out.notes, people: out.people,
+                    openQuestions: out.questions, source: .chat, conversationID: convID
+                )) {
+                    SpotlightIndexer.index(note: saved)
+                }
+            }
+            captureNotice = "已保存 \(todoCount) 条待办和 1 条笔记。"
+        } else {
+            captureNotice = "这次没有提炼出待办或笔记。"
+        }
+    }
+
+    private var sendDisabled: Bool {
+        if turn != nil { return false }
+        let emptyDraft = model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !ready || model.isImportingShare || !model.canChat || (emptyDraft && model.pendingAttachments.isEmpty)
+    }
+
+    // MARK: - Actions
+
+    private func handleFileImport(_ result: Result<[URL], any Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            _Concurrency.Task {
+                do {
+                    let doc = try await model.importDocument(from: url)
+                    importError = nil
+                    _Concurrency.Task { await model.digestDocument(doc) }
+                } catch {
+                    importError = "导入失败：\(error)"
+                }
+            }
+        case .failure(let error):
+            importError = "导入失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func loadPickedPhotos(_ items: [PhotosPickerItem]) async {
+        defer { selectedPhotos = [] }
+        for item in items {
+            if let data = try? await item.loadTransferable(type: Data.self) {
+                stageImageData(data)
+            }
+        }
+    }
+
+    private func stageImageData(_ data: Data) {
+        do {
+            _ = try model.stageImage(data: data)
+            importError = nil
+        } catch {
+            importError = "图片处理失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func toggleDictation() async {
+        if recorder.isRecording {
+            let finalText = await recorder.stop()
+            if !finalText.isEmpty {
+                model.draft = dictationBaseDraft.isEmpty ? finalText : dictationBaseDraft + " " + finalText
+            }
+        } else {
+            dictationBaseDraft = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            await recorder.start()
+            if let err = recorder.error { importError = err }
+        }
+    }
+
     private func removeDocument(_ doc: ImportedDocument) async {
         guard let conversationID = model.activeConversationID else { return }
         let detached = try? await model.work.commit(ConversationMutations.detachDocument(
@@ -252,11 +542,8 @@ struct ChatView: View {
         await model.reloadActive()
     }
 
-    /// Paste a link → fetch → import as a text document → digest. The URL
-    /// is removed from the draft so a follow-up "总结一下" does not resend
-    /// the link as the question.
     private func readPage(_ url: URL) async {
-        guard !fetchingPage, model.canChat || true else { return }
+        guard !fetchingPage else { return }
         fetchingPage = true
         defer { fetchingPage = false }
         do {
@@ -276,46 +563,383 @@ struct ChatView: View {
         }
     }
 
+    private func canRegenerate(_ item: AppModel.TranscriptItem) -> Bool {
+        guard !model.isRunning, turn == nil, item.id == model.transcript.last?.id else { return false }
+        if case .assistant = item.kind { return true }
+        return false
+    }
+
+    private func regenerateLast() {
+        guard let lastUser = model.transcript.reversed().first(where: {
+            if case .user = $0.kind { return true }; return false
+        }), case .user(let text) = lastUser.kind else { return }
+        model.draft = text
+        send()
+    }
+
     private func send() {
         if let turn { turn.cancel(); return }
+        if recorder.isRecording { _Concurrency.Task { _ = await recorder.stop() } }
         let text = model.draft
-        guard ready, !model.isImportingShare, model.canChat, let viewModel, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let attachments = model.pendingAttachments
+        let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        guard ready, !model.isImportingShare, model.canChat, let viewModel, hasContent else { return }
         model.draft = ""
+        model.clearStagedAttachments(deleteFiles: false)
         composerFocused = false
         turn = _Concurrency.Task {
-            await viewModel.send(text)
+            await viewModel.send(text, attachments: attachments)
             turn = nil
         }
     }
 }
 
+private struct URLSheetItem: Identifiable { let id = UUID(); let url: URL }
+
+// MARK: - Transcript row
+
 private struct TranscriptRow: View {
     let item: AppModel.TranscriptItem
+    let isStreaming: Bool
+    let imageURLFor: (MessageAttachment) -> URL?
+    let onTapImage: (URL) -> Void
+    let onHandoffText: (String) -> Void
+    let onRegenerate: (() -> Void)?
 
     var body: some View {
         switch item.kind {
         case .user(let text):
-            HStack { Spacer(); Text(text).padding(10).background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12)) }
-        case .assistant(let text, _):
-            Group {
+            VStack(alignment: .trailing, spacing: 6) {
+                if !item.attachments.isEmpty {
+                    HStack(spacing: 6) {
+                        Spacer()
+                        ForEach(item.attachments) { att in
+                            AttachmentThumbnail(url: imageURLFor(att), size: 72)
+                                .onTapGesture {
+                                    if let url = imageURLFor(att) { onTapImage(url) }
+                                }
+                        }
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Text(text)
+                        .padding(10)
+                        .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                        .contextMenu {
+                            Button { UIPasteboard.general.string = text } label: { Label("复制", systemImage: "doc.on.doc") }
+                            Button { onHandoffText(text) } label: { Label("交给 Mac 处理", systemImage: "desktopcomputer") }
+                        }
+                }
+            }
+        case .assistant(let text, let reasoning):
+            VStack(alignment: .leading, spacing: 8) {
+                if !reasoning.isEmpty {
+                    ReasoningDisclosure(text: reasoning, isStreaming: isStreaming)
+                }
+                if !item.toolTraces.isEmpty {
+                    ToolTraceStrip(traces: item.toolTraces)
+                }
                 if text.isEmpty {
                     Label("正在处理", systemImage: "ellipsis").foregroundStyle(.secondary)
                 } else {
-                    Text(text).textSelection(.enabled)
+                    MarkdownMessageView(text: text)
+                        .contextMenu {
+                            Button { UIPasteboard.general.string = text } label: { Label("复制全文", systemImage: "doc.on.doc") }
+                            if let onRegenerate {
+                                Button(action: onRegenerate) { Label("重新生成", systemImage: "arrow.clockwise") }
+                            }
+                            Button { onHandoffText(String(text.prefix(400))) } label: { Label("转发给 Mac", systemImage: "desktopcomputer") }
+                        }
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        case .tool:
-            EmptyView()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .tool(let name, let ok):
+            HStack(spacing: 6) {
+                Image(systemName: ok ? "wrench.and.screwdriver" : "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(ok ? .teal : .orange)
+                Text("调用：\(Self.toolDisplayName(name))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.quaternary, in: Capsule())
         case .system(let text):
-            Text(text).font(.footnote).foregroundStyle(.secondary)
-                .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            MarkdownMessageView(text: text)
+                .font(.footnote)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
         case .handoff(let summary, let choices, let decided):
             HandoffCard(summary: summary, choices: choices, decided: decided)
         }
     }
+
+    static func toolDisplayName(_ name: String) -> String {
+        switch name {
+        case "list_documents": return "列出文档"
+        case "read_document": return "读取文档"
+        case "search_document": return "检索文档"
+        case "web_search": return "联网搜索"
+        case "web_fetch": return "读取网页"
+        case "search_local_knowledge": return "检索本地记录"
+        case "read_note": return "读取笔记"
+        case "list_todos": return "查看待办"
+        case "create_todo": return "新建待办"
+        case "complete_todo": return "完成待办"
+        case "create_artifact": return "保存成果"
+        case "create_reminder": return "添加提醒"
+        case "handoff_to_desktop": return "转交给电脑"
+        default: return name
+        }
+    }
 }
 
+private struct ReasoningDisclosure: View {
+    let text: String
+    let isStreaming: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "brain.head.profile")
+                        .font(.caption)
+                        .foregroundStyle(.teal)
+                    Text(isStreaming ? "正在思考（\(text.count) 字）" : "思考过程（\(text.count) 字）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+private struct ToolTraceStrip: View {
+    let traces: [ToolTrace]
+    @State private var expandedID: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(traces) { trace in
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            expandedID = (expandedID == trace.id) ? nil : trace.id
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: trace.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(trace.ok ? .teal : .orange)
+                            Text(TranscriptRow.toolDisplayName(trace.name))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if let ms = trace.durationMs {
+                                Text("\(ms)ms").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: expandedID == trace.id ? "chevron.up" : "chevron.down")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    if expandedID == trace.id {
+                        if !trace.summary.isEmpty && trace.summary != trace.name {
+                            Text(trace.summary).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if !trace.outputPreview.isEmpty {
+                            Text(trace.outputPreview)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(6)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+    }
+}
+
+private struct AttachmentThumbnail: View {
+    let url: URL?
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let url, let img = UIImage(contentsOfFile: url.path) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "photo")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.quaternary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Document preview sheet & quick model picker
+
+private struct DocumentPreviewSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let document: ImportedDocument
+    let onUseAsImage: (Data) -> Void
+    @State private var text: String?
+    @State private var retrying = false
+    @State private var showQuickLook = false
+
+    private var fileURL: URL? { model.documentURL(for: document) }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("文件信息") {
+                    LabeledContent("名称", value: document.displayName)
+                    LabeledContent("大小", value: ByteCountFormatter.string(fromByteCount: Int64(document.byteCount), countStyle: .file))
+                    if let url = fileURL {
+                        Button { showQuickLook = true } label: {
+                            Label("用原生预览打开原件", systemImage: "eye")
+                        }
+                        ShareLink(item: url) { Label("导出或分享", systemImage: "square.and.arrow.up") }
+                    }
+                }
+                if let summary = document.autoSummary, !summary.isEmpty {
+                    Section("AI 结论") {
+                        Text(summary).font(.body).textSelection(.enabled)
+                    }
+                }
+                Section("提取的文字") {
+                    if retrying {
+                        ProgressView("正在重新识别…")
+                    } else if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(String(text.prefix(6000)))
+                            .font(.footnote)
+                            .textSelection(.enabled)
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("没有从这份文件中提取到可读文字（可能是纯图扫描件）。", systemImage: "exclamationmark.triangle")
+                                .font(.footnote).foregroundStyle(.orange)
+                            Button("重试本机 OCR") {
+                                _Concurrency.Task {
+                                    retrying = true
+                                    text = await model.retryOCR(for: document)
+                                    retrying = false
+                                }
+                            }
+                            if let url = fileURL, ["jpg", "jpeg", "png", "heic", "image"].contains(url.pathExtension.lowercased()),
+                               let data = try? Data(contentsOf: url) {
+                                Button("改用图片直接问视觉模型") {
+                                    onUseAsImage(data)
+                                    dismiss()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("文档预览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+            .task { text = try? await model.container.text(of: document) }
+            .sheet(isPresented: $showQuickLook) {
+                if let url = fileURL { QuickLookPreview(url: url) }
+            }
+        }
+    }
+}
+
+private struct QuickModelPickerSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let onManage: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let instances = model.providers.all
+                if instances.isEmpty {
+                    ContentUnavailableView("未配置模型", systemImage: "sparkles", description: Text("前往设置连接 DeepSeek、智谱、OpenCode Go 或自定义网关。"))
+                }
+                ForEach(instances) { instance in
+                    Section(instance.displayName) {
+                        let models = candidateModels(for: instance)
+                        ForEach(models, id: \.self) { m in
+                            let selected = model.providers.defaultInstance?.id == instance.id && instance.defaultModel == m
+                            Button {
+                                _ = try? model.providers.setDefault(id: instance.id, model: m)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text(m).foregroundStyle(.primary)
+                                    Spacer()
+                                    if selected {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.teal)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Button {
+                        dismiss()
+                        onManage()
+                    } label: {
+                        Label("管理模型与供应商", systemImage: "slider.horizontal.3")
+                    }
+                }
+            }
+            .navigationTitle("切换模型")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        }
+    }
+
+    private func candidateModels(for instance: ProviderInstance) -> [String] {
+        var list: [String] = []
+        if !instance.defaultModel.isEmpty { list.append(instance.defaultModel) }
+        for m in instance.availableModels where !list.contains(m) { list.append(m) }
+        if let entry = model.catalog.entry(instance.catalogType) {
+            for m in entry.presetModels where !list.contains(m) { list.append(m) }
+        }
+        return list
+    }
+}
 
 /// Inline "hand this to your Mac" card. Lists the paired computers as plain
 /// buttons; tapping one sends. No modal, no second sheet.

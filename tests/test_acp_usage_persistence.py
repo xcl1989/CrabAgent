@@ -67,7 +67,8 @@ async def test_acp_turn_emits_usage_record_for_the_caller_to_persist(factory, tm
     # Labels the usage page groups by.
     assert ctx.current_agent == "antigravity"
     assert ctx.metadata["resolved_provider"] == "antigravity-acp"
-    assert ctx.visible_tokens == 1200
+    # The capsule carries the occupancy agy sent; the row below carries the cost.
+    assert ctx.visible_tokens == 900_000
 
     # And the shared persistence helper writes it verbatim.
     await db.token_usage_batch_create(
@@ -134,3 +135,73 @@ async def test_session_summary_counts_external_agents(factory):
     assert summary["total_tokens"] == 1800
     assert summary["prompt_tokens"] == 1500
     assert summary["completion_tokens"] == 300
+
+
+async def test_cached_and_non_cached_are_both_recorded(factory, monkeypatch):
+    """The usage row keeps the full breakdown; only the capsule is cache-exclusive.
+
+    agy re-sends the whole context each turn and ~96% of it is a cache hit. The row
+    still needs every component (the stats bar's cache-hit rate depends on it) while
+    the per-turn capsule must not pretend those hits were paid for in full.
+    """
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", "[]")
+    monkeypatch.setenv(
+        "FAKE_ACP_USAGE",
+        json.dumps({"inputTokens": 2162, "cachedReadTokens": 13573, "outputTokens": 22, "thoughtTokens": 20}),
+    )
+    from crabagent.core.acp.conversation import run_acp_turn
+    from crabagent.core.agent.context import AgentContext
+
+    class _Bus:
+        async def emit(self, event):
+            return None
+
+    ctx = AgentContext(workspace=Path("."))
+    ctx.metadata.update(user_id=1, session_id="s-cached", branch_id="main")
+    ctx.event_bus = _Bus()
+    await run_acp_turn(
+        ctx,
+        {
+            "name": "antigravity",
+            "display_name": "Antigravity",
+            "runtime": "acp",
+            "runtime_config": json.dumps({"command": sys.executable, "args": [FAKE_AGENT]}),
+        },
+        "hi",
+    )
+
+    record = ctx.usage_records[0]
+    # Full breakdown preserved: prompt includes the cached part.
+    assert record["prompt_tokens"] == 2162 + 13573
+    assert record["cached_tokens"] == 13573
+    assert record["non_cached_tokens"] == 2162
+    assert record["completion_tokens"] == 22
+    assert record["reasoning_tokens"] == 20
+
+    # The capsule shows context occupancy; agy sent none here, so it falls back to
+    # input (cached included) + output. The row above keeps the full breakdown.
+    assert ctx.visible_tokens == 2162 + 13573 + 22
+
+    await db.token_usage_batch_create(
+        [
+            {
+                "user_id": 1,
+                "session_id": "s-cached",
+                "agent_name": ctx.current_agent,
+                "model": ctx.metadata["resolved_model"],
+                "provider": ctx.metadata["resolved_provider"],
+                "branch_id": "main",
+                **record,
+            }
+        ]
+    )
+    async with factory() as s:
+        from sqlalchemy import select
+
+        row = (await s.execute(select(db.TokenUsage))).scalar_one()
+    assert (row.prompt_tokens, row.cached_tokens, row.non_cached_tokens) == (15735, 13573, 2162)
+    assert row.total_tokens == 15735 + 22  # prompt (incl. cached) + completion
+
+    # And the session summary can still derive a meaningful cache-hit rate from it.
+    summary = await db.token_usage_session_summary(1, "s-cached")
+    assert summary["cache_hit_rate"] == round(13573 / 15735, 4)

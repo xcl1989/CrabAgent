@@ -1,6 +1,6 @@
 import { parseApproval, shouldCollapse } from "../lib/toolApproval";
 import { terminalOutput } from "../lib/terminalOutput";
-import { getToolSummary } from "../lib/toolSummary";
+import { getToolSummary, toolDisplayName } from "../lib/toolSummary";
 /**
  * MessageItem — Extracted, memoized message rendering for ChatPanel.
  *
@@ -173,7 +173,7 @@ const ToolCallPairItem = memo(function ToolCallPairItem({
   const isMcp = callMsg.source === "mcp";
   const displayName = isMcp
     ? name.replace(/^mcp__/, "").replace(/__/g, ": ")
-    : name;
+    : toolDisplayName(name);
   const accentVar = isMcp ? "var(--accent-2)" : "var(--accent)";
 
   return (
@@ -234,7 +234,7 @@ const ToolCallItem = memo(function ToolCallItem({
   const isMcp = msg.source === "mcp";
   const displayName = isMcp
     ? name.replace(/^mcp__/, "").replace(/__/g, ": ")
-    : name;
+    : toolDisplayName(name);
   const accentVar = isMcp ? "var(--accent-2)" : "var(--accent)";
   const bashStream = msg.bashStream;
   const isBashStreaming = name === "bash" && bashStream;

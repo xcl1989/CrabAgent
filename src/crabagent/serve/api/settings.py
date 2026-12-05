@@ -78,14 +78,16 @@ async def test_searxng(
 ):
     import httpx
 
+    from crabagent.core.agent.tools.web import _is_loopback_url
     from crabagent.core.proxy import resolve_category_proxy
 
     url = req.url.rstrip("/") + "/search?q=test&format=json&categories=general"
     try:
-        proxy = await resolve_category_proxy("web")
         client_kwargs = {"timeout": 10.0}
-        if proxy:
-            client_kwargs["proxy"] = proxy
+        if not _is_loopback_url(req.url):
+            proxy = await resolve_category_proxy("web")
+            if proxy:
+                client_kwargs["proxy"] = proxy
         async with httpx.AsyncClient(**client_kwargs) as client:
             resp = await client.get(url)
             resp.raise_for_status()

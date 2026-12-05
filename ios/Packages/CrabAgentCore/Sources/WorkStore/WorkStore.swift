@@ -59,13 +59,17 @@ public struct WorkState: Sendable, Codable {
     public var importedDocuments: [String: ImportedDocument] = [:]
     /// Personal to-dos (tools roadmap §3.1). Keyed by id.
     public var todos: [String: Todo] = [:]
+    /// Personal notes (upgrade design Phase 3.1). Keyed by id.
+    public var notes: [String: Note] = [:]
+    /// Local token usage aggregated by (date, provider, model).
+    public var usageRecords: [String: UsageRecord] = [:]
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case tasks, runs, invocations, requests, artifacts, checks, artifactVersions
         case eventSeq, consumedApprovals, resumedFrom
-        case conversations, messages, messageSeq, importedDocuments, todos
+        case conversations, messages, messageSeq, importedDocuments, todos, notes, usageRecords
     }
 
     /// Tolerant decoding: a database written before conversations existed
@@ -92,6 +96,8 @@ public struct WorkState: Sendable, Codable {
         messageSeq = try c.decodeIfPresent([String: UInt64].self, forKey: .messageSeq) ?? [:]
         importedDocuments = try c.decodeIfPresent([String: ImportedDocument].self, forKey: .importedDocuments) ?? [:]
         todos = try c.decodeIfPresent([String: Todo].self, forKey: .todos) ?? [:]
+        notes = try c.decodeIfPresent([String: Note].self, forKey: .notes) ?? [:]
+        usageRecords = try c.decodeIfPresent([String: UsageRecord].self, forKey: .usageRecords) ?? [:]
     }
 }
 

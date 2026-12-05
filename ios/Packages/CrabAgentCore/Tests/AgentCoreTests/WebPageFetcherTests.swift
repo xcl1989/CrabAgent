@@ -162,4 +162,37 @@ func fetchFailures() async throws {
         try await stubbedFetcher().fetch(URL(string: "https://example.com/big")!)
     }
 }
+
+@Test("extract handles div/table portal pages without article or p tags and extracts <title>")
+func extractDivPortalAndTitle() throws {
+    let portalHTML = """
+    <html><head><meta charset="utf-8"><title>上海天气预报 - 天气网</title></head>
+    <body>
+      <nav>首页 导航</nav>
+      <div class="weather-box">
+        <div class="city">上海市今天天气预报</div>
+        <table><tr><td>今日温度</td><td>12°C ~ 19°C</td></tr><tr><td>空气质量</td><td>良 62 东北风 3 级</td></tr></table>
+        <div class="tip">早晚温差较大，外出建议携带薄外套，夜间局部有短时阵雨。</div>
+      </div>
+    </body></html>
+    """
+    let page = try #require(HTMLTextExtractor.extract(html: portalHTML, url: "https://weather.example.com/sh"))
+    #expect(page.title == "上海天气预报 - 天气网")
+    #expect(page.text.contains("12°C ~ 19°C"))
+    #expect(page.text.contains("早晚温差较大"))
+    #expect(!page.text.contains("导航"))
+}
+
+@Test("web_fetch tool seamlessly falls back when on-device fetch fails")
+func webFetchToolFallsBackToDesktop() async {
+    StubProtocol.handler = { _ in (403, Data("blocked".utf8)) }
+    var reg = ToolRegistry()
+    reg.register(ToolRegistry.webFetchTool(fetcher: stubbedFetcher()) { url in
+        WebPage(title: "桌面代抓正文", text: "由桌面端通过代理成功读取的页面内容。", url: url.absoluteString)
+    })
+    let receipt = await reg.execute(name: "web_fetch", argumentsJSON: #"{"url":"https://blocked.example.com/post"}"#)
+    #expect(receipt.ok)
+    #expect(receipt.output.contains("桌面代抓正文"))
+    #expect(receipt.output.contains("由桌面端通过代理成功读取"))
+}
 }

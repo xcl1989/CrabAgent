@@ -21,6 +21,7 @@ struct SearchView: View {
     /// Set when the user taps a conversation hit; RootView consumes it.
     let onOpenConversation: (String) -> Void
     let onOpenMemories: () -> Void
+    var onOpenNotes: (() -> Void)? = nil
 
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -107,6 +108,7 @@ struct SearchView: View {
     private func icon(_ kind: GlobalSearch.Kind) -> String {
         switch kind {
         case .conversation: "bubble.left"
+        case .note: "note.text"
         case .document: "doc.fill"
         case .artifact: "doc.richtext"
         case .memory: "checkmark.bubble"
@@ -138,6 +140,10 @@ struct SearchView: View {
             dismiss()
             tab = .personal
             onOpenMemories()
+        case .note:
+            dismiss()
+            tab = .personal
+            onOpenNotes?()
         default:
             if let id = hit.conversationID {
                 dismiss()

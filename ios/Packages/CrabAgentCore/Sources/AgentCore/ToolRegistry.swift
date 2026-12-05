@@ -1,3 +1,4 @@
+import ContextLayer
 import Foundation
 import ProviderKit
 import WorkStore
@@ -112,15 +113,26 @@ public struct ToolRegistry: Sendable {
 
     private static func decodeArguments(_ json: String) -> [String: JSONValue]? {
         guard let parsed = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
-        return parsed.mapValues { value in
-            switch value {
-            case let s as String: .string(s)
-            case let i as Int: .int(i)
-            case let b as Bool: .bool(b)
-            case let d as Double: .double(d)
-            default: .null
+        return parsed.mapValues(Self.convertJSON)
+    }
+
+    /// Recursively converts Foundation JSON objects into `JSONValue` so tools
+    /// can accept nested arrays and dictionaries (upgrade design Phase 3.3).
+    public static func convertJSON(_ value: Any) -> JSONValue {
+        if value is NSNull { return .null }
+        if let s = value as? String { return .string(s) }
+        // Check NSNumber boolean before numeric cases because `NSNumber(value: true) as? Int` succeeds on Darwin.
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return .bool(num.boolValue) }
+            let d = num.doubleValue
+            if d.rounded(.towardZero) == d && d >= Double(Int.min) && d <= Double(Int.max) {
+                return .int(num.intValue)
             }
+            return .double(d)
         }
+        if let arr = value as? [Any] { return .array(arr.map(convertJSON)) }
+        if let dict = value as? [String: Any] { return .object(dict.mapValues(convertJSON)) }
+        return .null
     }
 
     // MARK: - Built-in tools
@@ -358,5 +370,234 @@ public enum DesktopHandoffChoice: Sendable {
     public static func take() -> UUID? {
         defer { pending = nil }
         return pending
+    }
+}
+
+// MARK: - Phase 3 extended local & proxy tools
+
+extension ToolRegistry {
+    /// Rejects non-HTTP(S) schemes and private/loopback hostnames to prevent
+    /// SSRF when the model calls `web_fetch` (upgrade design Phase 3.3).
+    public static func isAllowedPublicURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".internal") || host == "::1" || host == "[::1]" {
+            return false
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 {
+            if parts[0] == 127 || parts[0] == 10 || parts[0] == 0 { return false }
+            if parts[0] == 169 && parts[1] == 254 { return false }
+            if parts[0] == 192 && parts[1] == 168 { return false }
+            if parts[0] == 172 && (16...31).contains(parts[1]) { return false }
+            if parts[0] == 100 && (64...127).contains(parts[1]) { return false } // Tailscale CGNAT
+        }
+        return true
+    }
+
+    public static func webFetchTool(
+        fetcher: WebPageFetcher = WebPageFetcher(),
+        maxChars: Int = 10_000,
+        fallbackFetch: (@Sendable (URL) async throws -> WebPage)? = nil
+    ) -> Definition {
+        Definition(
+            name: "web_fetch",
+            description: "抓取指定公开网页（http/https）的正文文本，用于阅读用户提到的文章或参考链接。不可访问本机或内网地址。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "url": .object(["type": .string("string"), "description": .string("完整 http 或 https 链接")]),
+                ]),
+                "required": .array([.string("url")]),
+            ])
+        ) { args in
+            guard case .string(let raw) = args["url"], let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                return ToolReceipt(ok: false, output: "", error: "url 必须是有效的链接")
+            }
+            guard Self.isAllowedPublicURL(url) else {
+                return ToolReceipt(ok: false, output: "", error: "出于安全限制，不允许抓取内网或本机地址。")
+            }
+            let page: WebPage
+            do {
+                page = try await fetcher.fetch(url)
+            } catch let primaryError {
+                if let fallbackFetch, let fallbackPage = try? await fallbackFetch(url) {
+                    page = fallbackPage
+                } else {
+                    return ToolReceipt(ok: false, output: "", error: "抓取网页失败：\(primaryError.localizedDescription)")
+                }
+            }
+            let body = String(page.text.prefix(maxChars))
+            let suffix = page.text.count > maxChars ? "\n\n[已截断，原文共 \(page.text.count) 字]" : ""
+            return ToolReceipt(ok: true, output: "# \(page.title)\n来源：\(page.url)\n\n\(body)\(suffix)")
+        }
+    }
+
+    public static func webSearchTool(
+        search: @escaping @Sendable (String, Int) async throws -> [DesktopWebSearchHit]
+    ) -> Definition {
+        Definition(
+            name: "web_search",
+            description: "联网搜索实时信息，返回标题、链接和摘要。查询新闻、天气、最新资料或不确定事实时优先使用。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("搜索关键词")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("最多返回条数，默认 5")]),
+                ]),
+                "required": .array([.string("query")]),
+            ])
+        ) { args in
+            guard case .string(let query) = args["query"], !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ToolReceipt(ok: false, output: "", error: "query 不能为空")
+            }
+            let limit = min(8, max(1, (args["limit"]?.anyValue as? Int) ?? 5))
+            do {
+                let hits = try await search(query, limit)
+                if hits.isEmpty { return ToolReceipt(ok: true, output: "（无搜索结果）") }
+                let lines = hits.enumerated().map { idx, h in
+                    "\(idx + 1). \(h.title)\n   \(h.url)\n   \(h.snippet)"
+                }
+                return ToolReceipt(ok: true, output: lines.joined(separator: "\n"))
+            } catch {
+                return ToolReceipt(ok: false, output: "", error: "联网搜索失败：\(error)")
+            }
+        }
+    }
+
+    public static func localKnowledgeTool(
+        store: any WorkStoreProtocol, memories: MemoryStore
+    ) -> Definition {
+        Definition(
+            name: "search_local_knowledge",
+            description: "在本机历史对话摘要、笔记、文档、成果和已允许发送的个人记忆中搜索相关记录。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("搜索关键词")]),
+                ]),
+                "required": .array([.string("query")]),
+            ])
+        ) { args in
+            guard case .string(let query) = args["query"], !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ToolReceipt(ok: false, output: "", error: "query 不能为空")
+            }
+            guard let state = try? await store.read({ $0 }) else {
+                return ToolReceipt(ok: false, output: "", error: "无法读取本地存储")
+            }
+            let safeMemories = await memories.all().filter {
+                !$0.archived && $0.confidence == .asserted && ContextRenderer.maySend($0)
+            }
+            let hits = GlobalSearch().search(query, in: state, memories: safeMemories, limit: 8)
+            if hits.isEmpty { return ToolReceipt(ok: true, output: "（未找到相关本地记录）") }
+            let lines = hits.map { h -> String in
+                let snippet = h.snippet.map { " — \($0)" } ?? ""
+                return "[\(h.kind.title)] id=\(h.id) \(h.title)\(snippet)"
+            }
+            return ToolReceipt(ok: true, output: lines.joined(separator: "\n"))
+        }
+    }
+
+    public static func readNoteTool(store: any WorkStoreProtocol) -> Definition {
+        Definition(
+            name: "read_note",
+            description: "按 note_id 读取一条本机笔记的完整正文。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "note_id": .object(["type": .string("string"), "description": .string("search_local_knowledge 返回的笔记 id")]),
+                ]),
+                "required": .array([.string("note_id")]),
+            ])
+        ) { args in
+            guard case .string(let id) = args["note_id"] else {
+                return ToolReceipt(ok: false, output: "", error: "note_id 必须是字符串")
+            }
+            guard let note = try? await store.read({ $0.notes[id] }) else {
+                return ToolReceipt(ok: false, output: "", error: "找不到该笔记")
+            }
+            var lines = ["# \(note.title)", note.body]
+            if !note.openQuestions.isEmpty {
+                lines.append("待确认：\n" + note.openQuestions.map { "- \($0)" }.joined(separator: "\n"))
+            }
+            return ToolReceipt(ok: true, output: lines.joined(separator: "\n\n"))
+        }
+    }
+
+    public static func todoTools(
+        store: any WorkStoreProtocol,
+        onMutated: (@MainActor @Sendable () async -> Void)? = nil
+    ) -> [Definition] {
+        let listTool = Definition(
+            name: "list_todos",
+            description: "列出用户当前未完成的个人待办事项（含 id、标题、截止时间）。",
+            parameters: .object(["type": .string("object"), "properties": .object([:])])
+        ) { _ in
+            let todos = (try? await store.read { $0.openTodos() }) ?? []
+            if todos.isEmpty { return ToolReceipt(ok: true, output: "（当前没有未完成待办）") }
+            let df = DateFormatter()
+            df.dateFormat = "yyyy-MM-dd HH:mm"
+            let lines = todos.prefix(20).map { t -> String in
+                let due = t.dueAt.map { " · 截止 \(df.string(from: $0))" } ?? ""
+                return "- \(t.id)\t\(t.title)\(due)"
+            }
+            return ToolReceipt(ok: true, output: lines.joined(separator: "\n"))
+        }
+
+        let createTool = Definition(
+            name: "create_todo",
+            description: "为用户新增一条个人待办事项（需要用户确认）。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "title": .object(["type": .string("string"), "description": .string("待办标题")]),
+                    "due_at": .object(["type": .string("string"), "description": .string("可选 ISO-8601 截止时间")]),
+                    "notes": .object(["type": .string("string"), "description": .string("可选备注")]),
+                ]),
+                "required": .array([.string("title")]),
+            ]),
+            requiresApproval: true
+        ) { args in
+            guard case .string(let title) = args["title"], !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ToolReceipt(ok: false, output: "", error: "title 不能为空")
+            }
+            let dueAt: Date? = {
+                if case .string(let raw)? = args["due_at"], !raw.isEmpty {
+                    return ISO8601DateFormatter().date(from: raw)
+                }
+                return nil
+            }()
+            let notes = { if case .string(let n)? = args["notes"] { return n }; return "" }()
+            let todo = Todo(title: title, notes: notes, dueAt: dueAt, source: .chat)
+            guard let created = try? await store.commit(TodoMutations.create(todo)) else {
+                return ToolReceipt(ok: false, output: "", error: "保存待办失败")
+            }
+            if let onMutated { await onMutated() }
+            return ToolReceipt(ok: true, output: "已添加待办「\(created.title)」（id: \(created.id)）。")
+        }
+
+        let completeTool = Definition(
+            name: "complete_todo",
+            description: "把一条待办标记为已完成（需要用户确认）。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "todo_id": .object(["type": .string("string"), "description": .string("list_todos 返回的待办 id")]),
+                ]),
+                "required": .array([.string("todo_id")]),
+            ]),
+            requiresApproval: true
+        ) { args in
+            guard case .string(let id) = args["todo_id"] else {
+                return ToolReceipt(ok: false, output: "", error: "todo_id 必须是字符串")
+            }
+            guard (try? await store.commit(TodoMutations.complete(id: id, done: true, now: Date()))) != nil else {
+                return ToolReceipt(ok: false, output: "", error: "找不到该待办")
+            }
+            if let onMutated { await onMutated() }
+            return ToolReceipt(ok: true, output: "已将待办 \(id) 标记完成。")
+        }
+
+        return [listTool, createTool, completeTool]
     }
 }

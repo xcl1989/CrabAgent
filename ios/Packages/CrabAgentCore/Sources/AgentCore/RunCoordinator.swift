@@ -55,11 +55,20 @@ public actor RunCoordinator {
         case reasoningDelta(String)
         case toolStarted(executionID: String, name: String)
         case toolFinished(executionID: String, ok: Bool)
+        /// Rich trace for UI rendering & persistence (Phase 1.2).
+        case toolTrace(ToolTrace)
+        /// Token usage reported by the provider for this model turn (Phase 1.5).
+        case usage(TokenUsage)
         case turnCompleted
         /// Emitted right before the coordinator blocks on the approval
         /// gate so the UI can show the dialog (it also receives the
         /// request through the gate itself).
         case approvalRequested(PendingApproval)
+    }
+
+    public enum ContentPart: Sendable, Equatable {
+        case text(String)
+        case imageBase64(mimeType: String, base64: String)
     }
 
     public enum Outcome: Sendable, Equatable {
@@ -72,13 +81,20 @@ public actor RunCoordinator {
         public enum Role: String, Sendable { case system, user, assistant, tool }
         public let role: Role
         public let content: String
+        /// Optional multimodal parts (OpenAI `content` array). When non-empty,
+        /// `wire(_:)` serializes these instead of plain `content`.
+        public let parts: [ContentPart]?
         public let toolCalls: [ToolCallAssembler.AssembledCall]
         public let toolCallID: String?
         public let name: String?
 
-        public init(role: Role, content: String, toolCalls: [ToolCallAssembler.AssembledCall] = [], toolCallID: String? = nil, name: String? = nil) {
+        public init(
+            role: Role, content: String, parts: [ContentPart]? = nil,
+            toolCalls: [ToolCallAssembler.AssembledCall] = [], toolCallID: String? = nil, name: String? = nil
+        ) {
             self.role = role
             self.content = content
+            self.parts = parts
             self.toolCalls = toolCalls
             self.toolCallID = toolCallID
             self.name = name
@@ -86,6 +102,12 @@ public actor RunCoordinator {
 
         public static func system(_ text: String) -> Message { Message(role: .system, content: text) }
         public static func user(_ text: String) -> Message { Message(role: .user, content: text) }
+        public static func user(_ text: String, images: [(mimeType: String, base64: String)]) -> Message {
+            var parts: [ContentPart] = []
+            if !text.isEmpty { parts.append(.text(text)) }
+            for img in images { parts.append(.imageBase64(mimeType: img.mimeType, base64: img.base64)) }
+            return Message(role: .user, content: text, parts: parts.isEmpty ? nil : parts)
+        }
         public static func assistant(_ text: String, calls: [ToolCallAssembler.AssembledCall] = []) -> Message {
             Message(role: .assistant, content: text, toolCalls: calls)
         }
@@ -146,8 +168,8 @@ public actor RunCoordinator {
                         onStep(.reasoningDelta(s))
                     case .toolCallDelta(let fragment):
                         assembler.add(fragment)
-                    case .usage:
-                        break
+                    case .usage(let u):
+                        onStep(.usage(u))
                     case .turnFinished(let reason):
                         finishReason = reason
                     case .turnError(let error):
@@ -245,6 +267,11 @@ public actor RunCoordinator {
                         executionID: executionID, receipt: refusal, artifacts: [], checks: [], now: now()
                     ))
                     onStep(.toolFinished(executionID: executionID, ok: false))
+                    onStep(.toolTrace(ToolTrace(
+                        id: executionID, name: call.name,
+                        summary: Self.approvalSummary(for: call), ok: false,
+                        outputPreview: "用户拒绝了此操作", durationMs: nil
+                    )))
                     messages.append(.tool(id: call.id, name: call.name, content: encode(refusal)))
                     continue
                 }
@@ -256,7 +283,9 @@ public actor RunCoordinator {
                     case .claimed(let invocation):
                         guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
                         onStep(.toolStarted(executionID: executionID, name: invocation.name))
+                        let startedAt = Date()
                         let raw = await tools.execute(name: invocation.name, argumentsJSON: invocation.argumentsJSON)
+                        let elapsedMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
                         // Stamp the execution id onto any artifact the tool
                         // produced so the record ties back to this call.
                         let stamped = raw.artifacts.map { a in
@@ -270,6 +299,12 @@ public actor RunCoordinator {
                             executionID: executionID, receipt: receipt, artifacts: receipt.artifacts, checks: [], now: Date()
                         ))
                         onStep(.toolFinished(executionID: executionID, ok: receipt.ok))
+                        let previewSource = receipt.ok ? receipt.output : (receipt.error ?? "执行失败")
+                        onStep(.toolTrace(ToolTrace(
+                            id: executionID, name: invocation.name,
+                            summary: Self.approvalSummary(for: call), ok: receipt.ok,
+                            outputPreview: String(previewSource.prefix(300)), durationMs: elapsedMs
+                        )))
                     }
                 } catch {
                     receipt = ToolReceipt(ok: false, output: "", error: "claim refused: \(error)")
@@ -290,6 +325,14 @@ public actor RunCoordinator {
         if call.name == "create_reminder" {
             return ReminderDraft.parse(title: dict["title"] as? String, due: dict["due_at"] as? String)?.summary ?? "提醒时间无效，请重新选择。"
         }
+        if call.name == "create_todo" {
+            let t = (dict["title"] as? String) ?? "待办"
+            let due = (dict["due_at"] as? String).flatMap { $0.isEmpty ? nil : "（截止 \($0)）" } ?? ""
+            return "新增待办：\(t)\(due)"
+        }
+        if call.name == "complete_todo" {
+            return "完成待办：\((dict["todo_id"] as? String) ?? "")"
+        }
         if call.name == "create_artifact" {
             let format = (dict["format"] as? String)?.uppercased() ?? "?"
             let filename = (dict["filename"] as? String) ?? "untitled"
@@ -309,7 +352,26 @@ public actor RunCoordinator {
     }
 
     private func wire(_ m: Message) -> JSONValue {
-        var dict: [String: JSONValue] = ["role": .string(m.role.rawValue), "content": .string(m.content)]
+        var dict: [String: JSONValue] = ["role": .string(m.role.rawValue)]
+        if let parts = m.parts, !parts.isEmpty {
+            let encodedParts: [JSONValue] = parts.map { part in
+                switch part {
+                case .text(let s):
+                    return .object(["type": .string("text"), "text": .string(s)])
+                case .imageBase64(let mime, let b64):
+                    return .object([
+                        "type": .string("image_url"),
+                        "image_url": .object([
+                            "url": .string("data:\(mime);base64,\(b64)"),
+                            "detail": .string("auto"),
+                        ]),
+                    ])
+                }
+            }
+            dict["content"] = .array(encodedParts)
+        } else {
+            dict["content"] = .string(m.content)
+        }
         if !m.toolCalls.isEmpty {
             dict["tool_calls"] = .array(m.toolCalls.map { call in
                 .object([

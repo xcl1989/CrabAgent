@@ -25,6 +25,171 @@ class CreateMemoryRequest(BaseModel):
     recall_policy: str = ""
 
 
+class MobileMemoryUpsert(BaseModel):
+    client_id: str
+    layer: str = "profile"
+    key: str
+    content: str
+    updated_at: str = ""
+
+
+class MemorySyncRequest(BaseModel):
+    since: str | None = None
+    upserts: list[MobileMemoryUpsert] = []
+    deleted_keys: list[str] = []
+
+
+class MemorySyncRemoteItem(BaseModel):
+    id: int
+    key: str
+    category: str
+    content: str
+    updated_at: str
+
+
+class MemorySyncConflict(BaseModel):
+    client_id: str
+    key: str
+    desktop_id: int
+    desktop_content: str
+    desktop_updated_at: str
+
+
+class MemorySyncResponse(BaseModel):
+    server_time: str
+    synced_ids: dict[str, int]
+    remote_updates: list[MemorySyncRemoteItem]
+    conflicts: list[MemorySyncConflict]
+
+
+@router.post("/sync", response_model=MemorySyncResponse)
+async def sync_memories(
+    req: MemorySyncRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MemorySyncResponse:
+    """Bidirectional incremental memory sync for the iOS companion (Phase 4.2).
+
+    Only touches ``scope == 'global'`` entries. When desktop holds a different
+    value updated after ``since``, returns a conflict so the phone puts it in
+    the user's pending inbox rather than silently overwriting.
+    """
+    since_dt: datetime | None = None
+    if req.since:
+        try:
+            since_dt = datetime.fromisoformat(req.since.replace("Z", "+00:00")).replace(tzinfo=None)
+        except ValueError:
+            since_dt = None
+
+    synced_ids: dict[str, int] = {}
+    conflicts: list[MemorySyncConflict] = []
+    touched_keys: set[str] = set()
+
+    for item in req.upserts:
+        key = item.key.strip()
+        content = item.content.strip()
+        if not key or not content:
+            continue
+        touched_keys.add(key)
+        existing = (
+            await db.execute(
+                select(AgentMemory).where(
+                    AgentMemory.user_id == user.id,
+                    AgentMemory.key == key,
+                    AgentMemory.scope == "global",
+                )
+            )
+        ).scalars().first()
+
+        has_conflict = (
+            existing is not None
+            and existing.content != content
+            and since_dt is not None
+            and existing.updated_at is not None
+            and existing.updated_at > since_dt
+        )
+        if has_conflict:
+            conflicts.append(
+                MemorySyncConflict(
+                    client_id=item.client_id,
+                    key=key,
+                    desktop_id=existing.id,
+                    desktop_content=existing.content,
+                    desktop_updated_at=existing.updated_at.isoformat(),
+                )
+            )
+            continue
+
+        if existing:
+            if existing.content != content:
+                await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == existing.id))
+                existing.content = content
+                existing.updated_at = datetime.utcnow()
+            synced_ids[item.client_id] = existing.id
+        else:
+            row = AgentMemory(
+                user_id=user.id,
+                memory_type="user_profile",
+                agent_name="mobile_sync",
+                category=item.layer or "profile",
+                key=key,
+                content=content,
+                importance=0.7,
+                confidence=1.0,
+                source="mobile_sync",
+                scope="global",
+                workspace_path="",
+            )
+            db.add(row)
+            await db.flush()
+            synced_ids[item.client_id] = row.id
+
+    if req.deleted_keys:
+        for dkey in req.deleted_keys:
+            rows = (
+                await db.execute(
+                    select(AgentMemory).where(
+                        AgentMemory.user_id == user.id,
+                        AgentMemory.key == dkey,
+                        AgentMemory.scope == "global",
+                        AgentMemory.source == "mobile_sync",
+                    )
+                )
+            ).scalars().all()
+            for r in rows:
+                await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == r.id))
+                await db.delete(r)
+
+    await db.commit()
+
+    stmt = select(AgentMemory).where(
+        AgentMemory.user_id == user.id,
+        AgentMemory.scope == "global",
+    )
+    if since_dt is not None:
+        stmt = stmt.where(AgentMemory.updated_at > since_dt)
+    stmt = stmt.order_by(AgentMemory.updated_at.desc()).limit(100)
+    remote_rows = (await db.execute(stmt)).scalars().all()
+    remote_updates = [
+        MemorySyncRemoteItem(
+            id=r.id,
+            key=r.key,
+            category=r.category or "profile",
+            content=r.content,
+            updated_at=r.updated_at.isoformat() if r.updated_at else "",
+        )
+        for r in remote_rows
+        if r.key not in touched_keys
+    ]
+
+    return MemorySyncResponse(
+        server_time=datetime.utcnow().isoformat() + "Z",
+        synced_ids=synced_ids,
+        remote_updates=remote_updates,
+        conflicts=conflicts,
+    )
+
+
 def _memory_to_dict(m: AgentMemory) -> dict:
     return {
         "id": m.id,

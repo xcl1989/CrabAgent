@@ -16,6 +16,20 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["events"])
 
 
+async def _check_device_not_revoked(db, payload: dict, user_id: int) -> bool:
+    """Device-scoped JWTs must be rejected immediately once revoked."""
+    from sqlalchemy import select
+
+    from crabagent.core.database import PairedDevice
+    from crabagent.serve.services.auth import token_device_id
+
+    device_id = token_device_id(payload)
+    if device_id is None:
+        return True
+    row = (await db.execute(select(PairedDevice).where(PairedDevice.id == device_id))).scalar_one_or_none()
+    return bool(row and row.revoked_at is None and row.user_id == user_id)
+
+
 async def _verify_sse_token(token: str, session_id: str):
     from crabagent.core.database import async_session_factory
     from crabagent.serve.services.auth import decode_access_token, get_user_by_id
@@ -30,6 +44,8 @@ async def _verify_sse_token(token: str, session_id: str):
         return None
 
     async with async_session_factory() as db:
+        if not await _check_device_not_revoked(db, payload, user_id):
+            return None
         user = await get_user_by_id(db, user_id)
         if not user or not user.enabled:
             return None
@@ -199,6 +215,8 @@ async def _verify_global_token(token: str):
         return None
 
     async with async_session_factory() as db:
+        if not await _check_device_not_revoked(db, payload, user_id):
+            return None
         user = await get_user_by_id(db, user_id)
         if not user or not user.enabled:
             return None
