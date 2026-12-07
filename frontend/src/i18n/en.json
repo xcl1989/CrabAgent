@@ -959,8 +959,6 @@
   "chatStats": {
     "total": "Total tokens",
     "totalDetail": "Cumulative {{n}} tokens across this session",
-    "contextWindow": "Context",
-    "contextWindowDetail": "Context-window occupancy right now (how full the window is, not what was spent)",
-    "inProgress": "in progress · totals appear when the turn ends"
+    "totalDetailWithConsumed": "Cumulative {{n}} tokens across this session ({{consumed}} uncached + output)"
   }
 }

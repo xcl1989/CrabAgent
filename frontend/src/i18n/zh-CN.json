@@ -965,8 +965,6 @@
   "chatStats": {
     "total": "累计 tokens",
     "totalDetail": "本会话累计 {{n}} tokens",
-    "contextWindow": "上下文",
-    "contextWindowDetail": "当前上下文窗口占用（窗口有多满，不是消耗量）",
-    "inProgress": "进行中 · 整轮结束后显示累计"
+    "totalDetailWithConsumed": "本会话累计 {{n}} tokens（非缓存+输出 {{consumed}}）"
   }
 }

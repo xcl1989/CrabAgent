@@ -605,6 +605,10 @@ export function dbMessagesToChat(msgs: Message[]): ChatMessage[] {
             model: raw.model ?? "",
             tokens: raw.tokens ?? 0,
             iterations: raw.iterations ?? 0,
+            totalPrompt: raw.total_prompt || undefined,
+            totalCached: raw.total_cached || undefined,
+            totalCompletion: raw.total_completion || undefined,
+            totalConsumed: raw.total_consumed || undefined,
           },
         });
       } catch {

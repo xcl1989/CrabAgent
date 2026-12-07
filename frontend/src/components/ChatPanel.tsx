@@ -19,7 +19,16 @@ interface ChatMessage {
   reasoning_content?: string;
   tool_calls?: unknown[];
   isStreaming?: boolean;
-  stats?: { elapsed: number; model: string; tokens: number; iterations: number };
+  stats?: {
+    elapsed: number;
+    model: string;
+    tokens: number;
+    iterations: number;
+    totalPrompt?: number;
+    totalCached?: number;
+    totalCompletion?: number;
+    totalConsumed?: number;
+  };
   confirm_id?: string;
   tool_name?: string;
   tool_call_id?: string;

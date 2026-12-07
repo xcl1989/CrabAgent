@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Clock, Layers, Zap } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Tooltip } from "./ui";
@@ -12,14 +12,6 @@ interface Props {
   sessionId: string | null;
   /** 变化时重新拉取（如 messages.length、sending 状态） */
   refreshKey?: number;
-  /**
-   * Live context-window occupancy reported while a turn is still running.
-   *
-   * External (ACP) agents only persist usage once the whole turn ends, so without this
-   * the bar would render nothing for the entire turn. This is *occupancy*, not spend:
-   * the cumulative figures still come from the database.
-   */
-  liveTokens?: number;
 }
 
 function fmtTokens(n: number): string {
@@ -71,23 +63,37 @@ function Stat({
  * 会话级用量统计条：总 tokens / 输入（缓存·非缓存）/ 输出 / 累计耗时 / 调用次数。
  * 数据来自 /token-usage/session/{id}/summary，随 refreshKey 变化防抖刷新。
  */
-export function SessionStatsBar({ sessionId, refreshKey = 0, liveTokens }: Props) {
+export function SessionStatsBar({ sessionId, refreshKey = 0 }: Props) {
   const { t } = useTranslation();
   const [summary, setSummary] = useState<SessionUsageSummary | null>(null);
+  const prevSessionRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!sessionId) {
+      prevSessionRef.current = null;
       setSummary(null);
       return;
     }
     let cancelled = false;
-    const timer = setTimeout(() => {
+    const switched = prevSessionRef.current !== sessionId;
+    prevSessionRef.current = sessionId;
+    if (switched) {
+      setSummary(null);
+    }
+    const fetchSummary = () => {
       getSessionUsageSummary(sessionId)
         .then((data) => {
           if (!cancelled) setSummary(data);
         })
         .catch(() => {});
-    }, 600);
+    };
+    if (switched) {
+      fetchSummary();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = setTimeout(fetchSummary, 600);
     return () => {
       cancelled = true;
       clearTimeout(timer);
@@ -98,6 +104,7 @@ export function SessionStatsBar({ sessionId, refreshKey = 0, liveTokens }: Props
 
   const cacheRate = Math.round(summary.cache_hit_rate * 100);
   const cacheGood = summary.cache_hit_rate >= 0.7;
+  const nonCachedConsumed = summary.non_cached_tokens + summary.completion_tokens;
 
   return (
     <div className="flex items-center gap-3 overflow-x-auto pb-1.5 mb-1.5 scrollbar-none text-[11px]">
@@ -105,16 +112,15 @@ export function SessionStatsBar({ sessionId, refreshKey = 0, liveTokens }: Props
         icon={<Zap size={12} />}
         label={t("chatStats.total")}
         value={fmtTokens(summary.total_tokens)}
-        detail={t("chatStats.totalDetail", { n: summary.total_tokens.toLocaleString() })}
+        detail={
+          summary.cached_tokens > 0
+            ? t("chatStats.totalDetailWithConsumed", {
+                n: summary.total_tokens.toLocaleString(),
+                consumed: nonCachedConsumed.toLocaleString(),
+              })
+            : t("chatStats.totalDetail", { n: summary.total_tokens.toLocaleString() })
+        }
       />
-      {!!liveTokens && (
-        <Stat
-          icon={<Layers size={12} />}
-          label={t("chatStats.contextWindow")}
-          value={fmtTokens(liveTokens)}
-          detail={t("chatStats.contextWindowDetail")}
-        />
-      )}
       <Stat
         icon={<ArrowUp size={12} className="text-[var(--accent)]" />}
         label="输入 tokens"

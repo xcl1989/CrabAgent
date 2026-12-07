@@ -65,7 +65,16 @@ export interface ChatMessage {
   reasoning_content?: string;
   tool_calls?: unknown[];
   isStreaming?: boolean;
-  stats?: { elapsed: number; model: string; tokens: number; iterations: number };
+  stats?: {
+    elapsed: number;
+    model: string;
+    tokens: number;
+    iterations: number;
+    totalPrompt?: number;
+    totalCached?: number;
+    totalCompletion?: number;
+    totalConsumed?: number;
+  };
   confirm_id?: string;
   tool_name?: string;
   tool_call_id?: string;
@@ -1171,13 +1180,26 @@ function MessageItemBase({
     case "workspace":
       return null;
 
-    case "stats":
+    case "stats": {
+      const s = msg.stats;
+      const tipParts: string[] = [];
+      if (s?.totalPrompt) {
+        const turnTotal = s.totalPrompt + (s.totalCompletion || 0);
+        const hitRate = s.totalCached ? Math.round((s.totalCached / s.totalPrompt) * 100) : 0;
+        tipParts.push(
+          `本轮累计 ${turnTotal.toLocaleString()} tokens（输入 ${s.totalPrompt.toLocaleString()}${
+            s.totalCached ? ` · 缓存 ${hitRate}%` : ""
+          } · 输出 ${(s.totalCompletion || 0).toLocaleString()}）`
+        );
+      }
       return (
         <div className="mb-4 ml-3">
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-mono bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-secondary)]">
+          <div
+            title={tipParts.join(" ") || undefined}
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-mono bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-secondary)]"
+          >
             <CheckCircle2 size={12} className="text-[var(--success)]" />
-            {msg.stats && (() => {
-              const s = msg.stats;
+            {s && (() => {
               const parts: string[] = [];
               if (s.model) parts.push(s.model);
               if (s.elapsed) parts.push(`${s.elapsed}s`);
@@ -1194,6 +1216,7 @@ function MessageItemBase({
           </div>
         </div>
       );
+    }
 
     case "compress":
       return <CompressItem msg={msg} />;

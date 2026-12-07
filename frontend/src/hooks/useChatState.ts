@@ -281,6 +281,10 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
           model: (event.data.model as string) || "",
           tokens: (event.data.tokens as number) || 0,
           iterations: (event.data.iterations as number) || 0,
+          totalPrompt: (event.data.total_prompt as number) || undefined,
+          totalCached: (event.data.total_cached as number) || undefined,
+          totalCompletion: (event.data.total_completion as number) || undefined,
+          totalConsumed: (event.data.total_consumed as number) || undefined,
         };
         setMessages((prev) => [...prev, { id: `stats-${Date.now()}`, role: "stats", content: "", stats }]);
         setTimeout(() => {

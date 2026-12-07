@@ -188,11 +188,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const [workspaceType, setWorkspaceType] = useState<WorkspaceType>("document");
   const [meetingActive, setMeetingActive] = useState(false);
   const [fileTreeRefreshKey, setFileTreeRefreshKey] = useState(0);
-  // 每次迭代结束（LLM 调用完成、token usage 落库）+1，驱动统计条刷新
+  // 每次迭代结束 / 轮次结束（LLM 调用完成、token usage 落库）+1，驱动统计条刷新
   const [statsTick, setStatsTick] = useState(0);
-  // Running context-window occupancy reported mid-turn by external (ACP) agents, which
-  // only persist usage once the whole turn ends.
-  const [liveContextTokens, setLiveContextTokens] = useState(0);
 
   const handleStartMeeting = useCallback(() => {
     setMeetingActive(true);
@@ -310,12 +307,13 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   }, []);
 
   const wrappedOnEvent = useCallback((event: SSEEvent) => {
-    if (event.type === "iteration_end" || event.type === "sub_agent_end") {
-      // 该次 LLM 调用的 token usage 刚落库，触发统计条防抖刷新
+    if (
+      event.type === "iteration_end" ||
+      event.type === "sub_agent_end" ||
+      event.type === "agent_end"
+    ) {
+      // 该次 LLM 调用 / 轮次的 token usage 刚落库，触发统计条防抖刷新
       setStatsTick((k) => k + 1);
-      // External agents stream occupancy as the turn runs (no DB write yet).
-      const live = event.data?.visible_tokens;
-      if (typeof live === "number" && live > 0) setLiveContextTokens(live);
     }
     if (event.type.startsWith("goal_")) {
       const snapshot = event.data.goal as GoalData | undefined;
@@ -1311,7 +1309,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     <SessionStatsBar
                       sessionId={activeSession?.session_id ?? null}
                       refreshKey={messages.length * 100 + (sending ? 1 : 0) + statsTick}
-                      liveTokens={liveContextTokens}
                     />
 
                     {/* Agent + Model selectors */}
@@ -1849,7 +1846,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
               <SessionStatsBar
                 sessionId={activeSession?.session_id ?? null}
                 refreshKey={messages.length * 100 + (sending ? 1 : 0) + statsTick}
-                liveTokens={liveContextTokens}
               />
 
               {/* Agent + Model selectors */}
