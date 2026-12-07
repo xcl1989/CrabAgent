@@ -73,9 +73,12 @@ struct ChatView: View {
                             }
                         }
                         .padding()
-                        .contentShape(Rectangle())
                     }
-                    .onTapGesture { composerFocused = false }
+                    .simultaneousGesture(
+                        TapGesture().onEnded {
+                            if composerFocused { composerFocused = false }
+                        }
+                    )
                     .scrollDismissesKeyboard(.interactively)
                     .onChange(of: model.transcriptRevision) { _, _ in
                         if let last = model.transcript.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
@@ -633,15 +636,15 @@ private struct TranscriptRow: View {
                 }
             }
         case .assistant(let text, let reasoning):
-            VStack(alignment: .leading, spacing: 8) {
-                if !reasoning.isEmpty {
-                    ReasoningDisclosure(text: reasoning, isStreaming: isStreaming)
-                }
-                if !item.toolTraces.isEmpty {
-                    ToolTraceStrip(traces: item.toolTraces)
+            let resolvedSteps = Self.resolvedSteps(for: item, reasoning: reasoning)
+            VStack(alignment: .leading, spacing: 10) {
+                if !resolvedSteps.isEmpty {
+                    ProcessTimelineView(steps: resolvedSteps, isStreaming: isStreaming)
                 }
                 if text.isEmpty {
-                    Label("正在处理", systemImage: "ellipsis").foregroundStyle(.secondary)
+                    if resolvedSteps.isEmpty {
+                        Label("正在处理", systemImage: "ellipsis").foregroundStyle(.secondary)
+                    }
                 } else {
                     MarkdownMessageView(text: text)
                         .contextMenu {
@@ -692,35 +695,212 @@ private struct TranscriptRow: View {
         case "create_artifact": return "保存成果"
         case "skill": return "加载技能"
         case "create_skill": return "保存技能"
+        case "run_skill_script": return "运行技能脚本"
         case "create_reminder": return "添加提醒"
         case "handoff_to_desktop": return "转交给电脑"
         default: return name
         }
     }
+
+    private static func resolvedSteps(for item: AppModel.TranscriptItem, reasoning: String) -> [AssistantStep] {
+        if !item.steps.isEmpty { return item.steps }
+        var out: [AssistantStep] = []
+        if !reasoning.isEmpty {
+            out.append(.reasoning(id: "fallback-reason-\(item.id.uuidString)", text: reasoning))
+        }
+        out.append(contentsOf: item.toolTraces.map { .tool($0) })
+        return out
+    }
 }
 
-private struct ReasoningDisclosure: View {
-    let text: String
+/// Chronological, full-width tappable disclosure for all reasoning blocks,
+/// intermediate remarks, and tool calls within one assistant turn.
+private struct ProcessTimelineView: View {
+    let steps: [AssistantStep]
     let isStreaming: Bool
-    @State private var expanded = false
+    @State private var userExpanded: Bool?
+
+    private var isExpanded: Bool {
+        userExpanded ?? isStreaming
+    }
+
+    private var reasoningSteps: [(index: Int, id: String, text: String)] {
+        var result: [(Int, String, String)] = []
+        var ordinal = 0
+        for step in steps {
+            if case .reasoning(let id, let text) = step {
+                ordinal += 1
+                result.append((ordinal, id, text))
+            }
+        }
+        return result
+    }
+
+    private var toolCount: Int {
+        steps.reduce(0) { acc, step in
+            if case .tool = step { return acc + 1 }
+            return acc
+        }
+    }
+
+    private var totalReasoningChars: Int {
+        reasoningSteps.reduce(0) { $0 + $1.text.count }
+    }
+
+    private var isSinglePlainReasoning: Bool {
+        steps.count == 1 && reasoningSteps.count == 1
+    }
+
+    private var headerTitle: String {
+        let rCount = reasoningSteps.count
+        let tCount = toolCount
+        if isStreaming {
+            if case .tool(let trace)? = steps.last, trace.running {
+                return "正在执行：\(TranscriptRow.toolDisplayName(trace.name))"
+            }
+            if case .reasoning(_, let text)? = steps.last {
+                if rCount > 1 {
+                    return "正在思考（第 \(rCount) 次 · \(text.count) 字）"
+                }
+                return "正在思考（\(text.count) 字）"
+            }
+            return "正在处理…"
+        }
+        if tCount == 0 {
+            if rCount <= 1 {
+                return "思考过程（\(totalReasoningChars) 字）"
+            }
+            return "思考过程（\(rCount) 次 · \(totalReasoningChars) 字）"
+        }
+        if rCount == 0 {
+            return "工具调用（\(tCount) 次）"
+        }
+        return "执行过程（\(rCount) 次思考 · \(tCount) 次工具）"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    userExpanded = !isExpanded
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if isStreaming {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.teal)
+                    } else {
+                        Image(systemName: toolCount > 0 ? "list.bullet.indent" : "brain.head.profile")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.teal)
+                    }
+                    Text(headerTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider()
+                    .padding(.horizontal, 12)
+
+                if isSinglePlainReasoning, let only = reasoningSteps.first {
+                    Text(only.text)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(steps.enumerated()), id: \.element.id) { idx, step in
+                            stepRow(step, isLast: idx == steps.count - 1)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    @ViewBuilder
+    private func stepRow(_ step: AssistantStep, isLast: Bool) -> some View {
+        switch step {
+        case .reasoning(let id, let text):
+            let ordinal = reasoningSteps.first(where: { $0.id == id })?.index ?? 1
+            ReasoningStepCard(
+                ordinal: ordinal,
+                totalReasoningCount: reasoningSteps.count,
+                text: text,
+                isActive: isStreaming && isLast
+            )
+        case .note(_, let text):
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        case .tool(let trace):
+            ToolStepCard(trace: trace)
+        }
+    }
+}
+
+private struct ReasoningStepCard: View {
+    let ordinal: Int
+    let totalReasoningCount: Int
+    let text: String
+    let isActive: Bool
+    @State private var expanded = true
+
+    private var title: String {
+        let label = totalReasoningCount > 1 ? "第 \(ordinal) 次思考" : "思考"
+        return isActive ? "\(label)中（\(text.count) 字）" : "\(label)（\(text.count) 字）"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    expanded.toggle()
+                }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "brain.head.profile")
-                        .font(.caption)
-                        .foregroundStyle(.teal)
-                    Text(isStreaming ? "正在思考（\(text.count) 字）" : "思考过程（\(text.count) 字）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.caption2)
+                        .foregroundStyle(.teal)
+                    Text(title)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -730,61 +910,103 @@ private struct ReasoningDisclosure: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color(uiColor: .tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 }
 
-private struct ToolTraceStrip: View {
-    let traces: [ToolTrace]
-    @State private var expandedID: String?
+private struct ToolStepCard: View {
+    let trace: ToolTrace
+    @State private var expanded = false
+
+    private var compactSubtitle: String? {
+        let firstLine = trace.summary
+            .split(whereSeparator: \.isNewline)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+        guard !firstLine.isEmpty, firstLine != trace.name else { return nil }
+        return firstLine
+    }
+
+    private var hasDetails: Bool {
+        !trace.outputPreview.isEmpty || compactSubtitle != nil
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(traces) { trace in
-                VStack(alignment: .leading, spacing: 4) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            expandedID = (expandedID == trace.id) ? nil : trace.id
-                        }
-                    } label: {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard hasDetails else { return }
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if trace.running {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.teal)
+                    } else {
+                        Image(systemName: trace.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(trace.ok ? .teal : .orange)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Image(systemName: trace.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(trace.ok ? .teal : .orange)
                             Text(TranscriptRow.toolDisplayName(trace.name))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
                             if let ms = trace.durationMs {
-                                Text("\(ms)ms").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                Text("\(ms)ms")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            Image(systemName: expandedID == trace.id ? "chevron.up" : "chevron.down")
-                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if let subtitle = compactSubtitle, !expanded {
+                            Text(subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
-                    .buttonStyle(.plain)
-
-                    if expandedID == trace.id {
-                        if !trace.summary.isEmpty && trace.summary != trace.name {
-                            Text(trace.summary).font(.caption2).foregroundStyle(.secondary)
-                        }
-                        if !trace.outputPreview.isEmpty {
-                            Text(trace.outputPreview)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(6)
-                        }
+                    Spacer(minLength: 8)
+                    if hasDetails {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !trace.summary.isEmpty && trace.summary != trace.name {
+                        Text(trace.summary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    if !trace.outputPreview.isEmpty {
+                        Text(trace.outputPreview)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
             }
         }
+        .background(Color(uiColor: .tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 }
 

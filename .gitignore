@@ -60,6 +60,13 @@ ios/**/*.xcuserstate
 ios/Packages/*/.build/
 ios/Packages/*/.swiftpm/
 ios/App/DerivedData/
+# Embedded CPython runtime (rebuilt by ios/scripts/prepare_python.sh)
+ios/App/Python.xcframework/
+ios/App/Resources/
+ios/App/app_packages/
+ios/App/app_packages_platform/
+ios/scripts/.build/
+ios/scripts/.cache/
 .swiftpm/
 
 # iOS docs stay local like docs/ (design notes are not shipped)

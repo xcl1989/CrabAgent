@@ -60,7 +60,7 @@ public enum ConversationMutations {
                     content: message.content, toolCallIDs: message.toolCallIDs,
                     toolCallID: message.toolCallID, toolName: message.toolName,
                     createdAt: message.createdAt, reasoning: message.reasoning,
-                    toolTraces: message.toolTraces, attachments: message.attachments
+                    toolTraces: message.toolTraces, steps: message.steps, attachments: message.attachments
                 ))
             }
             state.messageSeq[conversationID] = seq

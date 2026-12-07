@@ -337,3 +337,50 @@ func privateContextDoesNotReplay() async throws {
     #expect(requests.first?.contains("RECALLED_PROFILE_ONLY") == true)
     #expect(requests.last?.contains("RECALLED_PROFILE_ONLY") == false)
 }
+
+@Test("multi-turn tool execution preserves every reasoning block in chronological steps", arguments: [StoreKind.memory, StoreKind.sqlite])
+@MainActor
+func multiTurnReasoningAndToolsKeepChronologicalSteps(_ kind: StoreKind) async throws {
+    let (model, root) = try makeModel(kind)
+    defer { try? FileManager.default.removeItem(at: root) }
+    await model.bootstrapConversations()
+    let conversationID = try #require(model.activeConversationID)
+
+    let transport = ScriptedTransport(turns: [
+        1: [
+            .reasoningDelta("第一次思考：先看有哪些待办"),
+            .textDelta("我先查看待办列表"),
+            .toolCallDelta(ToolCallFragment(index: 0, id: "c1", name: "list_todos", argumentsDelta: "{}")),
+            .turnFinished(finishReason: "tool_calls"),
+        ],
+        2: [
+            .reasoningDelta("第二次思考：列表为空，直接回复用户"),
+            .textDelta("当前没有待办事项。"),
+            .turnFinished(finishReason: "stop"),
+        ],
+    ])
+    let vm = ChatViewModel(model: model, transport: { _, _ in transport })
+    await vm.send("帮我看看有哪些待办")
+
+    let stored = try await model.work.read { $0.transcript(conversationID: conversationID) }
+    let reply = try #require(stored.last { $0.role == .assistant })
+    #expect(reply.content == "当前没有待办事项。")
+
+    // Must keep both reasoning blocks in order with the note and tool call in between.
+    let reasoningTexts = reply.steps.compactMap { step -> String? in
+        if case .reasoning(_, let text) = step { return text }
+        return nil
+    }
+    #expect(reasoningTexts == ["第一次思考：先看有哪些待办", "第二次思考：列表为空，直接回复用户"])
+    #expect(reply.steps.count == 4)
+    if case .reasoning = reply.steps[0],
+       case .note(_, let note) = reply.steps[1],
+       case .tool(let trace) = reply.steps[2],
+       case .reasoning = reply.steps[3] {
+        #expect(note == "我先查看待办列表")
+        #expect(trace.name == "list_todos")
+        #expect(!trace.running)
+    } else {
+        Issue.record("unexpected step order: \(reply.steps)")
+    }
+}

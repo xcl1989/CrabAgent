@@ -286,3 +286,54 @@ def _async_return(value):
         return value
 
     return inner
+
+
+# ---------------------------------------------------------------------------
+# Skill bundles for iOS local script execution
+# ---------------------------------------------------------------------------
+
+
+def _make_skill(tmp_path: Path, name: str = "demo-skill") -> Path:
+    root = tmp_path / name
+    (root / "scripts").mkdir(parents=True)
+    (root / "references").mkdir()
+    (root / "logs" / "20260101_000000").mkdir(parents=True)
+    (root / "scripts" / "__pycache__").mkdir()
+    (root / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: demo\n---\n\n# demo\n", encoding="utf-8"
+    )
+    (root / "scripts" / "run.py").write_text("print('hi')\n", encoding="utf-8")
+    (root / "scripts" / "__pycache__" / "run.cpython-313.pyc").write_bytes(b"\x00")
+    (root / "references" / "DSL.md").write_text("dsl\n", encoding="utf-8")
+    (root / "api_config.json").write_text('{"hecomapiKey": "prod-secret"}', encoding="utf-8")
+    (root / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+    (root / "logs" / "20260101_000000" / "step1.json").write_text("{}\n", encoding="utf-8")
+    return root
+
+
+async def test_skill_bundle_includes_scripts_references_and_config_excluding_caches(monkeypatch, tmp_path: Path):
+    import io
+    import tarfile
+
+    root = _make_skill(tmp_path)
+    from crabagent.core.agent.skill import loader
+
+    skill = loader.parse_skill_md(root / "SKILL.md")
+    monkeypatch.setattr(type(settings_api.app_settings), "skill_discovery_dirs", lambda self: [tmp_path])
+    monkeypatch.setattr("crabagent.core.agent.skill.loader.discover_skills", lambda dirs: {"demo-skill": skill})
+
+    response = await settings_api.get_skill_bundle("demo-skill", user=SimpleNamespace(id=1))
+    assert response.media_type == "application/x-tar"
+    with tarfile.open(fileobj=io.BytesIO(response.body)) as archive:
+        names = set(archive.getnames())
+    assert names == {"SKILL.md", "scripts/run.py", "references/DSL.md", "api_config.json", ".env"}
+    assert b"step1.json" not in response.body
+    assert b"cpython-313.pyc" not in response.body
+
+
+async def test_skill_bundle_rejects_path_traversal_and_missing(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(type(settings_api.app_settings), "skill_discovery_dirs", lambda self: [tmp_path])
+    monkeypatch.setattr("crabagent.core.agent.skill.loader.discover_skills", lambda dirs: {})
+    with pytest.raises(HTTPException) as missing:
+        await settings_api.get_skill_bundle("nope", user=SimpleNamespace(id=1))
+    assert missing.value.status_code == 404

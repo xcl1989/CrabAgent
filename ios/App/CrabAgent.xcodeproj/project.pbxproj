@@ -14,6 +14,7 @@
 		0B71DF024E270E242083A26A /* TodayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B1FE25ACCED172D4504493D /* TodayView.swift */; };
 		0E5926BAF7BEEE219DE5F3D9 /* ContextLayer in Frameworks */ = {isa = PBXBuildFile; productRef = 314C6AE4C105DEEB5D1FEBD9 /* ContextLayer */; };
 		0F621213907F11F16991223A /* ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42A80EA1CEC70CCAC5A705C6 /* ShareInbox.swift */; };
+		113A1EF751835D137FC401DD /* PythonScriptRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C04F06A8784AAED0A2F2FA5 /* PythonScriptRunner.swift */; };
 		11F38A12B9CF8D30185727DB /* NotesPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70901F820D0E9DCB4C65C5B2 /* NotesPanelView.swift */; };
 		164270A3ADB188A5BD40377F /* ProviderKit in Frameworks */ = {isa = PBXBuildFile; productRef = 9272DBDB2258EE8751352F58 /* ProviderKit */; };
 		184D84D533C140FE507157C9 /* MarkdownMessageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 089285B12CEEDA663A05F262 /* MarkdownMessageView.swift */; };
@@ -58,14 +59,17 @@
 		9D4CD36763DBA40B81556B28 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75DAE358302B22ABE9E7ACAB /* Theme.swift */; };
 		A80CEC56CBCC80940864D23C /* BriefingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78B123A9C75E942523471470 /* BriefingStore.swift */; };
 		AC83DFF75B00911898DB5F72 /* ShareOpenPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */; };
+		ADE2F3E06EE3552A264446BE /* PythonScriptRunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B38BFB2EEF695F08C3E0C665 /* PythonScriptRunnerTests.swift */; };
 		B26E2877614F17E5059FD480 /* VoiceRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 934FCADB5E04BFE74A4714BA /* VoiceRecorder.swift */; };
 		B61AA0CA1C53E71B04C98FC6 /* UsageStatsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64963A9295BDCD8735172685 /* UsageStatsView.swift */; };
+		B6EB8FA8E17CD168AE5F811E /* Python.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = FC510478183C28907325B3BA /* Python.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B72D8331A2067812701AEB0B /* SuggestionCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F50BC045E77CF7A5B31FB00 /* SuggestionCenterTests.swift */; };
 		BB1D667530DE61145FBAA667 /* ArtifactPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */; };
 		C578BFFDF2481EA4C6D1D78A /* DesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB17B13A058B622F24792671 /* DesktopView.swift */; };
 		CC2FD1818F780A0055C5A642 /* SuggestionCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8303483F6F243A4661209332 /* SuggestionCenter.swift */; };
 		D58408F96823F46503816484 /* CrabAgentUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71DF36E8CFB0A4F0255566F1 /* CrabAgentUITests.swift */; };
 		D726B20A50929F934B84B599 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4D21CB71C53E1ED5DC91661 /* SettingsView.swift */; };
+		D7EF42C1C574DDEC8237D032 /* Python.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = FC510478183C28907325B3BA /* Python.xcframework */; };
 		DFDDC900064C69A42426D34B /* SkillsPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FAD13929B331C3FE871003A /* SkillsPanelView.swift */; };
 		E0926D54624496AD12A1968D /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 155E74DE48E9A698F6E2894D /* PairingView.swift */; };
 		E29464C8463A111D344BB2F3 /* SystemSchedule.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */; };
@@ -110,6 +114,17 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
+		15C1636862FEFE23D1C2CC8F /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				B6EB8FA8E17CD168AE5F811E /* Python.xcframework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		1A39A811773786D3FA2C8A49 /* Embed Foundation Extensions */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
@@ -147,6 +162,7 @@
 		4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryPanelView.swift; sourceTree = "<group>"; };
 		56059ED21A9475B0F7C20177 /* DesktopSessionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSessionView.swift; sourceTree = "<group>"; };
 		57CEE982DCE5C7A993AF60EE /* ScreenShots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenShots.swift; sourceTree = "<group>"; };
+		5C04F06A8784AAED0A2F2FA5 /* PythonScriptRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PythonScriptRunner.swift; sourceTree = "<group>"; };
 		5D38808382D26BEDF968E7C4 /* CrabAgent.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = CrabAgent.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemSchedule.swift; sourceTree = "<group>"; };
 		6262DFFD3C5A24E7782DF031 /* CrabAgentCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CrabAgentCore; path = ../Packages/CrabAgentCore; sourceTree = SOURCE_ROOT; };
@@ -175,6 +191,7 @@
 		AB3273DEDB3982A194DE2077 /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
 		AE65F458DDDE2EA85EBD9B79 /* ShareInboxTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInboxTests.swift; sourceTree = "<group>"; };
 		B2C99FDD51CA7E497691226D /* DesktopTaskLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopTaskLiveActivity.swift; sourceTree = "<group>"; };
+		B38BFB2EEF695F08C3E0C665 /* PythonScriptRunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PythonScriptRunnerTests.swift; sourceTree = "<group>"; };
 		B3B5488F5C8560AABF93E25F /* SuggestionFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionFlow.swift; sourceTree = "<group>"; };
 		BAA252F1BE2BFD4BEBFEDD62 /* CrabAgentShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgentShare.entitlements; sourceTree = "<group>"; };
 		C0C7AC44DAC6ECD837874E38 /* OfficePreviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfficePreviewSheet.swift; sourceTree = "<group>"; };
@@ -191,6 +208,7 @@
 		F7F4ADADBD39FDDD5BB56653 /* DesktopLinkFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLinkFlow.swift; sourceTree = "<group>"; };
 		F80C2AFDC118765627F0D1F1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		FB17B13A058B622F24792671 /* DesktopView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopView.swift; sourceTree = "<group>"; };
+		FC510478183C28907325B3BA /* Python.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Python.xcframework; sourceTree = "<group>"; };
 		FE9D8C6B4C985340B17A6864 /* DesktopTaskActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopTaskActivityAttributes.swift; sourceTree = "<group>"; };
 		FF9F952CCBDAE382BD406CCE /* TodoAndDesktopWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodoAndDesktopWidgets.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -201,6 +219,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				42587852CC891B57731FE350 /* AgentCore in Frameworks */,
+				D7EF42C1C574DDEC8237D032 /* Python.xcframework in Frameworks */,
 				164270A3ADB188A5BD40377F /* ProviderKit in Frameworks */,
 				0E5926BAF7BEEE219DE5F3D9 /* ContextLayer in Frameworks */,
 				2BA6022032CB2F7A48F62FCF /* WorkStore in Frameworks */,
@@ -261,6 +280,7 @@
 				12024143B2121CD45F3315B5 /* PrivacyInfo.xcprivacy */,
 				19333C7BD68AD736A1E7548C /* ProfileView.swift */,
 				10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */,
+				5C04F06A8784AAED0A2F2FA5 /* PythonScriptRunner.swift */,
 				C707F2B34AAB8E424545E097 /* QuickLookPreview.swift */,
 				8EA65F7D17A8963CEB0C93A7 /* RootView.swift */,
 				D7783324C2A9C27F834CFCAC /* SearchView.swift */,
@@ -310,6 +330,7 @@
 			isa = PBXGroup;
 			children = (
 				02EA06B91B48CA562D75AD04 /* CrabAgentTests.swift */,
+				B38BFB2EEF695F08C3E0C665 /* PythonScriptRunnerTests.swift */,
 				AE65F458DDDE2EA85EBD9B79 /* ShareInboxTests.swift */,
 				0F50BC045E77CF7A5B31FB00 /* SuggestionCenterTests.swift */,
 			);
@@ -347,6 +368,14 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
+		9EA5A544E98609D75C399AF5 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				FC510478183C28907325B3BA /* Python.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
 		AB00E4F40552A393C9EEF422 /* Packages */ = {
 			isa = PBXGroup;
 			children = (
@@ -366,6 +395,7 @@
 				55AF0AF5F4D44D836B16F962 /* CrabAgentWidget */,
 				AB00E4F40552A393C9EEF422 /* Packages */,
 				E2222C29AE2E44DABB2EFC3D /* ShareSupport */,
+				9EA5A544E98609D75C399AF5 /* Frameworks */,
 				7EC930A69FB828DE835F68C3 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -461,9 +491,11 @@
 			buildConfigurationList = 1A2C40056B00AB04770C843C /* Build configuration list for PBXNativeTarget "CrabAgent" */;
 			buildPhases = (
 				2A95851B833076D515F25E73 /* Sources */,
+				A6198D53D014753C76355882 /* Process Python libraries */,
 				B89E3AD2C7902843A2E235D6 /* Resources */,
 				C150C7945B043BCC7CE38C69 /* Frameworks */,
 				1A39A811773786D3FA2C8A49 /* Embed Foundation Extensions */,
+				15C1636862FEFE23D1C2CC8F /* Embed Frameworks */,
 			);
 			buildRules = (
 			);
@@ -553,6 +585,28 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		A6198D53D014753C76355882 /* Process Python libraries */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Process Python libraries";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nif [ -d \"$PROJECT_DIR/Python.xcframework\" ] && [ -d \"$PROJECT_DIR/app_packages\" ]; then\n  source \"$PROJECT_DIR/Python.xcframework/build/utils.sh\"\n  # Copy dependencies ourselves: Xcode's resource copy runs after\n  # this phase, so the bundle does not have them yet.\n  rm -rf \"$CODESIGNING_FOLDER_PATH/app_packages\"\n  cp -R \"$PROJECT_DIR/app_packages\" \"$CODESIGNING_FOLDER_PATH/app_packages\"\n  if [ \"$EFFECTIVE_PLATFORM_NAME\" = \"-iphoneos\" ]; then\n    PLATFORM_PKGS=\"$PROJECT_DIR/app_packages_platform/iphoneos\"\n    if [ ! -d \"$PLATFORM_PKGS\" ]; then\n      echo \"error: Missing device Python native packages ($PLATFORM_PKGS). Run ios/scripts/prepare_python.sh --device\" >&2\n      exit 1\n    fi\n    cp -R \"$PLATFORM_PKGS/\"* \"$CODESIGNING_FOLDER_PATH/app_packages/\"\n  elif [ \"$EFFECTIVE_PLATFORM_NAME\" = \"-iphonesimulator\" ]; then\n    PLATFORM_PKGS=\"$PROJECT_DIR/app_packages_platform/iphonesimulator\"\n    if [ -d \"$PLATFORM_PKGS\" ]; then\n      cp -R \"$PLATFORM_PKGS/\"* \"$CODESIGNING_FOLDER_PATH/app_packages/\"\n    fi\n  fi\n  install_python Python.xcframework app_packages\nelse\n  echo \"Python runtime not prepared; skipping (run ios/scripts/prepare_python.sh)\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		27623A9FACCBBF5BD37F1887 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -595,6 +649,7 @@
 				E0926D54624496AD12A1968D /* PairingView.swift in Sources */,
 				7CC42779E409D284F64DDAFA /* ProfileView.swift in Sources */,
 				EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */,
+				113A1EF751835D137FC401DD /* PythonScriptRunner.swift in Sources */,
 				047F6D91DA474F9C3889B608 /* QuickLookPreview.swift in Sources */,
 				7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */,
 				7452A01E881AB4CA98FBCDB7 /* SearchView.swift in Sources */,
@@ -631,6 +686,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				6395C58E88E9D229320F98F0 /* CrabAgentTests.swift in Sources */,
+				ADE2F3E06EE3552A264446BE /* PythonScriptRunnerTests.swift in Sources */,
 				6D3F5F13E7B549359D062E85 /* ShareInboxTests.swift in Sources */,
 				B72D8331A2067812701AEB0B /* SuggestionCenterTests.swift in Sources */,
 			);
@@ -696,6 +752,10 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = CrabAgent/CrabAgent.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CrabAgent/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -781,6 +841,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -797,6 +858,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -815,6 +877,10 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = CrabAgent/CrabAgent.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CrabAgent/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -849,6 +915,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -959,6 +1026,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

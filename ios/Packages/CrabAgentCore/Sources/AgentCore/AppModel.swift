@@ -92,14 +92,17 @@ public final class AppModel {
         public var kind: Kind
         public var attachments: [MessageAttachment]
         public var toolTraces: [ToolTrace]
+        public var steps: [AssistantStep]
         public init(
             id: UUID = UUID(), kind: Kind,
-            attachments: [MessageAttachment] = [], toolTraces: [ToolTrace] = []
+            attachments: [MessageAttachment] = [], toolTraces: [ToolTrace] = [],
+            steps: [AssistantStep] = []
         ) {
             self.id = id
             self.kind = kind
             self.attachments = attachments
             self.toolTraces = toolTraces
+            self.steps = steps
         }
     }
 
@@ -354,10 +357,22 @@ public final class AppModel {
                     kind: .user(ContextRenderer.stripContextBlock(m.content)),
                     attachments: m.attachments
                 )
-            case .assistant where !m.content.isEmpty:
+            case .assistant where !m.content.isEmpty || !m.steps.isEmpty:
+                let resolvedSteps: [AssistantStep]
+                if !m.steps.isEmpty {
+                    resolvedSteps = m.steps
+                } else {
+                    var fallback: [AssistantStep] = []
+                    if let r = m.reasoning, !r.isEmpty {
+                        fallback.append(.reasoning(id: "legacy-reason-\(m.seq)", text: r))
+                    }
+                    fallback.append(contentsOf: m.toolTraces.map { .tool($0) })
+                    resolvedSteps = fallback
+                }
                 return .init(
                     kind: .assistant(text: m.content, reasoning: m.reasoning ?? ""),
-                    toolTraces: m.toolTraces
+                    toolTraces: m.toolTraces,
+                    steps: resolvedSteps
                 )
             case .assistant, .tool, .system:
                 return nil
@@ -611,6 +626,57 @@ public final class AppModel {
         SkillStore(root: container.supportDirectory)
     }
 
+    /// Complete skill packages (`scripts/`, `references/`) so their own
+    /// scripts can run on this device. Populated by `syncSkillPackages`.
+    public var skillPackages: SkillPackageStore {
+        SkillPackageStore(root: container.supportDirectory.appendingPathComponent("SkillPackages", isDirectory: true))
+    }
+
+    /// Interpreter injected by the app target; nil when the build has none.
+    public var scriptRunner: (any ScriptRunner)?
+
+    /// Runnable entry points across installed skill packages, for the tool
+    /// description and the skills page.
+    public func runnableScripts() -> [SkillScript] {
+        skillPackages.installedSkills().flatMap { skillPackages.entryPoints(skill: $0) }
+    }
+
+    /// Downloads whole skill packages from the desktop so their scripts can
+    /// run here. Failures are reported per skill rather than aborting the sync,
+    /// because a Markdown-only skill is still useful without its scripts.
+    public func syncSkillPackages(
+        names: [String]? = nil,
+        from explicitLink: DesktopLink? = nil
+    ) async -> (installed: [String], failed: [(String, String)]) {
+        guard let link = explicitLink ?? desktops.activeLink ?? (desktop.isPaired ? desktop : nil) else {
+            return ([], [])
+        }
+        var installed: [String] = []
+        var failed: [(String, String)] = []
+        let store = skillPackages
+        do {
+            try FileManager.default.createDirectory(at: store.root, withIntermediateDirectories: true)
+        } catch {
+            return ([], [(names?.first ?? "*", error.localizedDescription)])
+        }
+        for summary in (try? await link.listSkills()) ?? [] {
+            if let names, !names.contains(summary.name) { continue }
+            guard let normalized = SkillStore.normalizeName(summary.name) else {
+                failed.append((summary.name, "技能名称无效"))
+                continue
+            }
+            do {
+                let archive = try await link.skillBundle(name: summary.name)
+                try store.install(skill: normalized, archive: archive)
+                installed.append(normalized)
+            } catch {
+                failed.append((summary.name, error.localizedDescription))
+            }
+        }
+        skillsRevision &+= 1
+        return (installed, failed)
+    }
+
     public private(set) var skillsRevision = 0
     private var skillsCached: [Skill] = []
     public var skills: [Skill] {
@@ -644,6 +710,7 @@ public final class AppModel {
 
     public func deleteSkill(name: String) throws {
         try skillStore.delete(name: name)
+        try? skillPackages.remove(skill: name)
         reloadSkills()
     }
 
@@ -651,17 +718,32 @@ public final class AppModel {
         public let synced: Int
         public let skippedLocal: Int
         public let names: [String]
-        public init(synced: Int, skippedLocal: Int, names: [String]) {
+        public let packagesSynced: Int
+        public let runnableScriptCount: Int
+        public let bundleError: String?
+        public init(
+            synced: Int,
+            skippedLocal: Int,
+            names: [String],
+            packagesSynced: Int = 0,
+            runnableScriptCount: Int = 0,
+            bundleError: String? = nil
+        ) {
             self.synced = synced
             self.skippedLocal = skippedLocal
             self.names = names
+            self.packagesSynced = packagesSynced
+            self.runnableScriptCount = runnableScriptCount
+            self.bundleError = bundleError
         }
     }
 
-    /// Pulls skills from the active paired desktop (`GET /api/skills` + detail)
+    /// Pulls skills from the active paired desktop (`GET /api/settings/skills` + detail)
     /// and saves them into the local `SkillStore` as `.desktop`-sourced `SKILL.md`.
-    /// Existing `.local` skills with the same name are preserved so user edits on
-    /// iPhone are never overwritten silently.
+    /// When a desktop skill ships auxiliary files (such as `scripts/`), also
+    /// best-effort downloads its tar bundle into `skillPackages` so `run_skill_script`
+    /// can execute its entry points on-device. Existing `.local` skills with the
+    /// same name are preserved so user edits on iPhone are never overwritten silently.
     public func syncSkillsFromDesktop(
         from explicitLink: DesktopLink? = nil,
         overwriteLocal: Bool = false
@@ -670,6 +752,9 @@ public final class AppModel {
         let summaries = try await link.listSkills()
         var syncedNames: [String] = []
         var skippedLocal = 0
+        var packagesSynced = 0
+        var firstBundleError: String?
+        let packageStore = skillPackages
         for summary in summaries {
             guard let normalized = SkillStore.normalizeName(summary.name) else { continue }
             if !overwriteLocal, let existing = skillStore.load(name: normalized), existing.source == .local {
@@ -685,9 +770,31 @@ public final class AppModel {
                 source: .desktop
             )
             syncedNames.append(saved.name)
+
+            let hasAux = !(detail.auxiliaryFiles ?? summary.auxiliaryFiles ?? []).isEmpty
+            if hasAux {
+                do {
+                    try FileManager.default.createDirectory(at: packageStore.root, withIntermediateDirectories: true)
+                    let archive = try await link.skillBundle(name: summary.name)
+                    try packageStore.install(skill: saved.name, archive: archive)
+                    packagesSynced += 1
+                } catch let err as DesktopLinkError {
+                    if firstBundleError == nil { firstBundleError = err.message }
+                } catch {
+                    if firstBundleError == nil { firstBundleError = error.localizedDescription }
+                }
+            }
         }
         reloadSkills()
-        return SkillSyncReport(synced: syncedNames.count, skippedLocal: skippedLocal, names: syncedNames)
+        let scriptCount = runnableScripts().count
+        return SkillSyncReport(
+            synced: syncedNames.count,
+            skippedLocal: skippedLocal,
+            names: syncedNames,
+            packagesSynced: packagesSynced,
+            runnableScriptCount: scriptCount,
+            bundleError: firstBundleError
+        )
     }
 
     public func markCaptureOffered(_ conversationID: String) async {

@@ -495,10 +495,12 @@ public struct ToolTrace: Codable, Sendable, Equatable, Identifiable {
     public let ok: Bool
     public let outputPreview: String
     public let durationMs: Int?
+    /// Transient flag set while a tool is actively executing in a live stream.
+    public var running: Bool
 
     public init(
         id: String, name: String, summary: String, ok: Bool,
-        outputPreview: String = "", durationMs: Int? = nil
+        outputPreview: String = "", durationMs: Int? = nil, running: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -506,6 +508,38 @@ public struct ToolTrace: Codable, Sendable, Equatable, Identifiable {
         self.ok = ok
         self.outputPreview = outputPreview
         self.durationMs = durationMs
+        self.running = running
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, summary, ok, outputPreview, durationMs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        summary = try c.decode(String.self, forKey: .summary)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        outputPreview = try c.decodeIfPresent(String.self, forKey: .outputPreview) ?? ""
+        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
+        running = false
+    }
+}
+
+/// One chronological step inside an assistant turn (thinking block, intermediate
+/// assistant remark emitted before a tool call, or a tool invocation).
+public enum AssistantStep: Codable, Sendable, Equatable, Identifiable {
+    case reasoning(id: String, text: String)
+    case tool(ToolTrace)
+    case note(id: String, text: String)
+
+    public var id: String {
+        switch self {
+        case .reasoning(let id, _): return id
+        case .tool(let trace): return trace.id
+        case .note(let id, _): return id
+        }
     }
 }
 
@@ -586,6 +620,8 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public var reasoning: String?
     /// Visual summaries of tool executions performed during this assistant turn.
     public var toolTraces: [ToolTrace]
+    /// Ordered timeline of reasoning blocks, intermediate notes, and tool calls.
+    public var steps: [AssistantStep]
     /// Multimodal attachments sent on this user turn (Phase 1.3).
     public var attachments: [MessageAttachment]
 
@@ -597,7 +633,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         conversationID: String, seq: UInt64, role: Role, content: String,
         toolCallIDs: [String] = [], toolCallID: String? = nil, toolName: String? = nil,
         createdAt: Date = Date(), reasoning: String? = nil,
-        toolTraces: [ToolTrace] = [], attachments: [MessageAttachment] = []
+        toolTraces: [ToolTrace] = [], steps: [AssistantStep] = [], attachments: [MessageAttachment] = []
     ) {
         self.conversationID = conversationID
         self.seq = seq
@@ -609,12 +645,13 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         self.createdAt = createdAt
         self.reasoning = reasoning
         self.toolTraces = toolTraces
+        self.steps = steps
         self.attachments = attachments
     }
 
     private enum CodingKeys: String, CodingKey {
         case conversationID, seq, role, content, toolCallIDs, toolCallID, toolName, createdAt
-        case reasoning, toolTraces, attachments
+        case reasoning, toolTraces, steps, attachments
     }
 
     public init(from decoder: any Decoder) throws {
@@ -629,6 +666,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning)
         toolTraces = try c.decodeIfPresent([ToolTrace].self, forKey: .toolTraces) ?? []
+        steps = try c.decodeIfPresent([AssistantStep].self, forKey: .steps) ?? []
         attachments = try c.decodeIfPresent([MessageAttachment].self, forKey: .attachments) ?? []
     }
 }

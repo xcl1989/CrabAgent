@@ -26,7 +26,9 @@ public final class ChatViewModel {
     private var history: [RunCoordinator.Message] = []
     private var historyConversationID: String?
     private var streamingAssistantID: UUID?
-    private var reasoningBuffer = ""
+    private var currentTurnIndex = 1
+    private var currentTurnText = ""
+    private var turnSteps: [AssistantStep] = []
     private var turnToolTraces: [ToolTrace] = []
     private var turnUsageInput = 0
     private var turnUsageOutput = 0
@@ -107,11 +109,13 @@ public final class ChatViewModel {
         guard !_Concurrency.Task.isCancelled else { return }
 
         let availableSkills = model.skillStore.listAll()
+        let runnableScripts = model.runnableScripts()
         let systemPrompt = Self.systemPrompt(
             documentNames: model.documents.map(\.displayName),
             canCreateReminder: model.reminderWriter != nil,
             canHandOff: model.desktops.hasDesktop,
-            hasSkills: !availableSkills.isEmpty
+            hasSkills: !availableSkills.isEmpty,
+            canRunScripts: model.scriptRunner != nil && !runnableScripts.isEmpty
         )
 
         // Build history with 2-turn multimodal image decay + context budget compression.
@@ -193,6 +197,11 @@ public final class ChatViewModel {
         tools.register(ToolRegistry.createSkillTool(store: skillStore, onMutated: { [model] in
             await MainActor.run { model.reloadSkills() }
         }))
+        // On-device script execution (L2): only offered when an interpreter is
+        // bundled and at least one synced skill actually has an entry point.
+        if model.scriptRunner != nil, !runnableScripts.isEmpty {
+            tools.register(ToolRegistry.runSkillScriptTool(packages: model.skillPackages, runner: model.scriptRunner))
+        }
         let desktopSearch: WebSearchService.DesktopSearch?
         let desktopFetch: (@Sendable (URL) async throws -> WebPage)?
         if let activeLink = model.desktops.activeLink {
@@ -252,7 +261,9 @@ public final class ChatViewModel {
         pendingTurn = []
         let assistantID = UUID()
         streamingAssistantID = assistantID
-        reasoningBuffer = ""
+        currentTurnIndex = 1
+        currentTurnText = ""
+        turnSteps = []
         turnToolTraces = []
         turnUsageInput = 0
         turnUsageOutput = 0
@@ -262,11 +273,19 @@ public final class ChatViewModel {
         let keptCards = model.liveItems.filter { if case .handoff = $0.kind { return true }; return false }
         model.setLiveItems(keptCards + [.init(id: assistantID, kind: .assistant(text: "", reasoning: ""))])
 
-        let outcome = await coordinator.run(runID: runID, history: turnHistory, systemPrompt: systemPrompt, taskID: taskID) { [weak self] (step: RunCoordinator.Step) in
-            _Concurrency.Task<Void, Never> { @MainActor [weak self] in
+        // Buffer coordinator steps through a FIFO AsyncStream so rapid deltas
+        // and multi-turn transitions always apply in strict emission order.
+        let (stepStream, stepContinuation) = AsyncStream<RunCoordinator.Step>.makeStream()
+        let consumer = _Concurrency.Task { @MainActor [weak self] in
+            for await step in stepStream {
                 self?.apply(step, assistantID: assistantID)
             }
         }
+        let outcome = await coordinator.run(runID: runID, history: turnHistory, systemPrompt: systemPrompt, taskID: taskID) { step in
+            stepContinuation.yield(step)
+        }
+        stepContinuation.finish()
+        await consumer.value
 
         var systemNote: String?
         var finishStatus: RunStatus = .completed
@@ -279,12 +298,15 @@ public final class ChatViewModel {
         }
         switch outcome {
         case .completed(let finalText):
-            finalize(assistantID: assistantID, text: finalText)
+            let combinedReasoning = Self.combinedReasoning(from: turnSteps)
+            let persistedSteps = Self.finalizeSteps(turnSteps)
+            finalize(assistantID: assistantID, text: finalText, reasoning: combinedReasoning, steps: persistedSteps)
             history.append(.assistant(finalText))
             pendingTurn.append(.init(
                 conversationID: conversationID, seq: 0, role: .assistant, content: finalText,
-                reasoning: reasoningBuffer.isEmpty ? nil : reasoningBuffer,
-                toolTraces: turnToolTraces
+                reasoning: combinedReasoning.isEmpty ? nil : combinedReasoning,
+                toolTraces: turnToolTraces,
+                steps: persistedSteps
             ))
             // A handoff happened this turn: surface what the desktop agent
             // actually replied from the exact Mac that accepted the handoff.
@@ -383,25 +405,57 @@ public final class ChatViewModel {
         var items = model.liveItems
         guard let index = items.firstIndex(where: { $0.id == assistantID }) else { return }
         switch step {
+        case .modelTurnStarted(let turnIndex):
+            currentTurnIndex = turnIndex
+            currentTurnText = ""
+            items[index].kind = .assistant(text: "", reasoning: Self.combinedReasoning(from: turnSteps))
+            items[index].steps = turnSteps
         case .textDelta(let s):
-            if case .assistant(var text, let reasoning) = items[index].kind {
-                text += s
-                items[index].kind = .assistant(text: text, reasoning: reasoning)
-            }
+            currentTurnText += s
+            items[index].kind = .assistant(text: currentTurnText, reasoning: Self.combinedReasoning(from: turnSteps))
         case .reasoningDelta(let s):
-            reasoningBuffer += s
-            if case .assistant(let text, _) = items[index].kind {
-                items[index].kind = .assistant(text: text, reasoning: reasoningBuffer)
+            let stepID = "reason-\(currentTurnIndex)"
+            if case .reasoning(let existingID, let existingText)? = turnSteps.last, existingID == stepID {
+                turnSteps[turnSteps.count - 1] = .reasoning(id: stepID, text: existingText + s)
+            } else {
+                turnSteps.append(.reasoning(id: stepID, text: s))
             }
-        case .toolStarted(_, let name):
-            items.append(.init(kind: .tool(name: name, ok: true)))
-        case .toolFinished(_, let ok):
-            if case .tool(let name, _)? = items.last?.kind {
-                items[items.count - 1].kind = .tool(name: name, ok: ok)
+            items[index].kind = .assistant(text: currentTurnText, reasoning: Self.combinedReasoning(from: turnSteps))
+            items[index].steps = turnSteps
+        case .toolStarted(let executionID, let name):
+            // Any text emitted before a tool call is an intermediate remark, not
+            // the final answer — move it into the chronological timeline.
+            let remark = currentTurnText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !remark.isEmpty {
+                turnSteps.append(.note(id: "note-\(currentTurnIndex)-\(turnSteps.count)", text: remark))
+                currentTurnText = ""
+                items[index].kind = .assistant(text: "", reasoning: Self.combinedReasoning(from: turnSteps))
+            }
+            let pendingTrace = ToolTrace(
+                id: executionID, name: name, summary: "", ok: true,
+                outputPreview: "", durationMs: nil, running: true
+            )
+            turnSteps.append(.tool(pendingTrace))
+            items[index].steps = turnSteps
+        case .toolFinished(let executionID, let ok):
+            if let idx = turnSteps.lastIndex(where: { $0.id == executionID }),
+               case .tool(var trace) = turnSteps[idx] {
+                trace = ToolTrace(
+                    id: trace.id, name: trace.name, summary: trace.summary, ok: ok,
+                    outputPreview: trace.outputPreview, durationMs: trace.durationMs, running: false
+                )
+                turnSteps[idx] = .tool(trace)
+                items[index].steps = turnSteps
             }
         case .toolTrace(let trace):
             turnToolTraces.append(trace)
             items[index].toolTraces = turnToolTraces
+            if let idx = turnSteps.lastIndex(where: { $0.id == trace.id }) {
+                turnSteps[idx] = .tool(trace)
+            } else {
+                turnSteps.append(.tool(trace))
+            }
+            items[index].steps = turnSteps
         case .usage(let u):
             turnUsageInput += u.input ?? 0
             turnUsageOutput += u.output ?? 0
@@ -416,13 +470,40 @@ public final class ChatViewModel {
         model.setLiveItems(items)
     }
 
-    private func finalize(assistantID: UUID, text: String) {
+    private func finalize(assistantID: UUID, text: String, reasoning: String, steps: [AssistantStep]) {
         var items = model.liveItems
         guard let index = items.firstIndex(where: { $0.id == assistantID }) else { return }
-        if case .assistant(_, let reasoning) = items[index].kind {
-            items[index].kind = .assistant(text: text.isEmpty ? "（模型没有返回正文）" : text, reasoning: reasoning)
-        }
+        items[index].kind = .assistant(text: text.isEmpty ? "（模型没有返回正文）" : text, reasoning: reasoning)
+        items[index].steps = steps
         model.setLiveItems(items)
+    }
+
+    private static func combinedReasoning(from steps: [AssistantStep]) -> String {
+        steps.compactMap { step in
+            if case .reasoning(_, let text) = step {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }.joined(separator: "\n\n---\n\n")
+    }
+
+    private static func finalizeSteps(_ steps: [AssistantStep]) -> [AssistantStep] {
+        steps.compactMap { step in
+            switch step {
+            case .reasoning(let id, let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : .reasoning(id: id, text: trimmed)
+            case .note(let id, let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : .note(id: id, text: trimmed)
+            case .tool(let trace):
+                return .tool(ToolTrace(
+                    id: trace.id, name: trace.name, summary: trace.summary, ok: trace.ok,
+                    outputPreview: trace.outputPreview, durationMs: trace.durationMs, running: false
+                ))
+            }
+        }
     }
 
     private static func reasoningEffort(for instance: ProviderInstance, entry: ProviderCatalog.Entry) -> String? {
@@ -437,7 +518,8 @@ public final class ChatViewModel {
     }
 
     private static func systemPrompt(
-        documentNames: [String], canCreateReminder: Bool, canHandOff: Bool, hasSkills: Bool = false
+        documentNames: [String], canCreateReminder: Bool, canHandOff: Bool, hasSkills: Bool = false,
+        canRunScripts: Bool = false
     ) -> String {
         var lines = [
             "你是 CrabAgent，运行在用户 iPhone 上的个人助手。用简体中文回答，简洁直接。",
@@ -457,6 +539,12 @@ public final class ChatViewModel {
         ])
         if hasSkills {
             lines.append("当用户任务与 skill 工具中列出的某个技能匹配时，先调用 skill 工具加载完整指令再按要求执行。")
+        }
+        if canRunScripts {
+            lines.append(
+                "技能说明里要求运行 python 脚本时，用 run_skill_script 在本机执行，不需要连接电脑。"
+                + "脚本按技能说明的参数原样传入；涉及计算必须让脚本算，不要自己心算。"
+            )
         }
         lines.append("当用户希望把一套工作流、写作模板或处理规则沉淀为可复用技能时，调用 create_skill 保存（需用户确认）。")
         if canCreateReminder {

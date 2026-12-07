@@ -74,6 +74,14 @@ struct SkillsPanelView: View {
                                             in: Capsule()
                                         )
                                         .foregroundStyle(skill.source == .desktop ? .blue : .teal)
+                                    let scriptCount = model.skillPackages.entryPoints(skill: skill.name).count
+                                    if scriptCount > 0 {
+                                        Text("\(scriptCount) 个脚本")
+                                            .font(.caption2.weight(.medium))
+                                            .padding(.horizontal, 6).padding(.vertical, 1)
+                                            .background(Color.purple.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(.purple)
+                                    }
                                     Spacer()
                                     Text(skill.updatedAt, style: .relative)
                                         .font(.caption2).foregroundStyle(.tertiary)
@@ -179,20 +187,28 @@ struct SkillsPanelView: View {
         defer { syncing = false }
         do {
             let report = try await model.syncSkillsFromDesktop()
-            noticeIsError = false
-            if report.synced == 0 && report.skippedLocal == 0 {
-                notice = "Mac 端暂无可同步的技能。"
-            } else if report.skippedLocal > 0 {
-                notice = "已同步 \(report.synced) 个技能，保留 \(report.skippedLocal) 个本机修改。"
+            let scriptSuffix = report.runnableScriptCount > 0 ? "（含 \(report.runnableScriptCount) 个可运行脚本）" : ""
+            if let bundleError = report.bundleError {
+                noticeIsError = true
+                notice = "已同步 \(report.synced) 个技能，但脚本包未同步：\(bundleError)"
             } else {
-                notice = "已从 Mac 同步 \(report.synced) 个技能。"
+                noticeIsError = false
+                if report.synced == 0 && report.skippedLocal == 0 {
+                    notice = "Mac 端暂无可同步的技能。"
+                } else if report.skippedLocal > 0 {
+                    notice = "已同步 \(report.synced) 个技能\(scriptSuffix)，保留 \(report.skippedLocal) 个本机修改。"
+                } else {
+                    notice = "已从 Mac 同步 \(report.synced) 个技能\(scriptSuffix)。"
+                }
             }
         } catch let err as DesktopLinkError {
             noticeIsError = true
             notice = err.message
         } catch {
             noticeIsError = true
-            notice = "同步失败：\(error.localizedDescription)"
+            let addr = (model.desktops.activeLink ?? model.desktop).config?.serverURL.absoluteString ?? ""
+            let suffix = addr.isEmpty ? "" : "（\(addr)）"
+            notice = "同步失败\(suffix)：\(error.localizedDescription)"
         }
     }
 }

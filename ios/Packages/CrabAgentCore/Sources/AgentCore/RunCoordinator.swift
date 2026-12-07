@@ -51,6 +51,7 @@ public actor RunCoordinator {
     }
 
     public enum Step: Sendable, Equatable {
+        case modelTurnStarted(Int)
         case textDelta(String)
         case reasoningDelta(String)
         case toolStarted(executionID: String, name: String)
@@ -149,6 +150,7 @@ public actor RunCoordinator {
         while turnIndex < budget.maxModelTurns {
             guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
             turnIndex += 1
+            onStep(.modelTurnStarted(turnIndex))
             let turnID = "turn\(turnIndex)"
             let wire = wireMessages(systemPrompt: systemPrompt, history: messages)
             let request = RunCoordinatorTurnRequest(runID: runID, turnID: turnID, messages: wire, tools: tools.wireSchemas())
@@ -347,6 +349,20 @@ public actor RunCoordinator {
             let content = dict["content"] as? String ?? ""
             let preview = desc.count > 70 ? String(desc.prefix(70)) + "…" : desc
             return "技能「\(name)」（\(content.count) 字）\n\(preview)"
+        }
+        if call.name == "run_skill_script" {
+            let script = (dict["script"] as? String) ?? "未知脚本"
+            let rawArgs = (dict["arguments"] as? [Any])?.map { String(describing: $0) } ?? []
+            if rawArgs.isEmpty {
+                return "运行脚本：\(script)"
+            }
+            let joined = rawArgs.joined(separator: " ")
+            let preview = joined.count > 120 ? String(joined.prefix(120)) + "…" : joined
+            return "运行脚本：\(script)\n参数：\(preview)"
+        }
+        if call.name == "skill" {
+            let name = (dict["name"] as? String) ?? ""
+            return name.isEmpty ? "加载技能" : "加载技能：\(name)"
         }
         return call.name
     }

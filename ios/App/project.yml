@@ -29,9 +29,16 @@ targets:
       - path: ShareSupport
       - path: ../../contracts/provider/catalog.json
         buildPhase: resources
+      # Third-party Python packages are copied by the "Process Python
+      # libraries" build phase (not as a resource, which Xcode would copy
+      # too late). Produced by ios/scripts/prepare_python.sh (git-ignored).
     dependencies:
       - package: CrabAgentCore
         product: AgentCore
+      # BeeWare CPython. Missing until prepare_python.sh has run; the app
+      # builds without script execution when it is absent.
+      - framework: Python.xcframework
+        embed: true
       - package: CrabAgentCore
         product: ProviderKit
       - package: CrabAgentCore
@@ -128,6 +135,39 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: false
         SWIFT_EMIT_LOC_STRINGS: yes
+    postCompileScripts:
+      # BeeWare's tooling: copies the stdlib into the bundle and repackages
+      # native extension modules (.so) as frameworks, which is how iOS loads
+      # them. Must run after resources are copied and before frameworks are
+      # embedded and signed, hence post-compile rather than pre-build.
+      # No-op when the runtime has not been prepared.
+      - name: Process Python libraries
+        script: |
+          set -e
+          if [ -d "$PROJECT_DIR/Python.xcframework" ] && [ -d "$PROJECT_DIR/app_packages" ]; then
+            source "$PROJECT_DIR/Python.xcframework/build/utils.sh"
+            # Copy dependencies ourselves: Xcode's resource copy runs after
+            # this phase, so the bundle does not have them yet.
+            rm -rf "$CODESIGNING_FOLDER_PATH/app_packages"
+            cp -R "$PROJECT_DIR/app_packages" "$CODESIGNING_FOLDER_PATH/app_packages"
+            if [ "$EFFECTIVE_PLATFORM_NAME" = "-iphoneos" ]; then
+              PLATFORM_PKGS="$PROJECT_DIR/app_packages_platform/iphoneos"
+              if [ ! -d "$PLATFORM_PKGS" ]; then
+                echo "error: Missing device Python native packages ($PLATFORM_PKGS). Run ios/scripts/prepare_python.sh --device" >&2
+                exit 1
+              fi
+              cp -R "$PLATFORM_PKGS/"* "$CODESIGNING_FOLDER_PATH/app_packages/"
+            elif [ "$EFFECTIVE_PLATFORM_NAME" = "-iphonesimulator" ]; then
+              PLATFORM_PKGS="$PROJECT_DIR/app_packages_platform/iphonesimulator"
+              if [ -d "$PLATFORM_PKGS" ]; then
+                cp -R "$PLATFORM_PKGS/"* "$CODESIGNING_FOLDER_PATH/app_packages/"
+              fi
+            fi
+            install_python Python.xcframework app_packages
+          else
+            echo "Python runtime not prepared; skipping (run ios/scripts/prepare_python.sh)"
+          fi
+        basedOnDependencyAnalysis: false
   CrabAgentWidget:
     type: app-extension
     platform: iOS
@@ -199,6 +239,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
   CrabAgentUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -210,6 +251,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.crabagent.ios.uitests
         TEST_TARGET_NAME: CrabAgent
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   CrabAgent:
     build:

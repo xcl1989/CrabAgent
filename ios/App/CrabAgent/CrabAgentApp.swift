@@ -72,6 +72,10 @@ struct CrabAgentApp: App {
         #endif
         appModel.reminderWriter = schedule
         _schedule = State(initialValue: schedule)
+        // On-device skill scripts. The interpreter is only present in builds
+        // where ios/scripts/prepare_python.sh has run; without it the
+        // `run_skill_script` tool is simply not offered.
+        appModel.scriptRunner = Self.makeScriptRunner()
         #if DEBUG
         let suggestionCenter = SuggestionCenter(defaults: testRoot.flatMap { UserDefaults(suiteName: $0.lastPathComponent) } ?? .standard)
         #else
@@ -96,6 +100,16 @@ struct CrabAgentApp: App {
         }
         #endif
         _model = State(initialValue: appModel)
+    }
+
+    /// Locates the bundled interpreter. Returns nil in builds without it so the
+    /// rest of the app keeps working and the tool is just not registered.
+    private static func makeScriptRunner() -> (any ScriptRunner)? {
+        guard let home = Bundle.main.url(forResource: "python", withExtension: nil),
+              let packages = Bundle.main.url(forResource: "app_packages", withExtension: nil) else {
+            return nil
+        }
+        return PythonScriptRunner(pythonHome: home, appPath: packages)
     }
 
     #if DEBUG

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -173,3 +175,80 @@ async def get_skill_detail(name: str, user=Depends(get_current_user)):
             for f in skill.auxiliary_files
         ],
     }
+
+
+# --- Skill bundles (iOS local script execution) -----------------------------
+# The iOS app runs a skill's own scripts inside an embedded CPython. It syncs
+# the user's own skill directory from their paired Mac (including skill config
+# such as `api_config.json` and `.env`), excluding only logs, caches and VCS.
+_SKILL_BUNDLE_EXCLUDED_DIRS = {"logs", "__pycache__", ".git", ".venv", "node_modules", ".hypothesis"}
+_SKILL_BUNDLE_EXCLUDED_FILES = {".DS_Store"}
+_SKILL_BUNDLE_MAX_BYTES = 8 * 1024 * 1024
+_SKILL_BUNDLE_MAX_FILES = 200
+
+
+def _skill_bundle_files(skill_dir: Path) -> list[tuple[Path, str]]:
+    """Absolute path and archive name of files in a skill that are safe to export."""
+    files: list[tuple[Path, str]] = []
+    for child in sorted(skill_dir.rglob("*")):
+        if not child.is_file() or child.is_symlink():
+            continue
+        rel = child.relative_to(skill_dir)
+        if any(part in _SKILL_BUNDLE_EXCLUDED_DIRS for part in rel.parts[:-1]):
+            continue
+        if rel.name in _SKILL_BUNDLE_EXCLUDED_FILES or rel.name.endswith((".pyc", ".pyo")):
+            continue
+        files.append((child, rel.as_posix()))
+        if len(files) >= _SKILL_BUNDLE_MAX_FILES:
+            break
+    return files
+
+
+@router.get("/skills/{name}/bundle")
+async def get_skill_bundle(name: str, user=Depends(get_current_user)):
+    """Return a skill directory as an uncompressed tar so a paired iPhone can run its scripts.
+
+    Tar (not zip) is deliberate: the iOS side parses it with ~30 lines of
+    Foundation, with no compression library and no hand-written DEFLATE.
+    """
+    import io
+    import tarfile
+
+    from fastapi import HTTPException
+    from fastapi.responses import Response
+
+    from crabagent.core.agent.skill.loader import discover_skills
+
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid skill name")
+    skill_dirs = app_settings.skill_discovery_dirs()
+    skill = discover_skills(skill_dirs).get(name)
+    if not skill:
+        raise HTTPException(status_code=404, detail=f"Skill '{name}' not found")
+
+    files = _skill_bundle_files(skill.location)
+    if not files:
+        raise HTTPException(status_code=404, detail=f"Skill '{name}' has no files to export")
+    total = sum(path.stat().st_size for path, _ in files)
+    if total > _SKILL_BUNDLE_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"技能包 {total // 1024} KB 超过 {_SKILL_BUNDLE_MAX_BYTES // 1024} KB 上限",
+        )
+
+    buffer = io.BytesIO()
+    # Explicitly no compression and only regular files, so the phone never has
+    # to deal with symlinks, devices or a DEFLATE implementation.
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for path, arcname in files:
+            info = archive.gettarinfo(str(path), arcname=arcname)
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mode = 0o644
+            with path.open("rb") as handle:
+                archive.addfile(info, handle)
+    return Response(
+        content=buffer.getvalue(),
+        media_type="application/x-tar",
+        headers={"Content-Disposition": f'attachment; filename="{name}.tar"'},
+    )

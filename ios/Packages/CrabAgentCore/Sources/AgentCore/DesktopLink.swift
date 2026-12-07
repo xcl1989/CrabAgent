@@ -849,22 +849,66 @@ public final class DesktopLink {
         return try decode([DesktopMessage].self, from: data)
     }
 
+    /// Executes a GET against the active server URL, automatically failing over
+    /// to an alternate saved address (e.g. Tailscale ↔ LAN) if the current one
+    /// is unreachable or times out.
+    private func sendGETWithFailover(
+        path: String, timeout: TimeInterval = 20
+    ) async throws -> (Data, Int) {
+        guard var cfg = config else { throw DesktopLinkError.notPaired }
+        if cfg.candidateURLs.count > 1, reachability != .reachable {
+            await probe()
+            if let updated = config { cfg = updated }
+        }
+        for attempt in 0..<2 {
+            do {
+                let result = try await transport.send(try makeRequest(
+                    path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: timeout
+                ))
+                reachability = .reachable
+                return result
+            } catch {
+                if attempt == 0, cfg.candidateURLs.count > 1 {
+                    let prevURL = cfg.serverURL
+                    await probe()
+                    if let updated = config, updated.serverURL != prevURL {
+                        cfg = updated
+                        continue
+                    }
+                }
+                throw error
+            }
+        }
+        throw DesktopLinkError.unreachable("网络不可达")
+    }
+
     public func listSkills() async throws -> [DesktopSkillSummary] {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(
-            path: "/api/skills", method: "GET", body: nil, base: cfg.serverURL
-        ))
+        let (data, status) = try await sendGETWithFailover(path: "/api/settings/skills")
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode([DesktopSkillSummary].self, from: data)
     }
 
     public func skillDetail(name: String) async throws -> DesktopSkillDetail {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(
-            path: "/api/skills/\(percentEncode(name))", method: "GET", body: nil, base: cfg.serverURL
-        ))
+        let (data, status) = try await sendGETWithFailover(path: "/api/settings/skills/\(percentEncode(name))")
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode(DesktopSkillDetail.self, from: data)
+    }
+
+    /// Downloads a skill's whole directory (SKILL.md, scripts, references, config)
+    /// as an uncompressed tar archive, excluding logs and caches.
+    public func skillBundle(name: String) async throws -> Data {
+        let (data, status) = try await sendGETWithFailover(
+            path: "/api/settings/skills/\(percentEncode(name))/bundle", timeout: 60
+        )
+        guard status == 200 else { throw mapFailure(status, data) }
+        // Older desktop builds without `/bundle` fall through to the SPA HTML
+        // catch-all (`200 OK`, `<!doctype html>...`). Reject that clearly.
+        if let head = String(data: data.prefix(64), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           head.hasPrefix("<!doctype html") || head.hasPrefix("<html") {
+            throw DesktopLinkError.http(404, "Mac 端版本较旧，尚未支持技能脚本包下载，请重启或更新 Mac 端服务")
+        }
+        return data
     }
 
     public func sendRaw(_ request: URLRequest) async throws -> (Data, Int) {

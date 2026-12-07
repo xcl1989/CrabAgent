@@ -158,7 +158,7 @@ struct SkillStoreTests {
         let transport = SkillStubTransport()
         transport.routes = [
             (
-                match: "/api/skills",
+                match: "/api/settings/skills",
                 status: 200,
                 body: """
                 [
@@ -168,14 +168,14 @@ struct SkillStoreTests {
                 """
             ),
             (
-                match: "/api/skills/python-debugger",
+                match: "/api/settings/skills/python-debugger",
                 status: 200,
                 body: """
                 {"name":"python-debugger","description":"Debug Python failures","content":"Inspect tracebacks first.","location":"/skills/python-debugger","auxiliary_files":[]}
                 """
             ),
             (
-                match: "/api/skills/weekly-report",
+                match: "/api/settings/skills/weekly-report",
                 status: 200,
                 body: """
                 {"name":"weekly-report","description":"Desktop weekly report","content":"Desktop version","location":"/skills/weekly-report","auxiliary_files":[]}

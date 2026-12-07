@@ -646,6 +646,104 @@ extension ToolRegistry {
         }
     }
 
+    /// `run_skill_script` (L2, requires user approval): runs one of a skill's
+    /// own Python entry points inside the embedded interpreter on this device.
+    ///
+    /// The model can only choose from entry points discovered on disk; it
+    /// never supplies a path or a shell command. Arguments are passed as a
+    /// JSON array straight to `sys.argv`, with no shell involved.
+    public static func runSkillScriptTool(
+        packages: SkillPackageStore,
+        runner: (any ScriptRunner)?
+    ) -> Definition {
+        let catalog = packages.installedSkills().flatMap { packages.entryPoints(skill: $0) }
+        let listing = catalog.isEmpty
+            ? "（还没有可运行的脚本。请先在「技能」页从 Mac 同步技能包。）"
+            : catalog.map { "  - \($0.id)：\($0.summary)\($0.arguments.isEmpty ? "" : "  参数：\($0.arguments)")" }
+                .joined(separator: "\n")
+        return Definition(
+            name: "run_skill_script",
+            description: """
+            在本机运行一个技能自带的 Python 脚本，并返回它打印的内容。技能说明要求执行 `python3 scripts/xxx.py` 时用这个工具，它不需要连接电脑。运行前会让用户确认。
+
+            可运行脚本：
+            \(listing)
+            """,
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "script": .object([
+                        "type": .string("string"),
+                        "description": .string("要运行的脚本 id，从上面列表中选择"),
+                    ]),
+                    "arguments": .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")]),
+                        "description": .string("按顺序传给脚本的位置参数（不含脚本名）。参数原样传递，不做 shell 解析"),
+                    ]),
+                ]),
+                "required": .array([.string("script")]),
+            ]),
+            requiresApproval: true
+        ) { args in
+            guard case .string(let id) = args["script"], !id.isEmpty else {
+                return ToolReceipt(ok: false, output: "", error: "script 必须是非空字符串")
+            }
+            guard let runner else {
+                return ToolReceipt(ok: false, output: "", error: ScriptRunnerError.runtimeUnavailable.localizedDescription)
+            }
+            guard let entry = catalog.first(where: { $0.id == id }) else {
+                let known = catalog.map(\.id).joined(separator: ", ")
+                return ToolReceipt(ok: false, output: "", error: "未知脚本 '\(id)'。可运行：\(known)")
+            }
+            guard let url = packages.scriptURL(skill: entry.skillName, relativePath: entry.relativePath),
+                  FileManager.default.fileExists(atPath: url.path) else {
+                return ToolReceipt(ok: false, output: "", error: "脚本文件不存在，请重新同步技能包")
+            }
+            var arguments: [String] = []
+            if case .array(let raw)? = args["arguments"] {
+                for item in raw {
+                    switch item {
+                    case .string(let s): arguments.append(s)
+                    case .int(let n): arguments.append(String(n))
+                    case .double(let d): arguments.append(String(d))
+                    case .bool(let b): arguments.append(b ? "true" : "false")
+                    default:
+                        return ToolReceipt(ok: false, output: "", error: "arguments 数组中只能包含字符串或标量参数")
+                    }
+                }
+            }
+            do {
+                let result = try await runner.run(
+                    scriptPath: url.path,
+                    arguments: arguments,
+                    workingDirectory: packages.directory(for: entry.skillName).path,
+                    environment: [:],
+                    timeout: 120
+                )
+                return ToolReceipt(
+                    ok: result.exitCode == 0,
+                    output: Self.trimScriptOutput(result.stdout, label: "输出")
+                        + (result.stderr.isEmpty ? "" : "\n\n[stderr]\n" + Self.trimScriptOutput(result.stderr, label: "")),
+                    error: result.exitCode == 0 ? nil : "脚本以状态 \(result.exitCode) 退出"
+                )
+            } catch let error as ScriptRunnerError {
+                return ToolReceipt(ok: false, output: "", error: error.localizedDescription)
+            } catch {
+                return ToolReceipt(ok: false, output: "", error: error.localizedDescription)
+            }
+        }
+    }
+
+    /// Caps script output so a chatty or runaway script cannot flood the
+    /// context window; keeps the tail, which is usually the result.
+    static func trimScriptOutput(_ text: String, label: String, limit: Int = 8_000) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > limit else { return trimmed }
+        let dropped = trimmed.count - limit
+        return "（\(label.count > 0 ? label : "内容")过长，省略前 \(dropped) 字）\n" + String(trimmed.suffix(limit))
+    }
+
     /// Write `create_skill` tool (L2, requires user approval). Saves or updates
     /// a `SKILL.md` inside the local `SkillStore` so future turns can load it.
     public static func createSkillTool(
