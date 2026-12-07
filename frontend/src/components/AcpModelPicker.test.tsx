@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import AcpModelPicker from "./AcpModelPicker";
+import type { AcpModelCatalogue } from "../api/agents";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }) }));
 
@@ -33,6 +34,52 @@ it("renders only the controlled menu and never labels it with a stale model", ()
     expect(document.body.textContent).not.toContain("agent choices");
     act(() => document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })));
     expect(document.body.textContent).not.toContain("Gemini Carbon");
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("shows the selected model's own quota pool, not the global minimum", () => {
+  // Gemini is under pressure (82%) while Claude+GPT is untouched (100%): selecting a
+  // Claude model must not inherit Gemini's number, and vice versa.
+  const usage: AcpModelCatalogue["usage"] = {
+    fetched_at: 0,
+    windows: [
+      { pool: "Gemini Models", label: "Weekly Limit Remaining", kind: "weekly", remaining_percent: 82, resets_at: "2026-12-11T02:38:30Z" },
+      { pool: "Gemini Models", label: "Five Hour Limit Remaining", kind: "five_hour", remaining_percent: 84, resets_at: "2026-12-05T11:13:00Z" },
+      { pool: "Claude and GPT models", label: "Weekly Limit Remaining", kind: "weekly", remaining_percent: 100, resets_at: null },
+      { pool: "Claude and GPT models", label: "Five Hour Limit Remaining", kind: "five_hour", remaining_percent: 100, resets_at: null },
+    ],
+  };
+  const models = [
+    { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+    { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+    { id: "unknown-model", name: "Mystery" },
+  ];
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const render = (value: string) =>
+    act(() => root.render(<AcpModelPicker open={false} onOpenChange={() => {}} label="Model" value={value} onChange={() => {}}
+      catalogue={{ available: true, models, thinking_levels: [], default_model: "", default_thinking_level: "", usage }} />));
+  try {
+    render("claude-opus-5-5");
+    const badge = host.querySelector("button span.text-\\[10px\\]")!;
+    expect(badge.textContent).toBe("100%");
+    expect(badge.getAttribute("title")).toContain("Claude and GPT models");
+
+    render("gemini-4-carbon");
+    const geminiBadge = host.querySelector("button span.text-\\[10px\\]")!;
+    expect(geminiBadge.textContent).toBe("82%");
+    expect(geminiBadge.getAttribute("title")).toContain("Gemini Models");
+    // The lowest Gemini window is the weekly one, so the tooltip names that window.
+    expect(geminiBadge.getAttribute("title")).toContain("chatPage.quotaWeekly");
+
+    // Unknown family: fall back to every window (the global minimum).
+    render("unknown-model");
+    expect(host.querySelector("button span.text-\\[10px\\]")!.textContent).toBe("82%");
   } finally {
     act(() => root.unmount());
     host.remove();

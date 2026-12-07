@@ -6,6 +6,24 @@ import FloatingMenu from "./ui/FloatingMenu";
 import type { AcpModelCatalogue, AcpUsageWindow } from "../api/agents";
 
 /**
+ * Map a model id onto the quota pool it draws from, as named by `agy usage`
+ * (`Gemini Models` / `Claude and GPT models`). Pools are matched by keyword so a
+ * reworded pool label still resolves; unknown models fall back to every window.
+ */
+export function quotaPoolForModel(modelId: string, windows: AcpUsageWindow[]): AcpUsageWindow[] {
+  const id = modelId.toLowerCase();
+  const family = id.startsWith("claude")
+    ? "claude"
+    : id.startsWith("gpt") || /^o[134](-|$)/.test(id)
+      ? "gpt"
+      : id.startsWith("gemini")
+        ? "gemini"
+        : null;
+  if (!family) return windows;
+  return windows.filter((w) => w.pool.toLowerCase().includes(family));
+}
+
+/**
  * Model picker for an external (ACP) agent such as Antigravity.
  *
  * Lists the account's models as reported by the official CLI (not the litellm
@@ -64,11 +82,27 @@ export default function AcpModelPicker({
   }
 
   const current = catalogue.models.find((m) => m.id === value);
-  // Lowest remaining window per pool, so the collapsed button can hint at pressure.
+  // Lowest remaining window *of the selected model's pool*, so the collapsed button
+  // hints at the pressure that model actually faces (Gemini and Claude+GPT are
+  // separate pools). Without a selection or for an unknown family, every window counts.
   let lowest: number | null = null;
-  for (const w of catalogue.usage?.windows ?? []) {
-    if (lowest === null || w.remaining_percent < lowest) lowest = w.remaining_percent;
+  let lowestWindow: AcpUsageWindow | null = null;
+  for (const w of quotaPoolForModel(value, catalogue.usage?.windows ?? [])) {
+    if (lowest === null || w.remaining_percent < lowest) {
+      lowest = w.remaining_percent;
+      lowestWindow = w;
+    }
   }
+  const lowestLabel =
+    lowestWindow?.kind === "weekly"
+      ? t("chatPage.quotaWeekly")
+      : lowestWindow?.kind === "five_hour"
+        ? t("chatPage.quotaFiveHour")
+        : lowestWindow?.label ?? t("chatPage.quotaWeekly");
+  const lowestTitle =
+    lowestWindow?.resets_at && !lowestWindow.resets_at.startsWith("1970")
+      ? `${lowestWindow.pool} · ${lowestLabel} · ${t("chatPage.quotaResets", { time: new Date(lowestWindow.resets_at).toLocaleString(i18n.language) })}`
+      : `${lowestWindow?.pool ?? ""} · ${lowestLabel}`;
 
   return (
     <div ref={anchorRef} className="flex items-center gap-1.5 relative">
@@ -85,7 +119,7 @@ export default function AcpModelPicker({
               "text-[10px] font-mono leading-none px-1 py-0.5 rounded",
               lowest <= 10 ? "text-[var(--danger)] bg-[var(--danger)]/10" : "text-[var(--text-tertiary)]",
             )}
-            title={t("chatPage.quotaWeekly")}
+            title={lowestTitle}
           >
             {lowest}%
           </span>
@@ -111,6 +145,10 @@ export default function AcpModelPicker({
           <div className="my-1 h-px bg-[var(--border)]" />
           {catalogue.models.map((m) => {
             const isSelected = m.id === value;
+            const poolWindows = quotaPoolForModel(m.id, catalogue.usage?.windows ?? []);
+            const poolLowest = poolWindows.length
+              ? Math.min(...poolWindows.map((w) => w.remaining_percent))
+              : null;
             return (
               <button
                 key={m.id}
@@ -125,6 +163,16 @@ export default function AcpModelPicker({
               >
                 <span className="flex-1 truncate">{m.name}</span>
                 <span className="text-[10px] font-mono text-[var(--text-tertiary)]">{m.id}</span>
+                {poolLowest !== null && (
+                  <span
+                    className={cn(
+                      "w-9 text-right text-[10px] font-mono tabular-nums",
+                      poolLowest <= 10 ? "text-[var(--danger)]" : poolLowest <= 30 ? "text-[var(--warning)]" : "text-[var(--text-tertiary)]",
+                    )}
+                  >
+                    {poolLowest}%
+                  </span>
+                )}
                 {isSelected && <Check size={13} className="shrink-0 text-[var(--brand)]" />}
               </button>
             );
