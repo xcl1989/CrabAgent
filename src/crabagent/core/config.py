@@ -74,7 +74,10 @@ class Settings(BaseSettings):
     memory_auto_recall: bool = True
     memory_max_inject: int = 5
     # Minimum cosine similarity for a vector hit to be fused into auto-recall.
-    memory_vector_threshold: float = 0.45
+    # Calibrated for BAAI/bge-small-zh-v1.5 (cosine scores sit ~0.12 higher than MiniLM).
+    memory_vector_threshold: float = 0.58
+    # Local sentence-transformers model for memory embeddings (512-dim, 512 tokens, ~95 MB).
+    memory_embedding_model: str = "BAAI/bge-small-zh-v1.5"
     # P1: evidence-gated, closed-vocabulary preference extraction.
     memory_extraction_v2: bool = True
     session_memory_models: list[str] = []  # Explicit provider-name:wire-model allowlist.

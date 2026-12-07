@@ -336,6 +336,60 @@ class TestPersistenceHelpers:
         assert saved == 1
 
 
+class TestReflectMiddlewarePreferenceSignal:
+    def test_preference_signal_detects_chat_only_rules(self):
+        from crabagent.core.agent.middlewares.reflect_middleware import _has_preference_signal
+
+        assert _has_preference_signal([{"role": "user", "content": "以后回复尽量简短，直接给结论"}]) is True
+        assert _has_preference_signal([{"role": "user", "content": "From now on always answer in Chinese."}]) is True
+        assert _has_preference_signal([{"role": "user", "content": "今天天气怎么样"}]) is False
+        assert _has_preference_signal([{"role": "assistant", "content": "以后我会简洁回复"}]) is False
+
+    @pytest.mark.asyncio
+    async def test_chat_only_preference_turn_runs_only_pref_extraction(self, monkeypatch: pytest.MonkeyPatch):
+        import asyncio
+        from pathlib import Path
+
+        from crabagent.core.agent.context import AgentContext
+        from crabagent.core.agent.middlewares import reflect_middleware as rm
+
+        lesson_calls = []
+        pref_calls = []
+
+        async def fake_lesson(**kwargs):
+            lesson_calls.append(kwargs)
+            return None
+
+        async def fake_prefs(**kwargs):
+            pref_calls.append(kwargs)
+            return []
+
+        monkeypatch.setattr(rm, "llm_reflect_lesson", fake_lesson)
+        monkeypatch.setattr(rm, "llm_extract_user_preferences", fake_prefs)
+
+        ctx = AgentContext(workspace=Path.cwd(), model="gpt-4o", iteration=1)
+        ctx.metadata["user_id"] = 7
+        ctx.messages = [
+            {"role": "user", "content": "以后回答都简短一点，不要列长表格"},
+            {"role": "assistant", "content": "好的，收到。"},
+        ]
+
+        created_tasks = []
+        real_create_task = asyncio.create_task
+
+        def capture_task(coro):
+            task = real_create_task(coro)
+            created_tasks.append(task)
+            return task
+
+        monkeypatch.setattr(rm.asyncio, "create_task", capture_task)
+        await rm.ReflectMiddleware().on_conversation_end(ctx)
+        assert len(created_tasks) == 1
+        await asyncio.gather(*created_tasks)
+        assert lesson_calls == []
+        assert len(pref_calls) == 1
+
+
 def _async_return(value):
     async def inner(*args, **kwargs):
         return value

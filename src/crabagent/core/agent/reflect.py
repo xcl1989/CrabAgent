@@ -217,18 +217,23 @@ async def llm_reflect_lesson(
         if not llm_params:
             return None
 
+        provider = None
         try:
             provider = await get_provider(provider_name) if provider_name else await get_default_provider()
-            if provider:
-                model = resolve_model_for_provider(provider, model)
         except Exception:
             pass
+        if provider:
+            if getattr(provider, "provider_type", "") == "gemini-subscription":
+                logger.debug("llm_reflect_lesson skipped: retired gemini-subscription provider")
+                return None
+            model = resolve_model_for_provider(provider, model)
 
+        extra = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 500}
         response = await litellm.acompletion(
             model=model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=500,
             temperature=0.3,
+            **extra,
             **llm_params,
         )
 
@@ -420,18 +425,23 @@ async def llm_extract_user_preferences(
         llm_params = await _resolve_llm_params(provider_name)
         if llm_params is None:
             return []
+        provider = None
         try:
             provider = await get_provider(provider_name) if provider_name else await get_default_provider()
-            if provider:
-                model = resolve_model_for_provider(provider, model)
         except Exception:
             pass
+        if provider:
+            if getattr(provider, "provider_type", "") == "gemini-subscription":
+                logger.debug("llm_extract_user_preferences skipped: retired gemini-subscription provider")
+                return []
+            model = resolve_model_for_provider(provider, model)
 
+        extra = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 1200}
         response = await litellm.acompletion(
             model=model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=1200,
             temperature=0.1,
+            **extra,
             **llm_params,
         )
         text = _extract_response_text(response)

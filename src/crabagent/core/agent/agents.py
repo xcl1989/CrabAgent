@@ -14,6 +14,9 @@ from crabagent.core.agent.reflect import (
     llm_reflect_lesson as _llm_reflect_lesson,
 )
 from crabagent.core.agent.reflect import (
+    persist_lesson as _persist_lesson,
+)
+from crabagent.core.agent.reflect import (
     rule_extract_lesson as _rule_extract_lesson,
 )
 from crabagent.core.database import AgentProfile, async_session_factory
@@ -407,6 +410,7 @@ async def build_memory_prompt(
                 fallback=True,
                 visible_only=True,
                 workspace_path=workspace_path,
+                min_similarity=float(getattr(settings, "memory_vector_threshold", 0.58)),
             )
         except Exception:
             related = []
@@ -466,6 +470,8 @@ async def inject_agent_lessons(
 
     if task_hint and len(lessons) < 7:
         try:
+            from crabagent.core.config import settings as _cfg
+
             similar = await agent_memory_search_vector(
                 user_id,
                 task_hint[:120],
@@ -475,6 +481,7 @@ async def inject_agent_lessons(
                 visible_only=True,
                 workspace_path=workspace_path,
                 agent_name=agent_name,
+                min_similarity=float(getattr(_cfg, "memory_vector_threshold", 0.58)),
             )
             existing_keys = {item["key"] for item in lessons}
             for s in similar:
@@ -487,6 +494,8 @@ async def inject_agent_lessons(
     # P3: Cross-agent sharing — supplement with high-quality general lessons
     if len(lessons) < 5:
         try:
+            from crabagent.core.config import settings as _cfg
+
             existing_keys = {item["key"] for item in lessons}
             general = await agent_memory_search_vector(
                 user_id,
@@ -497,6 +506,7 @@ async def inject_agent_lessons(
                 visible_only=True,
                 workspace_path=workspace_path,
                 agent_name=agent_name,
+                min_similarity=float(getattr(_cfg, "memory_vector_threshold", 0.58)),
             )
             for g in general:
                 if g["key"] in existing_keys:
@@ -1039,8 +1049,9 @@ async def spawn_sub_agent(
 
         if parent_user_id and not background:
             try:
-                from crabagent.core.database import agent_memory_upsert, task_record_create
+                from crabagent.core.database import agent_memory_get_by_agent, task_record_create
 
+                workspace_str = str(parent_context.workspace)
                 stats = {
                     "iterations": sub_context.iteration,
                     "max_iterations": sub_context.max_iterations,
@@ -1057,25 +1068,27 @@ async def spawn_sub_agent(
                     task_category=task_category,
                 )
                 if rule_lesson:
-                    await agent_memory_upsert(
+                    await _persist_lesson(
                         user_id=parent_user_id,
-                        memory_type="agent_lesson",
                         agent_name=agent_name,
-                        category=rule_lesson["category"],
-                        key=rule_lesson["key"],
-                        content=rule_lesson["content"],
-                        importance=rule_lesson["importance"],
+                        lesson=rule_lesson,
                         source_session=session_id,
-                        source=rule_lesson["source"],
-                        task_category=rule_lesson["task_category"],
-                        scope="agent",
-                        workspace_path=str(parent_context.workspace),
-                        recall_policy="query_only",
+                        workspace_path=workspace_str,
                     )
 
                 reflect_model = sub_context.model or agent_def.get("model") or parent_context.model or ""
                 reflect_provider = sub_context.provider_name or parent_context.provider_name
                 if reflect_model:
+                    existing_lessons = []
+                    try:
+                        existing_lessons = await agent_memory_get_by_agent(
+                            parent_user_id,
+                            agent_name,
+                            limit=30,
+                            workspace_path=workspace_str,
+                        )
+                    except Exception:
+                        pass
                     llm_lesson = await _llm_reflect_lesson(
                         agent_name=agent_name,
                         task=task,
@@ -1084,22 +1097,15 @@ async def spawn_sub_agent(
                         stats=stats,
                         model=reflect_model,
                         provider_name=reflect_provider,
+                        existing_lessons=existing_lessons,
                     )
                     if llm_lesson:
-                        await agent_memory_upsert(
+                        await _persist_lesson(
                             user_id=parent_user_id,
-                            memory_type="agent_lesson",
                             agent_name=agent_name,
-                            category=llm_lesson["category"],
-                            key=llm_lesson["key"],
-                            content=llm_lesson["content"],
-                            importance=llm_lesson["importance"],
+                            lesson=llm_lesson,
                             source_session=session_id,
-                            source=llm_lesson["source"],
-                            task_category=llm_lesson["task_category"],
-                            scope="agent",
-                            workspace_path=str(parent_context.workspace),
-                            recall_policy="query_only",
+                            workspace_path=workspace_str,
                         )
 
                 await task_record_create(
@@ -1187,8 +1193,9 @@ async def spawn_sub_agent(
                 pass
 
             try:
-                from crabagent.core.database import agent_memory_upsert
+                from crabagent.core.database import agent_memory_get_by_agent
 
+                workspace_str = str(parent_context.workspace)
                 reflect_model = sub_context.model or agent_def.get("model") or parent_context.model or ""
                 reflect_provider = sub_context.provider_name or parent_context.provider_name
                 error_stats = {
@@ -1197,6 +1204,16 @@ async def spawn_sub_agent(
                     "elapsed": error_elapsed,
                 }
                 if reflect_model:
+                    existing_lessons = []
+                    try:
+                        existing_lessons = await agent_memory_get_by_agent(
+                            parent_user_id,
+                            agent_name,
+                            limit=30,
+                            workspace_path=workspace_str,
+                        )
+                    except Exception:
+                        pass
                     llm_lesson = await _llm_reflect_lesson(
                         agent_name=agent_name,
                         task=task,
@@ -1206,19 +1223,15 @@ async def spawn_sub_agent(
                         model=reflect_model,
                         provider_name=reflect_provider,
                         error_msg=str(e),
+                        existing_lessons=existing_lessons,
                     )
                     if llm_lesson:
-                        await agent_memory_upsert(
+                        await _persist_lesson(
                             user_id=parent_user_id,
-                            memory_type="agent_lesson",
                             agent_name=agent_name,
-                            category=llm_lesson["category"],
-                            key=llm_lesson["key"],
-                            content=llm_lesson["content"],
-                            importance=llm_lesson["importance"],
+                            lesson=llm_lesson,
                             source_session=session_id,
-                            source=llm_lesson["source"],
-                            task_category=llm_lesson["task_category"],
+                            workspace_path=workspace_str,
                         )
             except Exception:
                 pass

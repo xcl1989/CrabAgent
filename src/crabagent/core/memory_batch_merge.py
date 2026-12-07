@@ -23,7 +23,7 @@ def _identity(row):
     return (row.user_id, row.memory_type, scope, row.workspace_path or "", row.agent_name or "")
 
 
-async def _recall_without_embeddings(items, vectors, model, params, report):
+async def _recall_without_embeddings(items, vectors, model, params, report, *, extra_kwargs: dict | None = None):
     """Use bounded pair batches as a recall filter, never as merge approval."""
 
     def eligible():
@@ -47,7 +47,7 @@ async def _recall_without_embeddings(items, vectors, model, params, report):
             model=model,
             **params,
             temperature=0,
-            max_tokens=1000,
+            **(extra_kwargs if extra_kwargs is not None else {"max_tokens": 1000}),
             messages=[
                 {
                     "role": "system",
@@ -99,7 +99,7 @@ async def semantic_consolidate(
     from crabagent.core.agent.loop import _get_default_model_settings
     from crabagent.core.agent.reflect import _resolve_llm_params
     from crabagent.core.database import AgentMemory, MemoryEmbedding, async_session_factory, utcnow
-    from crabagent.core.memory_embed import cosine_similarity, encode_query
+    from crabagent.core.memory_embed import cosine_similarity, decode_embedding, encode_query, get_model_name
     from crabagent.core.provider_store import get_default_provider, get_provider, resolve_model_for_provider
 
     def report(**values):
@@ -116,7 +116,14 @@ async def semantic_consolidate(
     provider = await (get_provider(provider_name) if provider_name else get_default_provider())
     if not params or not provider:
         return {"status": "unavailable", "reason": "no_provider", "merged": 0}
+    if getattr(provider, "provider_type", "") == "gemini-subscription":
+        return {"status": "unavailable", "reason": "retired_provider", "merged": 0}
     model = resolve_model_for_provider(provider, model)
+    extra_kwargs = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 1000}
+    import base64
+
+    current_model = get_model_name()
+    cached_embeddings: dict[int, object] = {}
     async with async_session_factory() as db:
         rows = (await db.execute(select(AgentMemory).where(AgentMemory.user_id == user_id))).scalars().all()
         items = [
@@ -132,13 +139,34 @@ async def semantic_consolidate(
             for r in rows
             if r.content
         ]
+        if items:
+            emb_rows = (
+                (
+                    await db.execute(
+                        select(MemoryEmbedding).where(MemoryEmbedding.memory_id.in_([i["id"] for i in items]))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for emb in emb_rows:
+                if emb.model_name and emb.model_name != current_model:
+                    continue
+                try:
+                    cached_embeddings[emb.memory_id] = decode_embedding(base64.b64decode(emb.embedding))
+                except Exception:
+                    continue
     report(stage="embedding", completed=0, total=len(items))
     vectors = {}
     for item in items:
-        try:
-            vectors[item["id"]] = await encode_query(item["content"][:3000])
-        except Exception:
-            vectors[item["id"]] = None
+        cached = cached_embeddings.get(item["id"])
+        if cached is not None:
+            vectors[item["id"]] = cached
+        else:
+            try:
+                vectors[item["id"]] = await encode_query(item["content"][:3000])
+            except Exception:
+                vectors[item["id"]] = None
         report(stage="embedding", completed=len(vectors), total=len(items))
     report(stage="matching", completed=0, total=len(items))
     pairs = []
@@ -154,7 +182,9 @@ async def semantic_consolidate(
             if similarity >= 0.84 or lexical >= 0.85:
                 pairs.append((max(similarity, lexical), left, right))
     try:
-        recalled, recall_incomplete = await _recall_without_embeddings(items, vectors, model, params, report)
+        recalled, recall_incomplete = await _recall_without_embeddings(
+            items, vectors, model, params, report, extra_kwargs=extra_kwargs
+        )
     except Exception:
         logger.exception("Semantic candidate recall failed; no memories changed")
         return {"status": "failed", "reason": "recall_error", "merged": 0}
@@ -176,7 +206,7 @@ async def semantic_consolidate(
                 model=model,
                 **params,
                 temperature=0,
-                max_tokens=1000,
+                **extra_kwargs,
                 messages=[
                     {
                         "role": "system",
@@ -255,13 +285,22 @@ async def semantic_consolidate(
             )
             out.flush()
             os.fsync(out.fileno())
+        reembed: list[tuple[int, str, str]] = []
         for left, right in valid:
             left.content = left.content if right.content in left.content else left.content + "\n\n" + right.content
             left.importance = max(left.importance or 0, right.importance or 0)
             left.updated_at = utcnow()
+            reembed.append((left.id, left.key, left.content))
             await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id.in_([left.id, right.id])))
             await db.delete(right)
         await db.commit()
+    from crabagent.core.database import agent_memory_ensure_embedding
+
+    for mem_id, mem_key, mem_content in reembed:
+        try:
+            await agent_memory_ensure_embedding(mem_id, mem_key, mem_content)
+        except Exception:
+            pass
     return {
         "status": "ok",
         "candidates": len(selected),

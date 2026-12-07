@@ -69,7 +69,7 @@ async def test_replays_identical_prefix_after_reload(sessions, tmp_path, monkeyp
     assert sent[1][: len(sent[0])] == sent[0]
     assert "session-memory-reference>" not in sent[1][-1]["content"]
     assert [event.data for event in events if event.type == EventType.MEMORY_REFERENCES] == [
-        {"anchor_id": 1, "keys": ["backend"]},
+        {"anchor_id": 1, "keys": [{"key": "backend", "summary": "", "memory_type": "team"}]},
     ]
 
 
@@ -186,3 +186,64 @@ async def test_history_restores_only_valid_admitted_receipts(sessions, tmp_path)
         await db.execute(delete(database.AgentMemory).where(database.AgentMemory.key == "backend"))
     assert not any("memory_references" in row for row in await history())
     assert await payload(memory, {1}, "default") == {}
+
+
+async def test_live_memory_references_include_summary_and_type(sessions, tmp_path, monkeypatch):
+    await add_source(
+        sessions,
+        "convention:release",
+        "发布流程：先更新 pyproject.toml 再运行 sync_version.py。",
+        summary="发布：改 pyproject.toml 后同步版本",
+    )
+    memory = SessionMemory(7, 1, "main", str(tmp_path))
+    context = AgentContext(workspace=tmp_path, model="gpt-4o", current_agent="coder")
+    context.metadata.update(_session_memory=memory, _current_memory_anchor=1)
+    context.messages = [{"role": "user", "content": "发布流程怎么同步版本", ANCHOR_ID: 1}]
+    events = []
+    context.event_bus.subscribe(events.append)
+    assert await memory.prepare(1, "发布流程怎么同步版本", set(), "coder")
+    monkeypatch.setattr(loop.litellm, "acompletion", AsyncMock(return_value=SimpleNamespace()))
+    await loop._complete(context, Admission())
+    assert [e.data for e in events if e.type == EventType.MEMORY_REFERENCES] == [
+        {
+            "anchor_id": 1,
+            "keys": [
+                {
+                    "key": "convention:release",
+                    "summary": "发布：改 pyproject.toml 后同步版本",
+                    "memory_type": "team",
+                }
+            ],
+        }
+    ]
+
+
+async def test_ranked_caches_document_terms_per_revision(sessions, tmp_path, monkeypatch):
+    from crabagent.core.agent import session_memory as sm
+
+    sm._TERMS_CACHE.clear()
+    await add_source(sessions, "python-backend", "修复 Python 后端后需要重启验证")
+    real_terms = sm._terms
+    doc_calls = []
+
+    def counting_terms(value: str) -> set[str]:
+        if "python-backend" in value:
+            doc_calls.append(value)
+        return real_terms(value)
+
+    monkeypatch.setattr(sm, "_terms", counting_terms)
+    memory = SessionMemory(7, 1, "main", str(tmp_path))
+
+    # First rank tokenises the document once (not twice) and populates the cache.
+    assert await memory.prepare(1, "修复 Python 后端", set(), "coder")
+    assert len(doc_calls) == 1
+
+    # Second rank hits the LRU cache for the unchanged revision.
+    assert await memory.prepare(2, "修复 Python 后端", set(), "coder")
+    assert len(doc_calls) == 1
+
+    # Updating content bumps content_revision via SQLite trigger -> cache misses cleanly.
+    async with sessions.begin() as db:
+        await db.execute(update(Source).where(Source.key == "python-backend").values(content="修复 Python 后端新内容"))
+    assert await memory.prepare(3, "修复 Python 后端新内容", set(), "coder")
+    assert len(doc_calls) == 2

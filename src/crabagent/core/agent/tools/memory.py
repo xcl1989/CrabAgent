@@ -21,10 +21,11 @@ def _active_agent(context) -> str:
         "updating the same relevant memory rather than creating a new key. Preserve useful old "
         "details and project/agent scope; do not merge merely similar but unrelated facts. "
         "Create a new memory only when no related entry exists. "
-        "Use 'team' type for project knowledge all agents should know "
-        "(tech stack, architecture, conventions, decisions). Only 'convention' and "
-        "'decision' entries are loaded every turn; everything else is recalled when "
-        "relevant, so keep topic-specific knowledge under architecture/api/feature. "
+        "Use 'team' type for project knowledge shared across agents "
+        "(tech stack, architecture, conventions, decisions). All memories are recalled "
+        "on relevance only — nothing in the memory store is injected on every turn. "
+        "Rules or conventions that must apply on every turn belong in the workspace "
+        "AGENTS.md (via update_agents_md), not in memory_save. "
         "Use 'lesson' type for behavioral patterns "
         "(what works, what doesn't, user preferences). "
         "If the user makes a choice or rejects something, record it. "
@@ -60,9 +61,8 @@ def _active_agent(context) -> str:
             "summary": {
                 "type": "string",
                 "description": (
-                    "Optional one-line digest (<=120 chars) used when this memory is "
-                    "injected on every turn. Required for long 'convention'/'decision' "
-                    "entries so the full text stays available on demand."
+                    "Optional one-line digest (<=120 chars) shown on the UI memory-reference "
+                    "card when this entry is recalled. Injection always uses the full content."
                 ),
             },
             "importance": {

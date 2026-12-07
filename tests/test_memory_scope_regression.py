@@ -148,3 +148,150 @@ async def test_vector_search_rebuilds_missing_embeddings(db, monkeypatch):
     await database.agent_memory_search_vector(1, "content")
     assert len(calls) == 1
     assert calls[0][1:] == ("missing", "content")
+
+
+@pytest.mark.asyncio
+async def test_replace_and_api_mutations_rebuild_embeddings(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from crabagent.serve.api import memory as memory_api
+
+    rebuilt = []
+
+    async def record_embed(memory_id, key, content):
+        rebuilt.append((memory_id, key, content))
+
+    monkeypatch.setattr(database, "agent_memory_ensure_embedding", record_embed)
+    monkeypatch.setattr(memory_api, "agent_memory_ensure_embedding", record_embed)
+
+    await database.agent_memory_upsert(1, "team", "", "test", "doc-key", "old content")
+    rebuilt.clear()
+
+    assert await database.agent_memory_replace(1, "doc-key", "old", "replaced")
+    assert len(rebuilt) == 1 and rebuilt[0][1:] == ("doc-key", "replaced content")
+    rebuilt.clear()
+
+    async with db() as session:
+        await memory_api.update_memory(
+            key="doc-key",
+            content="api updated",
+            memory_id=None,
+            importance=None,
+            scope="",
+            workspace_path="",
+            recall_policy="",
+            user=SimpleNamespace(id=1),
+            db=session,
+        )
+    assert len(rebuilt) == 1 and rebuilt[0][1:] == ("doc-key", "api updated")
+    rebuilt.clear()
+
+    async with db() as session:
+        await memory_api.sync_memories(
+            memory_api.MemorySyncRequest(
+                upserts=[
+                    memory_api.MobileMemoryUpsert(
+                        client_id="c1",
+                        layer="profile",
+                        key="mobile-pref",
+                        content="likes concise answers",
+                    )
+                ]
+            ),
+            user=SimpleNamespace(id=1),
+            db=session,
+        )
+    assert len(rebuilt) == 1 and rebuilt[0][1:] == ("mobile-pref", "likes concise answers")
+
+
+@pytest.mark.asyncio
+async def test_comma_separated_memory_type_and_agent_lesson_visibility(db):
+    from types import SimpleNamespace
+
+    await database.agent_memory_upsert(
+        1, "agent_lesson", "coder", "code", "lesson:auto", "auto lesson", scope="agent", workspace_path="/w"
+    )
+    await database.agent_memory_upsert(
+        1, "lesson", "coder", "code", "lesson:manual", "manual lesson", scope="agent", workspace_path="/w"
+    )
+    await database.agent_memory_upsert(
+        1, "user_preference", "", "language", "user_pref:zh", "prefer Chinese", scope="global", workspace_path=""
+    )
+    await database.agent_memory_upsert(
+        1, "user_profile", "mobile_sync", "profile", "mobile:bio", "iOS bio", scope="global", workspace_path=""
+    )
+
+    by_agent = await database.agent_memory_get_by_agent(1, "coder", limit=10, workspace_path="/w")
+    assert {row["key"] for row in by_agent} == {"lesson:auto", "lesson:manual"}
+
+    async with db() as session:
+        lessons = await list_memories(
+            memory_type="agent_lesson,lesson",
+            category="",
+            agent_name="",
+            workspace="",
+            scope="",
+            recall_policy="",
+            limit=50,
+            q="",
+            user=SimpleNamespace(id=1),
+            db=session,
+        )
+        prefs = await list_memories(
+            memory_type="user_preference,user_profile",
+            category="",
+            agent_name="",
+            workspace="",
+            scope="",
+            recall_policy="",
+            limit=50,
+            q="",
+            user=SimpleNamespace(id=1),
+            db=session,
+        )
+    assert {row["key"] for row in lessons} == {"lesson:auto", "lesson:manual"}
+    assert {row["key"] for row in prefs} == {"user_pref:zh", "mobile:bio"}
+
+
+@pytest.mark.asyncio
+async def test_vector_search_enforces_min_similarity_and_keeps_vector_hits_first(db, monkeypatch):
+    import base64
+    import struct
+
+    from crabagent.core import memory_embed
+
+    async def query_vector(_query):
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(memory_embed, "encode_query", query_vector)
+    await database.agent_memory_upsert(1, "team", "", "test", "high-sim", "vector winner", importance=0.5)
+    await database.agent_memory_upsert(1, "team", "", "test", "low-sim", "irrelevant noise", importance=1.0)
+    await database.agent_memory_upsert(1, "team", "", "test", "unindexed", "needle fallback", importance=0.9)
+
+    async with db() as session:
+        rows = {
+            r.key: r
+            for r in (await session.execute(select(database.AgentMemory))).scalars().all()
+        }
+        session.add_all(
+            [
+                database.MemoryEmbedding(
+                    memory_id=rows["high-sim"].id,
+                    embedding=base64.b64encode(struct.pack("ff", 0.95, 0.0)).decode(),
+                    model_name="test",
+                ),
+                database.MemoryEmbedding(
+                    memory_id=rows["low-sim"].id,
+                    embedding=base64.b64encode(struct.pack("ff", 0.05, 0.0)).decode(),
+                    model_name="test",
+                ),
+            ]
+        )
+        await session.commit()
+
+    results = await database.agent_memory_search_vector(
+        1, "needle", limit=2, fallback=True, min_similarity=0.45
+    )
+    keys = [item["key"] for item in results]
+    assert "low-sim" not in keys
+    assert keys == ["high-sim", "unindexed"]

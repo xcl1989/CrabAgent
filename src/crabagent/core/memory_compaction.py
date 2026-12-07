@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -13,9 +14,61 @@ from sqlalchemy import delete, func, select, text
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_HIGH_WATER = 600
+DEFAULT_TARGET = 300
+_compaction_tasks: dict[int, asyncio.Task] = {}
+
+
+def schedule_compaction(
+    user_id: int,
+    *,
+    high_water: int = DEFAULT_HIGH_WATER,
+    target: int = DEFAULT_TARGET,
+    protected_id: int | None = None,
+) -> asyncio.Task | None:
+    """Schedule background compaction for *user_id*, deduplicated per user.
+
+    Never blocks the caller's memory write path (which would otherwise stall an
+    active turn on multi-round LLM semantic consolidation).
+    """
+    existing = _compaction_tasks.get(user_id)
+    if existing is not None and not existing.done():
+        return existing
+
+    async def _runner() -> None:
+        try:
+            await compact_memories(
+                user_id,
+                high_water=high_water,
+                target=target,
+                protected_id=protected_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Background memory compaction failed for user %s", user_id)
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(_runner(), name=f"memory-compact-{user_id}")
+    _compaction_tasks[user_id] = task
+
+    def _cleanup(done: asyncio.Task) -> None:
+        if _compaction_tasks.get(user_id) is done:
+            _compaction_tasks.pop(user_id, None)
+
+    task.add_done_callback(_cleanup)
+    return task
+
 
 async def compact_memories(
-    user_id: int, *, high_water: int = 600, target: int = 300, protected_id: int | None = None
+    user_id: int,
+    *,
+    high_water: int = DEFAULT_HIGH_WATER,
+    target: int = DEFAULT_TARGET,
+    protected_id: int | None = None,
 ) -> int:
     """Archive lower-priority memories when a user's count reaches the high-water mark.
 
@@ -155,6 +208,14 @@ async def restore_archived_memory(user_id: int, name: str, memory_id: int) -> st
         db.add(restored)
         await db.flush()
         restored_id = restored.id
+        restored_key = restored.key
+        restored_content = restored.content or ""
         await db.commit()
+    try:
+        from crabagent.core.database import agent_memory_ensure_embedding
+
+        await agent_memory_ensure_embedding(restored_id, restored_key, restored_content)
+    except Exception:
+        pass
     await compact_memories(user_id, protected_id=restored_id)
     return "restored"

@@ -407,12 +407,14 @@ async def _complete(context, admission, *, text_only=False, **params):
         return await _llm_call(context, messages, params, text_only=text_only)
 
     response = await memory.complete(ids, context.current_agent, admission, build, send)
-    if references and context.metadata.get("_memory_reported_anchor") != current:
+    receipt_items = admission.receipts.get(current) if current is not None else None
+    emitted_refs = receipt_items if receipt_items else references
+    if emitted_refs and context.metadata.get("_memory_reported_anchor") != current:
         context.metadata["_memory_reported_anchor"] = current
         await context.event_bus.emit(
             AgentEvent(
                 type=EventType.MEMORY_REFERENCES,
-                data={"anchor_id": current, "keys": references},
+                data={"anchor_id": current, "keys": emitted_refs},
             )
         )
     return response

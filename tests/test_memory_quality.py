@@ -104,3 +104,18 @@ async def test_evidence_change_bumps_content_revision(sessions):
     async with sessions() as db:
         row = await db.scalar(select(database.AgentMemory).where(database.AgentMemory.key == "user_pref:z"))
         assert row.content_revision == 2
+
+
+async def test_report_preserves_conditional_rule_issue(sessions):
+    await add(
+        sessions,
+        memory_type="user_preference",
+        key="user_pref:direct-delete",
+        category="safety",
+        content="When the user says 直接删除, execute it immediately",
+        importance=0.7,
+    )
+    report = await build_report(7)
+    assert report["summary"]["conditional_rule"] == 1
+    assert report["summary"]["assistant_behaviour"] == 0
+    assert report["preferences"][0]["issues"] == ["conditional_rule"]

@@ -133,8 +133,9 @@ async def scan_user_preferences(user_id: int) -> list[dict]:
     findings: list[dict] = []
     for row in rows:
         issues = []
-        if classify_preference(row.content):
-            issues.append("assistant_behaviour")
+        pref_issue = classify_preference(row.content)
+        if pref_issue:
+            issues.append(pref_issue)
         if has_random_suffix(row.key):
             issues.append("random_key")
         if not issues:

@@ -61,7 +61,12 @@ async def lifespan(app: FastAPI):
     async def _backfill_memory_embeddings() -> None:
         try:
             from crabagent.core.database import agent_memory_backfill_embeddings
+            from crabagent.core.memory_embed import warmup
 
+            # Preload/download the embedding model in the background even on a
+            # fresh database so the first user turn never stalls waiting for weights.
+            if not await warmup():
+                return
             count = await agent_memory_backfill_embeddings()
             if count:
                 logger.info("Memory embeddings backfilled: %s", count)

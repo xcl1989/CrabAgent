@@ -46,3 +46,72 @@ async def test_semantic_merge_scope_and_conflict(tmp_path, monkeypatch):
     monkeypatch.setattr(memory_merge.litellm, "acompletion", reject)
     assert not await memory_merge.merge_preference(1, pref, "test")
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_semantic_merge_skips_retired_provider_and_rebuilds_embedding(tmp_path, monkeypatch):
+    from crabagent.core import provider_store
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'merge2.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(database.AgentMemory.__table__.create)
+        await conn.run_sync(database.MemoryEmbedding.__table__.create)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "async_session_factory", sessions)
+    async with sessions() as db:
+        db.add(
+            database.AgentMemory(
+                user_id=1,
+                memory_type="user_preference",
+                key="user_pref:style",
+                category="response_style",
+                scope="global",
+                workspace_path="",
+                agent_name="",
+                content="Use compact replies",
+            )
+        )
+        await db.commit()
+
+    async def params(_):
+        return {"api_key": "test"}
+
+    async def similar(*args):
+        return 0.95
+
+    called = []
+    rebuilt = []
+
+    async def completion(**kwargs):
+        called.append(kwargs)
+        payload = json.dumps({"merge": True, "content": "Use compact bullet replies"})
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=payload))]
+        )
+
+    async def record_embed(memory_id, key, content):
+        rebuilt.append((memory_id, key, content))
+
+    monkeypatch.setattr(reflect, "_resolve_llm_params", params)
+    monkeypatch.setattr(memory_merge, "embedding_similarity_score", similar)
+    monkeypatch.setattr(memory_merge.litellm, "acompletion", completion)
+    monkeypatch.setattr(database, "agent_memory_ensure_embedding", record_embed)
+
+    async def retired_provider(*args):
+        return SimpleNamespace(provider_type="gemini-subscription", name="legacy")
+
+    monkeypatch.setattr(provider_store, "get_default_provider", retired_provider)
+    pref = {"category": "response_style", "key": "user_pref:style", "content": "Prefer short bullet replies"}
+    assert not await memory_merge.merge_preference(1, pref, "gemini-2.5-pro")
+    assert called == []
+
+    async def chatgpt_provider(*args):
+        return SimpleNamespace(provider_type="chatgpt", name="gptplus")
+
+    monkeypatch.setattr(provider_store, "get_default_provider", chatgpt_provider)
+    assert await memory_merge.merge_preference(1, pref, "gpt-5")
+    assert len(called) == 1
+    assert called[0]["model"] == "chatgpt/gpt-5"
+    assert "max_tokens" not in called[0]
+    assert len(rebuilt) == 1 and rebuilt[0][1:] == ("user_pref:style", "Use compact bullet replies")
+    await engine.dispose()

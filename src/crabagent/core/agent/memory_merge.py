@@ -71,9 +71,22 @@ async def merge_preference(user_id: int, preference: dict, model: str, provider_
     params = await _resolve_llm_params(provider_name)
     if not params:
         return False
+    provider = None
+    try:
+        from crabagent.core.provider_store import get_default_provider, get_provider, resolve_model_for_provider
+
+        provider = await (get_provider(provider_name) if provider_name else get_default_provider())
+    except Exception:
+        pass
+    if provider:
+        if getattr(provider, "provider_type", "") == "gemini-subscription":
+            logger.debug("merge_preference skipped: retired gemini-subscription provider")
+            return False
+        model = resolve_model_for_provider(provider, model)
+    extra = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 600}
     try:
         response = await litellm.acompletion(
-            model=model, **params, temperature=0, max_tokens=600,
+            model=model, **params, temperature=0, **extra,
             messages=[{"role": "system", "content": (
                 "Decide if two user preferences concern the same specific subject and can be combined "
                 "without losing facts or merging different projects. Similar words alone are insufficient. "
@@ -101,6 +114,13 @@ async def merge_preference(user_id: int, preference: dict, model: str, provider_
         row.content = merged.strip()
         row.importance = max(row.importance or 0, float(preference.get("importance", 0.7)))
         row.updated_at = utcnow()
+        merged_key, merged_content = row.key, row.content
         await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == memory_id))
         await db.commit()
+    try:
+        from crabagent.core.database import agent_memory_ensure_embedding
+
+        await agent_memory_ensure_embedding(memory_id, merged_key, merged_content)
+    except Exception:
+        pass
     return True

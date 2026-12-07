@@ -50,8 +50,8 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
 
   if (event.type === "memory_references") {
     const { anchor_id, keys } = event.data;
-    // Live SSE events carry bare keys (the loop only knows the key); the
-    // history endpoint returns rich objects. Accept both shapes.
+    // Accept both rich `{key, summary, memory_type}` receipts and legacy bare
+    // string keys so live SSE events and reloaded history share one shape.
     if (typeof anchor_id !== "number" || !Array.isArray(keys) || !keys.length ||
         !keys.every((key) => typeof key === "string" ||
           (key && typeof key === "object" && typeof (key as { key?: unknown }).key === "string"))) {

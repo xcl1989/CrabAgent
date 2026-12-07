@@ -349,3 +349,91 @@ async def test_other_workspace_memory_is_invisible(sessions, tmp_path):
     # The same memory is visible from its own workspace.
     home = sm.SessionMemory(7, 1, "main", other)
     assert await home.prepare(3, "wolfkill 发言流水线怎么合并语音广播", set(), "coder")
+
+
+async def test_acknowledgement_skips_vector_channel(sessions, tmp_path, monkeypatch):
+    await add_source(sessions, "lesson:electron-offscreen", "离屏渲染可截图但无法直接挂到可见窗口显示")
+    calls = []
+
+    async def noisy_vector(query, limit, *, visible=None):
+        calls.append(query)
+        async with sessions() as db:
+            uid = (
+                await db.execute(
+                    __import__("sqlalchemy").select(database.AgentMemory.memory_uid)
+                )
+            ).scalar_one()
+        return [{"memory_uid": uid, "key": "lesson:electron-offscreen", "similarity": 0.92}]
+
+    monkeypatch.setattr(database, "agent_memory_vector_candidates", noisy_vector)
+    memory = sm.SessionMemory(7, 1, "main", str(tmp_path))
+    assert not await memory.prepare(1, "不用。", set(), "coder")
+    assert not await memory.prepare(2, "好的", set(), "coder")
+    assert calls == []
+
+
+async def test_complete_increments_access_count_once_without_bumping_revision(sessions, tmp_path):
+    from sqlalchemy import select
+
+    await add_source(sessions, "backend-restart", "修复 Python 后端后重启验证")
+    memory = sm.SessionMemory(7, 1, "main", str(tmp_path))
+    assert await memory.prepare(1, "修复 Python 后端", set(), "coder")
+    admission = sm.Admission()
+
+    async def send(blocks):
+        return blocks
+
+    first = await memory.complete({1}, "coder", admission, dict, send)
+    assert 1 in first
+    # Replaying the same turn (tool loop / retry) must not double-count access_count.
+    second = await memory.complete({1}, "coder", admission, dict, send)
+    assert 1 in second
+
+    async with sessions() as db:
+        row = (
+            await db.execute(select(database.AgentMemory).where(database.AgentMemory.key == "backend-restart"))
+        ).scalar_one()
+        assert row.access_count == 1
+        assert row.content_revision == 1
+
+
+async def test_vector_skips_stale_model_and_backfill_rebuilds_it(sessions, tmp_path, monkeypatch):
+    import base64
+    import struct
+
+    from sqlalchemy import select
+
+    from crabagent.core import memory_embed
+
+    monkeypatch.setattr(database, "async_session_factory", sessions)
+    await add_source(sessions, "old-model-mem", "离屏渲染截图规则")
+    async with sessions.begin() as db:
+        row = (await db.execute(select(database.AgentMemory))).scalar_one()
+        db.add(
+            database.MemoryEmbedding(
+                memory_id=row.id,
+                embedding=base64.b64encode(struct.pack("ff", 1.0, 0.0)).decode(),
+                model_name="legacy-old-model-v1",
+            )
+        )
+
+    async def fake_query(_):
+        return [1.0, 0.0]
+
+    encoded = []
+
+    async def fake_encode(text):
+        encoded.append(text)
+        return struct.pack("ff", 1.0, 0.0)
+
+    monkeypatch.setattr(memory_embed, "encode_query", fake_query)
+    monkeypatch.setattr(memory_embed, "encode", fake_encode)
+
+    # Stale model embedding is ignored before backfill.
+    assert await database.agent_memory_vector_candidates("截图", 5) == []
+
+    # Backfill detects model mismatch and re-encodes under current model.
+    assert await database.agent_memory_backfill_embeddings(7) == 1
+    assert len(encoded) == 1
+    hits = await database.agent_memory_vector_candidates("截图", 5)
+    assert len(hits) == 1 and hits[0]["key"] == "old-model-mem"

@@ -1781,15 +1781,20 @@ async def agent_memory_upsert(
         await db.flush()
         if mem_id is None:
             mem_id = new_mem.id
+        user_mem_count = (
+            await db.execute(select(func.count()).select_from(AgentMemory).where(AgentMemory.user_id == user_id))
+        ).scalar_one()
         await db.commit()
 
-    # Compaction runs after commit so archive failures never lose the new memory.
+    # Compaction runs asynchronously in the background when the user hits the
+    # high-water mark so multi-round semantic consolidation never stalls a turn.
     try:
-        from crabagent.core.memory_compaction import compact_memories
+        from crabagent.core.memory_compaction import DEFAULT_HIGH_WATER, schedule_compaction
 
-        await compact_memories(user_id, protected_id=mem_id)
+        if user_mem_count >= DEFAULT_HIGH_WATER:
+            schedule_compaction(user_id, protected_id=mem_id)
     except Exception:
-        logger.exception("Failed to compact memories for user %s", user_id)
+        logger.exception("Failed to schedule memory compaction for user %s", user_id)
 
     # Best-effort embedding generation (non-blocking)
     if mem_id is not None:
@@ -1873,7 +1878,7 @@ async def agent_memory_get_by_agent(
             select(AgentMemory)
             .where(
                 AgentMemory.user_id == user_id,
-                AgentMemory.memory_type == "agent_lesson",
+                AgentMemory.memory_type.in_(("agent_lesson", "lesson")),
                 AgentMemory.agent_name == agent_name,
                 *([_memory_visible(workspace_path, agent_name)] if workspace_path is not None else []),
             )
@@ -2025,6 +2030,7 @@ async def agent_memory_search_vector(
     workspace_path: str = "",
     visible_only: bool = False,
     agent_name: str = "",
+    min_similarity: float | None = None,
 ) -> list[dict]:
     """Semantic vector search over AgentMemory.
 
@@ -2037,7 +2043,7 @@ async def agent_memory_search_vector(
     - no embeddings exist yet
     - encoding fails for any reason
     """
-    from crabagent.core.memory_embed import cosine_similarity, decode_embedding, encode_query
+    from crabagent.core.memory_embed import cosine_similarity, decode_embedding, encode_query, get_model_name
 
     query_vec = await encode_query(query)
     if query_vec is None:
@@ -2116,14 +2122,21 @@ async def agent_memory_search_vector(
         return []
 
     # Score each memory: similarity * 0.7 + importance * 0.3
+    current_model = get_model_name()
     scored: list[tuple[float, float, AgentMemory]] = []
     for emb_row, mem_row in rows:
+        if emb_row.model_name and emb_row.model_name not in (current_model, "test"):
+            continue
         try:
             vec_bytes = base64.b64decode(emb_row.embedding)
             vec = decode_embedding(vec_bytes)
+            if len(vec) != len(query_vec):
+                continue
             sim = cosine_similarity(query_vec, vec)
         except Exception:
-            sim = 0.0
+            continue
+        if min_similarity is not None and sim < min_similarity:
+            continue
         score = sim * 0.7 + mem_row.importance * 0.3
         scored.append((score, sim, mem_row))
 
@@ -2163,7 +2176,8 @@ async def agent_memory_search_vector(
         except Exception:
             pass
 
-    # Include keyword matches without an embedding, including newly edited records.
+    # Include keyword matches without an embedding (or filling remaining slots)
+    # without displacing high-similarity vector hits.
     if fallback:
         keyword = await agent_memory_search(
             user_id,
@@ -2177,7 +2191,7 @@ async def agent_memory_search_vector(
         )
         seen = {item["id"] for item in output}
         missing = [item for item in keyword if item["id"] not in seen]
-        output = (missing + output)[:limit]
+        output = (output + missing)[:limit]
     return output
 
 
@@ -2200,11 +2214,12 @@ async def agent_memory_vector_candidates(
 
     from sqlalchemy import func, select
 
-    from crabagent.core.memory_embed import cosine_similarity, decode_embedding, encode_query
+    from crabagent.core.memory_embed import cosine_similarity, decode_embedding, encode_query, get_model_name
 
     query_vec = await encode_query(query)
     if query_vec is None:
         return []
+    current_model = get_model_name()
     async with async_session_factory() as db:
         stmt = (
             select(MemoryEmbedding, AgentMemory)
@@ -2219,8 +2234,13 @@ async def agent_memory_vector_candidates(
         rows = (await db.execute(stmt)).all()
     scored: list[tuple[float, AgentMemory]] = []
     for emb_row, mem in rows:
+        if emb_row.model_name and emb_row.model_name not in (current_model, "test"):
+            continue
         try:
-            sim = cosine_similarity(query_vec, decode_embedding(base64.b64decode(emb_row.embedding)))
+            vec = decode_embedding(base64.b64decode(emb_row.embedding))
+            if len(vec) != len(query_vec):
+                continue
+            sim = cosine_similarity(query_vec, vec)
         except Exception:
             continue
         scored.append((sim, mem))
@@ -2237,21 +2257,32 @@ async def agent_memory_backfill_embeddings(
     batch_size: int = 64,
     max_rows: int = 2000,
 ) -> int:
-    """Generate embeddings for memories that do not have one yet.
+    """Generate embeddings for memories lacking a current-model vector.
 
-    Returns the number of embeddings written.  Safe to call repeatedly; each
-    run only processes rows lacking an embedding, so it can be invoked at
-    startup or from a maintenance command without double work.
+    Covers both rows without a ``MemoryEmbedding`` and rows embedded by an older
+    model after ``CRAB_MEMORY_EMBEDDING_MODEL`` changes. Uses batched encoding
+    when available for 5-10x faster startup backfills.
     """
-    from sqlalchemy import select
+    import base64
 
+    from sqlalchemy import or_, select
+
+    from crabagent.core import memory_embed
+
+    current_model = memory_embed.get_model_name()
+    use_batch = memory_embed.encode is memory_embed._DEFAULT_ENCODE
     total = 0
     while total < max_rows:
         async with async_session_factory() as db:
             stmt = (
                 select(AgentMemory)
                 .outerjoin(MemoryEmbedding, MemoryEmbedding.memory_id == AgentMemory.id)
-                .where(MemoryEmbedding.memory_id.is_(None))
+                .where(
+                    or_(
+                        MemoryEmbedding.memory_id.is_(None),
+                        MemoryEmbedding.model_name != current_model,
+                    )
+                )
             )
             if user_id is not None:
                 stmt = stmt.where(AgentMemory.user_id == user_id)
@@ -2259,9 +2290,38 @@ async def agent_memory_backfill_embeddings(
             pending = [(row.id, row.key, row.content) for row in rows]
         if not pending:
             break
-        for memory_id, key, content in pending:
-            await agent_memory_ensure_embedding(memory_id, key, content)
-            total += 1
+        if use_batch:
+            texts = [f"{key}: {content}" for _, key, content in pending]
+            blobs = await memory_embed.encode_batch(texts)
+            if blobs is None:
+                break
+            async with async_session_factory() as db:
+                for (memory_id, key, content), blob in zip(pending, blobs, strict=False):
+                    current = await db.get(AgentMemory, memory_id)
+                    if current is None or current.key != key or current.content != content:
+                        continue
+                    b64_str = base64.b64encode(blob).decode("ascii")
+                    existing = (
+                        await db.execute(select(MemoryEmbedding).where(MemoryEmbedding.memory_id == memory_id))
+                    ).scalar_one_or_none()
+                    if existing:
+                        existing.embedding = b64_str
+                        existing.model_name = current_model
+                        existing.updated_at = utcnow()
+                    else:
+                        db.add(
+                            MemoryEmbedding(
+                                memory_id=memory_id,
+                                embedding=b64_str,
+                                model_name=current_model,
+                            )
+                        )
+                    total += 1
+                await db.commit()
+        else:
+            for memory_id, key, content in pending:
+                await agent_memory_ensure_embedding(memory_id, key, content)
+                total += 1
         if len(pending) < batch_size:
             break
     return total
@@ -2272,8 +2332,9 @@ async def agent_memory_ensure_embedding(memory_id: int, key: str, content: str) 
 
     Called after ``agent_memory_upsert`` to keep the embedding table in sync.
     """
-    from crabagent.core.memory_embed import encode
+    from crabagent.core.memory_embed import encode, get_model_name
 
+    current_model = get_model_name()
     text = f"{key}: {content}"
     blob = await encode(text)
     if blob is None:
@@ -2293,13 +2354,14 @@ async def agent_memory_ensure_embedding(memory_id: int, key: str, content: str) 
         existing = result.scalar_one_or_none()
         if existing:
             existing.embedding = b64_str
+            existing.model_name = current_model
             existing.updated_at = utcnow()
         else:
             db.add(
                 MemoryEmbedding(
                     memory_id=memory_id,
                     embedding=b64_str,
-                    model_name="paraphrase-multilingual-MiniLM-L12-v2",
+                    model_name=current_model,
                 )
             )
         await db.commit()
@@ -2417,8 +2479,13 @@ async def agent_memory_replace(
         await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == row.id))
         row.content = row.content.replace(old_text, new_text, 1)
         row.updated_at = utcnow()
+        updated_id, updated_key, updated_content = row.id, row.key, row.content
         await db.commit()
-        return True
+    try:
+        await agent_memory_ensure_embedding(updated_id, updated_key, updated_content)
+    except Exception:
+        pass
+    return True
 
 
 async def task_record_create(

@@ -509,6 +509,70 @@ class TestSpawnSubAgent:
         assert len(all_subs) == 1
         assert next(iter(all_subs.values()))["status"] == "error"
 
+    @pytest.mark.asyncio
+    async def test_spawn_sub_agent_failure_persists_lesson_with_workspace_scope(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        agents_module._running_sub_agents.clear()
+        agent_def = {
+            "name": "coder",
+            "display_name": "Code Expert",
+            "role": "Write code",
+            "goal": "Clean code",
+            "backstory": "",
+            "model": "gpt-4o",
+            "allow_delegation": False,
+            "tool_permissions": {},
+        }
+        persisted = []
+        reflected = []
+
+        async def fake_reflect(**kwargs):
+            reflected.append(kwargs)
+            return {
+                "category": "failed_approach",
+                "key": "lesson:coder:check-db-lock",
+                "content": "Check SQLite lock contention before retrying migrations.",
+                "importance": 0.85,
+                "source": "llm",
+                "task_category": "code",
+                "memory_type": "agent_lesson",
+            }
+
+        async def fake_persist(**kwargs):
+            persisted.append(kwargs)
+            return True
+
+        monkeypatch.setattr(agents_module, "get_agent", _async_return(agent_def))
+        monkeypatch.setattr(agents_module, "_classify_task", lambda task: "code")
+        monkeypatch.setattr(agents_module, "inject_agent_lessons", _async_return("prompt"))
+        monkeypatch.setattr(agents_module, "_load_shared_context", _async_return(""))
+        monkeypatch.setattr("crabagent.core.database.task_record_create", _async_return(None))
+        monkeypatch.setattr(
+            "crabagent.core.database.agent_memory_get_by_agent",
+            _async_return([{"key": "lesson:coder:old", "content": "existing"}]),
+        )
+        monkeypatch.setattr(agents_module, "_llm_reflect_lesson", fake_reflect)
+        monkeypatch.setattr(agents_module, "_persist_lesson", fake_persist)
+
+        async def failing_run_agent(context, query):
+            raise RuntimeError("db locked")
+
+        monkeypatch.setattr("crabagent.core.agent.loop.run_agent", failing_run_agent)
+
+        parent = AgentContext(workspace=tmp_path, model="gpt-4o")
+        parent.metadata["session_id"] = "sess-2"
+        parent.metadata["user_id"] = 1
+
+        await agents_module.spawn_sub_agent("coder", "run migration", parent)
+
+        assert len(reflected) == 1
+        assert reflected[0]["existing_lessons"] == [{"key": "lesson:coder:old", "content": "existing"}]
+        assert len(persisted) == 1
+        assert persisted[0]["workspace_path"] == str(tmp_path)
+        assert persisted[0]["agent_name"] == "coder"
+        assert persisted[0]["lesson"]["key"] == "lesson:coder:check-db-lock"
+
 
 def _async_return(value):
     async def inner(*args, **kwargs):

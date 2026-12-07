@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from crabagent.core.agent.reflect import (
@@ -54,7 +55,9 @@ class ReflectMiddleware:
         if not user_id:
             return
 
-        if not _has_signal(context):
+        lesson_signal = _has_signal(context)
+        pref_signal = lesson_signal or _has_preference_signal(context.messages)
+        if not pref_signal:
             logger.debug("ReflectMiddleware skipped: no signal detected (iter=%d)", context.iteration)
             return
 
@@ -87,25 +90,26 @@ class ReflectMiddleware:
             stats["elapsed"] = float(elapsed_cached)
 
         # 1. Rule-based lesson (synchronous — no LLM call, near-free)
-        rule_lesson = rule_extract_lesson(
-            agent_name=agent_name,
-            iterations=context.iteration,
-            max_iterations=context.max_iterations,
-            task=task,
-            result=last_assistant_text,
-            task_category=task_category,
-        )
-        if rule_lesson:
-            try:
-                await persist_lesson(
-                    user_id=user_id,
-                    agent_name=agent_name,
-                    lesson=rule_lesson,
-                    source_session=session_id,
-                    workspace_path=workspace_path,
-                )
-            except Exception:
-                logger.debug("Failed to persist rule lesson", exc_info=True)
+        if lesson_signal:
+            rule_lesson = rule_extract_lesson(
+                agent_name=agent_name,
+                iterations=context.iteration,
+                max_iterations=context.max_iterations,
+                task=task,
+                result=last_assistant_text,
+                task_category=task_category,
+            )
+            if rule_lesson:
+                try:
+                    await persist_lesson(
+                        user_id=user_id,
+                        agent_name=agent_name,
+                        lesson=rule_lesson,
+                        source_session=session_id,
+                        workspace_path=workspace_path,
+                    )
+                except Exception:
+                    logger.debug("Failed to persist rule lesson", exc_info=True)
 
         # 2+3. LLM lesson + user preferences → fire-and-forget in background
         conversation_text = _format_for_preference_extraction(context.messages)
@@ -123,6 +127,8 @@ class ReflectMiddleware:
                 conversation_text=conversation_text,
                 workspace_path=workspace_path,
                 user_turns=_user_turn_texts(context.messages),
+                extract_lesson=lesson_signal,
+                extract_prefs=pref_signal,
             )
         )
 
@@ -140,6 +146,9 @@ class ReflectMiddleware:
         conversation_text: str,
         workspace_path: str,
         user_turns: list[str] | None = None,
+        *,
+        extract_lesson: bool = True,
+        extract_prefs: bool = True,
     ):
         """Background task: LLM lesson + preference extraction run concurrently."""
 
@@ -154,6 +163,7 @@ class ReflectMiddleware:
                         user_id,
                         agent_name,
                         limit=30,
+                        workspace_path=workspace_path,
                     )
                 except Exception:
                     pass
@@ -181,20 +191,11 @@ class ReflectMiddleware:
 
         async def _extract_prefs():
             try:
-                # Load existing preferences to avoid duplicates
-                existing = []
-                try:
-                    from crabagent.core.database import agent_memory_list_all
-                    existing = await agent_memory_list_all(user_id, memory_type="user_preference")
-                except Exception:
-                    pass
-
                 prefs = await llm_extract_user_preferences(
                     conversation_text=conversation_text,
                     model=model,
                     provider_name=provider_name,
                     max_prefs=3,
-                    existing_preferences=existing,
                     user_turns=user_turns,
                 )
                 if prefs:
@@ -215,7 +216,13 @@ class ReflectMiddleware:
             except Exception:
                 logger.debug("Background preference extraction failed", exc_info=True)
 
-        await asyncio.gather(_extract_lesson(), _extract_prefs())
+        tasks = []
+        if extract_lesson:
+            tasks.append(_extract_lesson())
+        if extract_prefs:
+            tasks.append(_extract_prefs())
+        if tasks:
+            await asyncio.gather(*tasks)
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +321,32 @@ def _count_tool_calls_by_type(messages: list[dict], tool_set: frozenset) -> int:
     return count
 
 
+_PREFERENCE_SIGNAL_RE = re.compile(
+    r"(以后|今后|永远|总是|每次都|不要再|别再|请始终|一律|记住|默认用|偏好|习惯用|喜欢用|讨厌|别用|不要用"
+    r"|简洁一点|简洁点|简短一点|简短点|别写太长|不要太长|直接给结论"
+    r"|from\s+now\s+on|going\s+forward|please\s+remember|don['’]t\s+use|do\s+not\s+use"
+    r"|stop\s+using|\b(always|never|prefer)\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_preference_signal(messages: list[dict]) -> bool:
+    """Detect explicit user preference/rule cues in chat-only turns.
+
+    Lightweight regex pre-filter so plain Q&A turns where the user states a
+    standing rule ("以后回复简洁点") can still trigger preference extraction
+    without running technical lesson reflection. Persistence remains gated by
+    ``preference_schema.validate`` (verbatim user quote + closed vocabulary).
+    """
+    user_texts = _user_turn_texts(messages[-10:])
+    if not user_texts:
+        return False
+    combined = "\n".join(user_texts)
+    if len(combined.encode("utf-8")) < 12:
+        return False
+    return bool(_PREFERENCE_SIGNAL_RE.search(combined))
+
+
 def _has_signal(context) -> bool:
     """Signal-based gate — returns ``True`` if the conversation shows
     enough substance to warrant reflection.
@@ -386,4 +419,4 @@ def _format_for_preference_extraction(messages: list[dict]) -> str:
     return text
 
 
-__all__ = ["ReflectMiddleware", "_has_signal", "_count_tool_calls_by_type"]
+__all__ = ["ReflectMiddleware", "_has_signal", "_has_preference_signal", "_count_tool_calls_by_type"]

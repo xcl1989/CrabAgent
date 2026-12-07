@@ -50,9 +50,16 @@ const TAB_KEYS: Record<MemoryTab, string> = {
 
 const TAB_TYPES: Record<MemoryTab, string> = {
   project: "",
+  agent_lesson: "agent_lesson,lesson",
+  user_preference: "user_preference,user_profile",
+  review: "",
+};
+
+const CREATE_TYPES: Record<MemoryTab, string> = {
+  project: "team",
   agent_lesson: "agent_lesson",
   user_preference: "user_preference",
-  review: "",
+  review: "team",
 };
 
 function formatDate(iso: string): string {
@@ -277,7 +284,7 @@ export default function MemoryPage() {
     }
     try {
       await createMemory({
-        memory_type: TAB_TYPES[tab] || "team",
+        memory_type: CREATE_TYPES[tab] || "team",
         agent_name: tab === "user_preference" ? "" : agentFilter || "default",
         category: createForm.category || "general",
         key: createForm.key,

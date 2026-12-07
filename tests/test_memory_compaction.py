@@ -115,3 +115,55 @@ async def test_failed_archive_preserves_active_records(tmp_path, monkeypatch):
     async with sessions() as session:
         assert (await session.execute(select(func.count()).select_from(database.AgentMemory))).scalar_one() == 3
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_upsert_schedules_compaction_in_background_and_deduplicates(tmp_path, monkeypatch):
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from crabagent.core import memory_compaction as mc
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'bg.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(database.AgentMemory.__table__.create)
+        await conn.run_sync(database.MemoryEmbedding.__table__.create)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "async_session_factory", sessions)
+    monkeypatch.setattr(mc, "DEFAULT_HIGH_WATER", 2)
+
+    async def no_embed(*args):
+        pass
+
+    monkeypatch.setattr(database, "agent_memory_ensure_embedding", no_embed)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def slow_compact(user_id, *, high_water=600, target=300, protected_id=None):
+        calls.append((user_id, protected_id))
+        started.set()
+        await release.wait()
+        return 0
+
+    monkeypatch.setattr(mc, "compact_memories", slow_compact)
+
+    # First insert is below high_water=2 -> no background task scheduled.
+    await database.agent_memory_upsert(1, "team", "", "test", "k1", "v1")
+    assert 1 not in mc._compaction_tasks
+
+    # Second & third inserts hit high_water -> upsert returns immediately while compaction waits.
+    await database.agent_memory_upsert(1, "team", "", "test", "k2", "v2")
+    task = mc._compaction_tasks.get(1)
+    assert task is not None
+    await started.wait()
+    await database.agent_memory_upsert(1, "team", "", "test", "k3", "v3")
+    assert mc._compaction_tasks.get(1) is task
+
+    release.set()
+    await task
+    assert len(calls) == 1
+    assert 1 not in mc._compaction_tasks
+    await engine.dispose()

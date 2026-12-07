@@ -7,6 +7,9 @@ import json
 import logging
 import math
 import re
+from collections import OrderedDict
+from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from heapq import nsmallest
 
@@ -84,9 +87,12 @@ _SINGLE_WORD_MIN_SHARE = 0.3
 # coverage before it may be recalled into the current one. Cross-project
 # leakage ("大屏" pulling in a wolfkill speech note) is worse than a miss.
 _CROSS_WORKSPACE_MIN_COVERAGE = 0.5
+# Extra cosine-similarity margin required before a cross-workspace memory can
+# enter through the vector channel.
+_CROSS_WORKSPACE_VECTOR_MARGIN = 0.15
 
 
-def _bigram_df(documents: list[set[str]]) -> dict[str, int]:
+def _bigram_df(documents: Sequence[AbstractSet[str]]) -> dict[str, int]:
     """Return ``{bigram: number of documents containing it}``."""
     df: dict[str, int] = {}
     for terms in documents:
@@ -150,6 +156,7 @@ def _candidate_rank(
     query_terms: set[str] | None = None,
     corpus_size_hint: int = 0,
     workspace_hint: str = "",
+    doc_terms: AbstractSet[str] | None = None,
 ):
     """Rank *source* against *query*.
 
@@ -162,7 +169,8 @@ def _candidate_rank(
     """
     key = (source.key or "").casefold()
     exact = len(key) >= 3 and bool(re.search(r"(?<![a-z0-9_])" + re.escape(key) + r"(?![a-z0-9_])", query))
-    overlap = terms & _terms(f"{key} {source.content or ''}"[:4096]) if terms else set()
+    source_terms = doc_terms if doc_terms is not None else _terms(f"{key} {source.content or ''}"[:4096])
+    overlap = terms & source_terms if terms else set()
     counts = corpus or {}
     topical = {t for t in overlap if not _is_generic(t, counts.get(t), corpus_size_hint)}
     # A query that has fewer than two content words carries almost no signal:
@@ -283,6 +291,32 @@ def _terms(value: str) -> set[str]:
     return terms
 
 
+_TERMS_CACHE_MAX = 4096
+_TERMS_CACHE: OrderedDict[tuple[str, int], frozenset[str]] = OrderedDict()
+
+
+def _source_terms(source) -> frozenset[str]:
+    """Tokenise *source* once per ``(memory_uid, content_revision)``.
+
+    ``content_revision`` is bumped by SQLite trigger whenever ``key`` or
+    ``content`` changes, so cached token sets never go stale.
+    """
+    uid = getattr(source, "memory_uid", None)
+    rev = getattr(source, "content_revision", None)
+    if uid and isinstance(rev, int):
+        cache_key = (uid, rev)
+        cached = _TERMS_CACHE.get(cache_key)
+        if cached is not None:
+            _TERMS_CACHE.move_to_end(cache_key)
+            return cached
+        tokens = frozenset(_terms(f"{source.key or ''} {source.content or ''}"[:4096]))
+        _TERMS_CACHE[cache_key] = tokens
+        if len(_TERMS_CACHE) > _TERMS_CACHE_MAX:
+            _TERMS_CACHE.popitem(last=False)
+        return tokens
+    return frozenset(_terms(f"{source.key or ''} {source.content or ''}"[:4096]))
+
+
 def _encoded(data: dict) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c").replace(">", r"\u003e")
 
@@ -346,13 +380,13 @@ class SessionMemory:
         stmt = select(Source).where(*self._visible(agent), Source.memory_uid.is_not(None))
         candidates = await db.stream_scalars(stmt.execution_options(yield_per=64))
         pool: dict[str, Source] = {}
-        term_sets: dict[str, set[str]] = {}
+        term_sets: dict[str, frozenset[str]] = {}
         try:
             async for source in candidates:
                 if not source.memory_uid:
                     continue
                 pool[source.memory_uid] = source
-                term_sets[source.memory_uid] = _terms(f"{source.key or ''} {source.content or ''}"[:4096])
+                term_sets[source.memory_uid] = _source_terms(source)
         finally:
             await candidates.close()
         # Corpus-level document frequency: bigrams present in many memories
@@ -367,7 +401,16 @@ class SessionMemory:
         for uid, source in pool.items():
             if uid in excluded:
                 continue
-            rank = _candidate_rank(source, query, terms, corpus, query_terms, len(pool), self.workspace)
+            rank = _candidate_rank(
+                source,
+                query,
+                terms,
+                corpus,
+                query_terms,
+                len(pool),
+                self.workspace,
+                doc_terms=term_sets[uid],
+            )
             if rank is None:
                 continue
             ranked.append((rank, source))
@@ -377,17 +420,29 @@ class SessionMemory:
         # misses paraphrases; vector-only recall misses exact identifiers.
         scores: dict[str, float] = {}
         for i, (rank, source) in enumerate(ranked):
-            scores[source.memory_uid] = 1 / (60 + i)
-        vector = await _vector_hits(self._visible(agent), query, limit, excluded)
+            # Exact key match carries stronger weight than ordinary overlap.
+            exact_hit = not rank[0]
+            scores[source.memory_uid] = (1.5 if exact_hit else 1.0) / (60 + i)
+        # Skip the vector channel on topic-less acknowledgements ("好的",
+        # "不用。") that leave zero content terms after stop-word removal.
+        vector = await _vector_hits(self._visible(agent), query, limit, excluded) if query_terms else {}
+        base_threshold = settings.memory_vector_threshold
         for i, (uid, similarity) in enumerate(sorted(vector.items(), key=lambda kv: kv[1], reverse=True)):
             source = pool.get(uid)
-            if source is None or similarity < settings.memory_vector_threshold:
+            if source is None:
                 continue
-            scores[uid] = scores.get(uid, 0) + 1 / (60 + i)
-        fused = sorted(
-            (uid for uid in scores if uid in pool),
-            key=lambda uid: (-scores[uid], uid),
-        )
+            other_ws = bool(source.workspace_path) and bool(self.workspace) and source.workspace_path != self.workspace
+            min_sim = base_threshold + (_CROSS_WORKSPACE_VECTOR_MARGIN if other_ws else 0.0)
+            if similarity < min_sim:
+                continue
+            scores[uid] = scores.get(uid, 0.0) + (1.0 / (60 + i)) + (similarity - min_sim) * 0.005
+
+        def _final_score(uid: str) -> tuple[float, float, str]:
+            source = pool[uid]
+            local_bonus = 0.002 if (source.workspace_path and source.workspace_path == (self.workspace or "")) else 0.0
+            return (-(scores[uid] + local_bonus), -(source.importance or 0.0), uid)
+
+        fused = sorted((uid for uid in scores if uid in pool), key=_final_score)
         return [pool[uid] for uid in fused[:limit]]
 
     async def prepare(self, anchor_id: int, query: str, historical: set[int], agent: str) -> bool:
@@ -544,12 +599,30 @@ class SessionMemory:
                     and (limit is None or (snap.anchor_message_id, snap.memory_uid) in limit)
                 ]
                 blocks = {}
+                receipts: dict[int, list[dict]] = {}
                 retry.allowed = set()
-                for snap, _ in eligible:
+                for snap, source in eligible:
                     if snap.anchor_message_id in first:
                         snap.admitted = True
+                        source.access_count = (source.access_count or 0) + 1
                     retry.allowed.add((snap.anchor_message_id, snap.memory_uid))
                     blocks.setdefault(snap.anchor_message_id, []).append(snap.snapshot_payload)
+                    key = source.key
+                    try:
+                        payload_data = json.loads(snap.snapshot_payload)
+                        if isinstance(payload_data, dict) and isinstance(payload_data.get("key"), str):
+                            key = payload_data["key"]
+                    except (ValueError, TypeError):
+                        pass
+                    if isinstance(key, str) and key:
+                        receipts.setdefault(snap.anchor_message_id, []).append(
+                            {
+                                "key": key,
+                                "summary": (getattr(source, "summary", "") or "").strip(),
+                                "memory_type": source.memory_type or "",
+                            }
+                        )
+                retry.receipts = receipts
                 # Flush before enqueue: if the write fails, no snapshot is handed off.
                 await db.flush()
                 task = asyncio.create_task(send(build(blocks)))
@@ -564,6 +637,7 @@ class SessionMemory:
                 return await task
             logger.warning("Session memory admission failed; sending without snapshots", exc_info=True)
             retry.allowed = set()
+            retry.receipts = {}
             self.pending.difference_update(ids)
             return await send(build({}))
         return await task
@@ -572,3 +646,4 @@ class SessionMemory:
 @dataclass
 class Admission:
     allowed: set[tuple[int, str]] | None = None
+    receipts: dict[int, list[dict]] = field(default_factory=dict)

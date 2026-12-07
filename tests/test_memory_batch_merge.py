@@ -201,3 +201,61 @@ async def test_recall_rejects_unknown_pairs_and_bounds_batches(monkeypatch):
     monkeypatch.setattr(batch.litellm, "acompletion", invalid)
     with pytest.raises(ValueError):
         await batch._recall_without_embeddings(items, vectors, "model", {}, lambda **_: None)
+
+
+@pytest.mark.asyncio
+async def test_batch_merge_reuses_cached_embeddings(tmp_path, monkeypatch):
+    import base64
+    import struct
+
+    from crabagent.core import memory_batch_merge as batch
+    from crabagent.core import memory_embed, provider_store
+    from crabagent.core.agent import reflect
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reuse.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(database.AgentMemory.__table__.create)
+        await conn.run_sync(database.MemoryEmbedding.__table__.create)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "async_session_factory", sessions)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    model_name = memory_embed.get_model_name()
+    vec_b64 = base64.b64encode(struct.pack("ff", 1.0, 0.0)).decode()
+    async with sessions() as session:
+        m1 = database.AgentMemory(user_id=1, memory_type="team", scope="global", key="a", content="alpha")
+        m2 = database.AgentMemory(user_id=1, memory_type="team", scope="global", key="b", content="beta")
+        session.add_all([m1, m2])
+        await session.flush()
+        session.add_all(
+            [
+                database.MemoryEmbedding(memory_id=m1.id, embedding=vec_b64, model_name=model_name),
+                database.MemoryEmbedding(memory_id=m2.id, embedding=vec_b64, model_name=model_name),
+            ]
+        )
+        await session.commit()
+
+    encode_calls = []
+
+    async def fail_if_called(text):
+        encode_calls.append(text)
+        return [1.0, 0.0]
+
+    async def params(_):
+        return {"api_key": "test"}
+
+    async def provider(*_):
+        return SimpleNamespace(provider_type="openai")
+
+    async def completion(**kwargs):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"merge_pairs": []}'))])
+
+    monkeypatch.setattr(reflect, "_resolve_llm_params", params)
+    monkeypatch.setattr(provider_store, "get_default_provider", provider)
+    monkeypatch.setattr(memory_embed, "encode_query", fail_if_called)
+    monkeypatch.setattr(batch.litellm, "acompletion", completion)
+
+    result = await semantic_consolidate(1, model="openai/test")
+    assert result["status"] == "ok"
+    assert encode_calls == []
+    await engine.dispose()

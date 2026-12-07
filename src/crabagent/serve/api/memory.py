@@ -7,7 +7,14 @@ from pydantic import BaseModel
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from crabagent.core.database import AgentMemory, MemoryEmbedding, User, agent_memory_upsert, get_db
+from crabagent.core.database import (
+    AgentMemory,
+    MemoryEmbedding,
+    User,
+    agent_memory_ensure_embedding,
+    agent_memory_upsert,
+    get_db,
+)
 from crabagent.serve.deps import get_current_user
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -84,6 +91,7 @@ async def sync_memories(
     synced_ids: dict[str, int] = {}
     conflicts: list[MemorySyncConflict] = []
     touched_keys: set[str] = set()
+    to_embed: list[tuple[int, str, str]] = []
 
     for item in req.upserts:
         key = item.key.strip()
@@ -125,6 +133,7 @@ async def sync_memories(
                 await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == existing.id))
                 existing.content = content
                 existing.updated_at = datetime.utcnow()
+                to_embed.append((existing.id, existing.key, content))
             synced_ids[item.client_id] = existing.id
         else:
             row = AgentMemory(
@@ -143,6 +152,7 @@ async def sync_memories(
             db.add(row)
             await db.flush()
             synced_ids[item.client_id] = row.id
+            to_embed.append((row.id, row.key, content))
 
     if req.deleted_keys:
         for dkey in req.deleted_keys:
@@ -161,6 +171,12 @@ async def sync_memories(
                 await db.delete(r)
 
     await db.commit()
+
+    for mem_id, mem_key, mem_content in to_embed:
+        try:
+            await agent_memory_ensure_embedding(mem_id, mem_key, mem_content)
+        except Exception:
+            pass
 
     stmt = select(AgentMemory).where(
         AgentMemory.user_id == user.id,
@@ -225,7 +241,11 @@ async def list_memories(
     query = select(AgentMemory).where(AgentMemory.user_id == user.id)
 
     if memory_type:
-        query = query.where(AgentMemory.memory_type == memory_type)
+        types = [t.strip() for t in memory_type.split(",") if t.strip()]
+        if len(types) == 1:
+            query = query.where(AgentMemory.memory_type == types[0])
+        elif types:
+            query = query.where(AgentMemory.memory_type.in_(types))
     if category:
         query = query.where(AgentMemory.category == category)
     if agent_name:
@@ -370,7 +390,8 @@ async def update_memory(
     if not m:
         raise HTTPException(status_code=404, detail="Memory not found")
 
-    if content and content != m.content:
+    content_changed = bool(content and content != m.content)
+    if content_changed:
         await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == m.id))
         m.content = content
     if importance is not None:
@@ -382,7 +403,14 @@ async def update_memory(
     if recall_policy:
         m.recall_policy = recall_policy
     m.updated_at = datetime.utcnow()
+    updated_id, updated_key, updated_content = m.id, m.key, m.content
     await db.commit()
+
+    if content_changed:
+        try:
+            await agent_memory_ensure_embedding(updated_id, updated_key, updated_content)
+        except Exception:
+            pass
 
     return {"status": "updated", "key": key}
 
