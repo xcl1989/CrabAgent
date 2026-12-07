@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.3] — Memory recall quality, iOS settings rework, Antigravity quota badge (2026-12-05)
+
+### Fixed
+
+- **Antigravity model picker showed the wrong quota.** The collapsed badge took the lowest remaining percentage across *all* quota pools, so selecting a Claude or GPT model still displayed Gemini's number (82% next to "Claude Opus 5.5" while the Claude+GPT pool sat at 100%). The badge now reads the pool the selected model draws from (`Gemini Models` vs `Claude and GPT models`, matched by model family), its tooltip names the pool and the window (weekly / five-hour) with the reset time, and every row in the dropdown shows that model's own pool minimum so the pressure is visible before switching. Covered by `AcpModelPicker.test.tsx`.
+- **Pairing codes advertised nothing without Tailscale.** A phone on the same Wi-Fi could not pair unless a Tailscale address had been configured first. The pairing code and the redeem response now append the Mac's live LAN address (`http://<lan-ip>:<port>`) as a fallback server URL; the iOS client probes every candidate with `/health` in parallel and fails over automatically when the network changes. `tests/test_mobile_link.py` pins the LAN probe so it no longer depends on the host's network.
+- Memory recall no longer mixes embeddings from different models: rows embedded by a previous `CRAB_MEMORY_EMBEDDING_MODEL` are ignored by the vector channel and re-embedded by the startup backfill, and vectors of a different dimension are skipped instead of producing a bogus similarity.
+- Cross-workspace memories need a higher cosine margin before they can enter through the vector channel, and topic-less acknowledgements ("好的", "不用。") skip the vector channel entirely. Keyword-only matches fill the remaining slots after high-similarity vector hits rather than displacing them.
+- The memory page creates `agent_lesson` / `user_preference` rows with the right memory type per tab instead of always writing `team`, and the receipts strip accepts both the rich `{key, summary, memory_type}` shape and legacy bare keys.
+
+### Changed
+
+- **Embedding model switched to `BAAI/bge-small-zh-v1.5`** (512-dim, ~95 MB; previously `paraphrase-multilingual-MiniLM-L12-v2`, 384-dim). Chinese retrieval is noticeably better; `memory_vector_threshold` is recalibrated to 0.58 because bge cosine scores sit ~0.12 higher. Configurable via `CRAB_MEMORY_EMBEDDING_MODEL`. The model loads offline-first, falls back to `hf-mirror.com` when the default Hugging Face endpoint fails and `HF_ENDPOINT` is not set, and **never blocks a chat turn**: hot paths return `None` (keyword recall) while a single background task downloads the model, with a cooldown on repeated failures instead of locking the process out.
+- Memory compaction runs in the background once the user reaches the high-water mark, so multi-round semantic consolidation no longer stalls the turn that saved the memory.
+- Automatically extracted preferences are merged conservatively: a similarity floor (0.72) *and* an explicit model decision are both required, and the merge fails closed.
+
+### Added
+
+- **iOS: redesigned Settings** (`ios/`, source only — not part of the pip package). One screen with the live connection status up top (Mac online / connecting / paired), provider and desktop link entries, and secondary preferences tucked into subpages: sharing ("open the app after sharing"), the assistant name with the Siri shortcut guide, and per-kind suggestion toggles (event / follow-up / memory inbox) with a debug status. The four former inline sections (`AssistantNameSection`, `ShareSettingsSection`, `SuggestionSettingsSection`, `ShortcutGuide`) are folded into `SettingsView.swift`.
+- **iOS: skills panel and `skill` / `create_skill` tools.** A `SkillStore` reads and writes standard `SKILL.md` files (YAML frontmatter + Markdown, compatible with the desktop `core/agent/skill/loader.py`). The read-only `skill` tool lists the available skills and loads one on demand (no approval); `create_skill` saves or updates a skill and requires user approval.
+- **iOS: local-network pairing.** `NSLocalNetworkUsageDescription` and `NSAllowsLocalNetworking` are declared so the app can reach a Mac on the same Wi-Fi; `DesktopLink` stores every known address (Tailscale HTTPS + LAN HTTP) and switches to whichever answers `/health`.
+
+---
+
 ## [0.20.2] — iOS companion upgrade, Antigravity stream clean-up (2026-12-05)
 
 ### Fixed

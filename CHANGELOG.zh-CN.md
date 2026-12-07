@@ -8,6 +8,30 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.3] — 记忆召回质量，iOS 设置页重组，Antigravity 额度徽章（2026-12-05）
+
+### 修复
+
+- **Antigravity 模型选择器显示错了额度。** 折叠态的徽章取的是**所有**额度池里最低的剩余百分比，所以选中 Claude 或 GPT 模型时仍显示 Gemini 的数字（「Claude Opus 5.5」旁边是 82%，而 Claude+GPT 池其实还有 100%）。徽章现在只看所选模型所属的池（`Gemini Models` 与 `Claude and GPT models`，按模型族匹配），tooltip 标明池名和窗口（本周 / 5 小时）及重置时间；下拉里每一行也显示该模型自己那个池的最低值，切换前就能看到压力。由 `AcpModelPicker.test.tsx` 覆盖。
+- **没配 Tailscale 时配对码什么都不广播。** 同一 Wi-Fi 下的手机以前必须先配好 Tailscale 地址才能配对。现在配对码和兑换响应都会把 Mac 当前的局域网地址（`http://<lan-ip>:<port>`）作为回退服务器 URL 追加进去；iOS 端对每个候选并行 `/health` 探测，网络切换时自动故障转移。`tests/test_mobile_link.py` 固定了 LAN 探测结果，不再依赖运行机器的网络。
+- 记忆召回不再混用不同模型的 embedding：由旧 `CRAB_MEMORY_EMBEDDING_MODEL` 生成的向量会被向量通道忽略、并由启动回填重新编码；维度不一致的向量直接跳过，不再产生虚假的相似度。
+- 跨工作区的记忆需要更高的 cosine 余量才能从向量通道进入；没有主题的应答（「好的」「不用。」）整体跳过向量通道。仅关键词命中的记忆在高相似度向量命中之后填充剩余槽位，而不是把它们挤掉。
+- 记忆页按所在 tab 创建 `agent_lesson` / `user_preference` 行，不再一律写成 `team`；引用条同时接受富对象 `{key, summary, memory_type}` 和旧的裸 key。
+
+### 变更
+
+- **embedding 模型切换为 `BAAI/bge-small-zh-v1.5`**（512 维，约 95 MB；之前是 `paraphrase-multilingual-MiniLM-L12-v2`，384 维）。中文召回明显更好；由于 bge 的 cosine 分数高出约 0.12，`memory_vector_threshold` 重新校准为 0.58。可通过 `CRAB_MEMORY_EMBEDDING_MODEL` 配置。模型优先离线加载，默认 Hugging Face 端点失败且未显式设置 `HF_ENDPOINT` 时自动回退 `hf-mirror.com`，并且**绝不阻塞聊天轮次**：热路径直接返回 `None`（走关键词召回），由单个后台任务下载模型，失败后按冷却时间重试而不是把整个进程锁死。
+- 记忆压缩改为到达高水位后后台执行，多轮语义归并不再卡住保存那条记忆的轮次。
+- 自动提取的偏好采用保守合并：相似度下限（0.72）和模型的明确判断**两者都要满足**，任何异常都按不合并处理。
+
+### 新增
+
+- **iOS：设置页重做**（`ios/`，仅源码——不在 pip 包里）。一屏搞定：顶部是实时连接状态（Mac 在线 / 连接中 / 已配对），模型与手机联动入口，次级偏好收进子页：分享（「分享后自动打开」）、助理名字 + Siri 快捷指令指南、按类别开关的建议提醒（日程 / 跟进 / 记忆收件箱）及调试状态。原来四个内联分区（`AssistantNameSection`、`ShareSettingsSection`、`SuggestionSettingsSection`、`ShortcutGuide`）并入 `SettingsView.swift`。
+- **iOS：技能面板与 `skill` / `create_skill` 工具。** `SkillStore` 读写标准 `SKILL.md`（YAML frontmatter + Markdown，与桌面端 `core/agent/skill/loader.py` 兼容）。只读的 `skill` 工具列出可用技能并按需加载（无需审批）；`create_skill` 新建或更新技能，需要用户确认。
+- **iOS：局域网配对。** 声明 `NSLocalNetworkUsageDescription` 和 `NSAllowsLocalNetworking`，App 可以访问同一 Wi-Fi 下的 Mac；`DesktopLink` 记录所有已知地址（Tailscale HTTPS + 局域网 HTTP），自动切到当前能响应 `/health` 的那个。
+
+---
+
 ## [0.20.2] — iOS 端升级，Antigravity 流式输出清理（2026-12-05）
 
 ### 修复
