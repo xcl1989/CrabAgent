@@ -72,9 +72,10 @@ crabagent --build-desktop
 - **对话**渲染 Markdown（标题、列表、表格、可复制代码块），支持图片附件（缩放、剥离位置信息），并在本地维护上下文预算 + 滚动摘要，长对话不会因上下文长度失败。
 - **笔记、简报、搜索**：笔记管理；早报把今天的日程、待办和最近笔记整理成几条可执行建议；周报；混合网页搜索——优先用已配对桌面的 SearXNG，不可用时回退到设备端搜索；Spotlight 索引笔记和已归档摘要（绝不索引原始聊天或记忆）。
 - **助手**是需要自然语言时的入口。起点按钮只填草稿。模型只能读取你在当前会话导入的文档，创建成果或提醒前会弹出对话框展示将要写入的内容，经你确认后才执行。
+- **技能在本机运行。** 从 Mac 同步的技能是完整包（`SKILL.md`、`scripts/`、`references/`）。技能说明要求执行 `python3 scripts/xxx.py` 时，`run_skill_script` 在 iPhone 上运行它，不需要 Mac 在线（运行前需确认）。依赖桌面命令或未打包的原生库的技能仍需转交给电脑。
 - 关于你的**记忆**存在设备上，先进入待确认收件箱，只有你确认后才会发给模型。配对桌面后，已确认的记忆双向同步（`POST /api/memory/sync`，冲突交给你决定）。
 
-在 `ios/Packages/CrabAgentCore` 里运行 `swift test`，用 `xcodebuild -project ios/App/CrabAgent.xcodeproj -scheme CrabAgent -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build` 构建。`scripts/build_ios_archive.sh` 依次跑 Provider 目录契约检查、包测试、`xcodegen` 和用于 TestFlight 的 Release 归档。
+在 `ios/Packages/CrabAgentCore` 里运行 `swift test`，用 `xcodebuild -project ios/App/CrabAgent.xcodeproj -scheme CrabAgent -destination 'platform=iOS Simulator,name=<模拟器名>' build` 构建。脚本运行时不在版本库里：先运行 `ios/scripts/prepare_python.sh` 下载 CPython、依赖并交叉编译 `pydantic-core`（需要 Rust 和 `uv`），再执行 `xcodegen generate`。没准备运行时也能构建，只是不提供 `run_skill_script`。`scripts/build_ios_archive.sh` 依次跑 Provider 目录契约检查、包测试、`xcodegen` 和用于 TestFlight 的 Release 归档。
 
 ## AI 团队、目标与记忆
 

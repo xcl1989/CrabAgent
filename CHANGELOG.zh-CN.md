@@ -8,6 +8,29 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.4] — iOS 本机运行技能脚本，Antigravity 用量统计修正（2026-12-07）
+
+### 新增
+
+- **iOS：在本机运行技能自带的 Python 脚本，不需要 Mac 在线。** iPhone 里内嵌了 CPython 3.13，技能说明要求执行 `python3 scripts/xxx.py` 时，由新工具 `run_skill_script` 在设备上运行并返回输出（需用户确认）。模型只能从磁盘上发现的入口里选，不能自己拼路径或 shell 命令；参数按数组原样传给 `sys.argv`。脚本按超时中断并恢复解释器，同一个进程里串行执行。
+  - 首次用 `data-analytics` 验证：模拟器里用未改动的脚本连上业务接口，列出 10 个数据模型、查出月度回款并用原版计算器算出环比，返回的行与 Mac 上运行同一脚本一致。
+  - `pydantic-core` 在 PyPI 上没有 iOS 轮子，`ios/scripts/prepare_python.sh` 用 `maturin` 交叉编译，并把它和 21 个纯 Python 依赖一起打包。`mcp` 锁定在 `1.9.4`：更新的版本会严格校验工具 schema，而业务服务端返回的 `required` 是数组，会被直接拒收。
+  - 构建由 `project.yml` 的「Process Python libraries」阶段完成（BeeWare 的 `utils.sh`）：把标准库复制进包、把原生扩展改写成 framework。该阶段在 Xcode 复制资源之前运行，所以依赖由脚本自己复制。没准备运行时的构建照常可用，只是不提供这个工具。
+- **技能包同步。** Mac 新增 `GET /api/settings/skills/{name}/bundle`，把技能目录打成未压缩的 tar。iPhone 同步技能时会下载完整包，`SKILL.md`、`scripts/`、`references/` 和技能自己的配置都在。**注意：技能目录里的 `api_config.json` 和 `.env` 会随包传到已配对的手机**——这是有意为之，否则 Mac 关机后技能无法使用。该接口需要登录，只在用户自己的设备之间传输；日志、缓存和版本库文件不会导出。包里没有 `api_config.json` 时，手机上已有的那份会保留。
+
+### 修复
+
+- **Antigravity 对话的「已用上下文」显示的是累计调用量。** 一轮里每一步的 token 都被加在一起，二十步的对话能到几百万，而模型窗口其实远没有这么满。现在取 `usage_update` 报告的实际上下文占用（`used / size`），只在整轮没有用量更新时才回退到累计值。`AGENT_START` 事件带上本轮实际生效的模型名，运行记录也保存它。
+- **Antigravity 的多步对话被算成一次调用。** 用量页的调用次数和单次平均现在按真实的内部步数统计（`token_usage.call_count`），而不是把二十步的一轮记成 1 次。普通对话循环的值仍为 1。
+- **聊天统计条在一轮结束时会慢半拍。** token 用量现在在 `AGENT_END` 之前落库，前端收到事件时行已经在了。
+
+### 变更
+
+- **iOS：一轮回复里的思考、过程说明和工具调用按时间顺序显示。** 多步任务以前只留最后一段思考，中间的推理和工具调用会被覆盖。现在每一步都进时间线，可以展开查看。
+- **iOS：桌面连接自动切换地址。** Tailscale 地址连不上或超时的时候，`DesktopLink` 的 GET 请求会改用另一个已保存的地址（比如局域网）。老版本桌面没有 `/bundle` 接口时会返回前端页面（200 加 HTML），现在会被识别成错误，而不是当成一个损坏的技能包。
+
+---
+
 ## [0.20.3] — 记忆召回质量，iOS 设置页重组，Antigravity 额度徽章（2026-12-05）
 
 ### 修复

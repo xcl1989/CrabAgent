@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.4] — On-device skill scripts on iOS, Antigravity usage accounting fix (2026-12-07)
+
+### Added
+
+- **iOS: run a skill's own Python scripts on the device, with no Mac online.** The iPhone app embeds CPython 3.13. When a skill says to run `python3 scripts/xxx.py`, the new `run_skill_script` tool runs it on the device and returns the output (user approval required). The model picks from entry points discovered on disk; it cannot supply a path or a shell command. Arguments are passed straight to `sys.argv` as an array. A script that exceeds its timeout is interrupted and the interpreter recovers; runs are serialised within the process.
+  - First verified with `data-analytics`: unmodified scripts in the simulator reached the business API, listed 10 data models, pulled monthly collections and computed month-over-month growth with the original calculator, returning the same rows as the same scripts on macOS.
+  - `pydantic-core` has no iOS wheels on PyPI, so `ios/scripts/prepare_python.sh` cross-compiles it with `maturin` and packages it with 21 pure-Python dependencies. `mcp` is pinned to `1.9.4`: newer releases validate tool schemas strictly and reject this server's response, where `required` is an array.
+  - Packaging is done by the "Process Python libraries" build phase in `project.yml` (BeeWare's `utils.sh`): it copies the stdlib into the bundle and repacks native extensions as frameworks. The phase runs before Xcode copies resources, so it copies the dependencies itself. Builds without the prepared runtime keep working and simply do not offer the tool.
+- **Skill bundle sync.** The Mac gains `GET /api/settings/skills/{name}/bundle`, which packs a skill directory as an uncompressed tar. The iPhone downloads the full package when syncing skills, including `SKILL.md`, `scripts/`, `references/` and the skill's own config. **Note: `api_config.json` and `.env` inside the skill directory are exported to the paired phone** — this is deliberate, because otherwise skills could not work while the Mac is off. The endpoint requires login and only moves data between the user's own devices; logs, caches and version-control files are never exported. If a bundle carries no `api_config.json`, the copy already on the phone is kept.
+
+### Fixed
+
+- **Antigravity conversations showed cumulative call volume as "context used".** Every step's tokens were summed, so a twenty-step turn reached millions while the model's window was far from full. The value now comes from the actual context occupancy reported by `usage_update` (`used / size`), falling back to the cumulative figure only when a turn emitted no usage updates. `AGENT_START` carries the model actually in effect for the turn, and the run record stores it.
+- **A multi-step Antigravity turn counted as one call.** Call counts and per-call averages on the usage page now reflect real internal steps (`token_usage.call_count`) instead of recording a twenty-step turn as 1. The normal chat loop still reports 1.
+- **The chat stats bar lagged one step behind at the end of a turn.** Token usage is now written to the database before `AGENT_END`, so the row is there when the frontend receives the event.
+
+### Changed
+
+- **iOS: reasoning, intermediate remarks and tool calls within one reply are shown in chronological order.** A multi-step task used to keep only the last reasoning block and overwrite the rest. Every step now lands in a tappable timeline.
+- **iOS: the desktop link fails over between addresses.** When the Tailscale address is unreachable or times out, `DesktopLink` GET requests retry against another saved address (for example the LAN one). An older desktop without `/bundle` answers with the frontend page (200 plus HTML); that is now reported as an error instead of being treated as a corrupt skill bundle.
+
+---
+
 ## [0.20.3] — Memory recall quality, iOS settings rework, Antigravity quota badge (2026-12-05)
 
 ### Fixed
