@@ -45,6 +45,7 @@ struct ApprovalSheet: ViewModifier {
         case "create_reminder": return "添加到提醒事项？"
         case "create_todo": return "添加这条待办？"
         case "complete_todo": return "标记这条待办已完成？"
+        case "create_skill": return "保存这个技能？"
         default: return "保存这份成果？"
         }
     }
@@ -54,6 +55,7 @@ struct ApprovalSheet: ViewModifier {
         case "create_reminder": return "添加提醒"
         case "create_todo": return "添加待办"
         case "complete_todo": return "标记完成"
+        case "create_skill": return "保存技能"
         default: return "保存成果"
         }
     }
@@ -63,6 +65,7 @@ struct ApprovalSheet: ViewModifier {
         case "create_reminder": return "不添加"
         case "create_todo": return "不添加"
         case "complete_todo": return "取消"
+        case "create_skill": return "不保存"
         default: return "不保存"
         }
     }

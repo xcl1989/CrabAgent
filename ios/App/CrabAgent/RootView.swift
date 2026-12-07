@@ -10,7 +10,6 @@ struct RootView: View {
     @Environment(SystemSchedule.self) private var schedule
     @Environment(SuggestionCenter.self) private var suggestions
     @Environment(BriefingStore.self) private var briefings
-    @Environment(AssistantIdentity.self) private var identity
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab: Tab = .today
     @State private var bootstrapped = false
@@ -52,7 +51,7 @@ struct RootView: View {
                 .tabItem { Label("助手", systemImage: "bubble.left.and.bubble.right") }.tag(Tab.chat)
             personalView
                 .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(Tab.personal)
-            settingsView
+            SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
         }
         .tint(.teal)
@@ -377,43 +376,6 @@ struct RootView: View {
                     case .notes(let id): NotesPanelView(initialNoteID: id)
                     }
                 }
-        }
-    }
-
-    private var settingsView: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("日历显示", selection: Binding(get: { schedule.mode }, set: { choice in
-                        schedule.setMode(choice)
-                        if choice != .off && schedule.state == .unconnected {
-                            _Concurrency.Task { await schedule.connectCalendar() }
-                        }
-                    })) {
-                        ForEach(SystemSchedule.Mode.allCases) { Text($0.title).tag($0) }
-                    }
-                    if schedule.state == .blocked { Button("打开系统设置") { openAppSettings() } }
-                } header: { Text("日程与隐私") } footer: {
-                    Text("iOS 需要完整日历权限才能读取。基础模式仅使用忙碌时段；详情不写入记忆，也不会发送给 AI。")
-                }
-                ShareSettingsSection()
-                AssistantNameSection()
-                SuggestionSettingsSection(schedule: schedule)
-                Section {
-                    NavigationLink(destination: ProviderSettingsView()) {
-                        Label("模型设置", systemImage: "sparkles")
-                    }
-                    NavigationLink(destination: UsageStatsView()) {
-                        Label("用量统计", systemImage: "chart.bar")
-                    }
-                    NavigationLink(destination: DesktopSettingsView()) {
-                        Label("手机联动", systemImage: "desktopcomputer")
-                    }
-                    NavigationLink(destination: DiagnosticsView()) {
-                        Label("诊断与存储", systemImage: "internaldrive")
-                    }
-                }
-            }.navigationTitle("设置")
         }
     }
 }

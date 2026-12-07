@@ -121,13 +121,22 @@ def _normalize_server_url(url: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _all_urls(cfg: LinkConfig) -> list[str]:
-    """Primary first, then extras, deduplicated, empties dropped."""
+def _all_urls(cfg: LinkConfig, *, include_live_lan: bool = False) -> list[str]:
+    """Primary first, then extras, optionally followed by the Mac's live LAN
+    address so a phone on the same Wi-Fi can pair even without Tailscale."""
 
     out: list[str] = []
     for u in [cfg.server_url, *cfg.extra_urls]:
         if u and u not in out:
             out.append(u)
+    if include_live_lan:
+        from crabagent.serve.api.tailscale import _lan_ip
+
+        lan_ip = _lan_ip()
+        if lan_ip:
+            lan_url = f"http://{lan_ip}:{settings.serve_port}"
+            if lan_url not in out:
+                out.append(lan_url)
     return out
 
 
@@ -161,7 +170,9 @@ async def create_pairing_code(
     expires = datetime.now(UTC) + CODE_TTL
     _pending[code] = (user.id, expires)
     cfg = await load_link_config(db)
-    urls = _all_urls(cfg) or ([_normalize_server_url(settings.mobile_server_url)] if settings.mobile_server_url else [])
+    urls = _all_urls(cfg, include_live_lan=True)
+    if not urls and settings.mobile_server_url:
+        urls = [_normalize_server_url(settings.mobile_server_url)]
     urls = [u for u in urls if u]
     return PairResponse(
         code=code,
@@ -229,7 +240,7 @@ async def redeem_pairing_code(req: RedeemRequest, db: AsyncSession = Depends(get
     await db.commit()
     await db.refresh(device)
     cfg = await load_link_config(db)
-    urls = _all_urls(cfg)
+    urls = _all_urls(cfg, include_live_lan=True)
     return RedeemResponse(
         access_token=token,
         device_id=device.id,

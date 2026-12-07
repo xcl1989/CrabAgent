@@ -21,23 +21,42 @@ struct PairingView: View {
                 if let scannedCode {
                     Section("已识别配对码") {
                         Text(scannedCode).font(.system(.body, design: .monospaced))
-                        HStack {
-                            TextField("桌面地址（https://…ts.net）", text: $serverText)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                                .keyboardType(.URL)
-                            if !serversFromQR.isEmpty {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        if !serversFromQR.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("自动检测以下地址：").font(.caption).foregroundStyle(.secondary)
+                                ForEach(serversFromQR, id: \.absoluteString) { url in
+                                    HStack(spacing: 6) {
+                                        Text(Self.addressTag(url))
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(Color.teal.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(.teal)
+                                        Text(url.absoluteString)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
                             }
+                            .padding(.vertical, 2)
                         }
-                        Button {
-                            serverText = ""
-                        } label: { Text("清除地址").font(.footnote) }
+                        TextField("手动指定地址（可选，留空自动匹配）", text: $serverText)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .keyboardType(.URL)
                         Button {
                             Task { await redeem() }
                         } label: {
-                            if working { ProgressView() } else { Text("连接这台 Mac") }
+                            HStack(spacing: 8) {
+                                if working {
+                                    ProgressView()
+                                    Text("正在自动匹配并连接…")
+                                } else {
+                                    Text("连接这台 Mac")
+                                }
+                            }
                         }
-                        .disabled(working || serversFromQR.isEmpty)
+                        .disabled(working || serverCandidates.isEmpty)
                         if let error { Text(error).foregroundStyle(.red).font(.footnote) }
                     }
                 } else {
@@ -128,14 +147,22 @@ struct PairingView: View {
         UIApplication.shared.open(url)
     }
 
-    /// Candidates: the QR's list first, then anything the user typed.
+    private static func addressTag(_ url: URL) -> String {
+        let host = (url.host ?? "").lowercased()
+        if host.hasSuffix(".ts.net") || host.hasPrefix("100.") { return "Tailscale" }
+        if url.scheme?.lowercased() == "http" { return "局域网" }
+        return "地址"
+    }
+
+    /// Candidates: anything the user explicitly typed (first), plus the QR's list.
     private var serverCandidates: [URL] {
-        var out = serversFromQR
+        var out: [URL] = []
         let text = serverText.trimmingCharacters(in: .whitespaces)
-        if !text.isEmpty {
-            if let typed = URL(string: text.contains("://") ? text : "https://" + text), !out.contains(typed) {
-                out.append(typed)
-            }
+        if !text.isEmpty, let typed = URL(string: text.contains("://") ? text : "https://" + text) {
+            out.append(typed)
+        }
+        for url in serversFromQR where !out.contains(url) {
+            out.append(url)
         }
         return out
     }
@@ -152,7 +179,11 @@ struct PairingView: View {
             try await model.desktop.pair(code: code, servers: servers)
             // Register with the manager and make the newly paired Mac active.
             if let cfg = model.desktop.config {
-                let host = cfg.serverURL.host ?? "Mac"
+                let host = cfg.candidateURLs
+                    .compactMap(\.host)
+                    .first { !$0.allSatisfy { ch in ch.isNumber || ch == "." } }
+                    ?? cfg.serverURL.host
+                    ?? "Mac"
                 let added = model.desktops.add(name: host, config: cfg)
                 model.desktops.setActive(added.id)
             }

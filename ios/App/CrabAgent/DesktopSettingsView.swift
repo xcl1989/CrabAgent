@@ -5,6 +5,8 @@ import SwiftUI
 struct DesktopSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var showPairing = false
+    @State private var syncingMemories = false
+    @State private var syncNotice: String?
 
     private var link: DesktopLink { model.desktops.activeLink ?? model.desktop }
     private var activeDesktop: PairedDesktop? { model.desktops.active }
@@ -41,6 +43,16 @@ struct DesktopSettingsView: View {
                     LabeledContent("默认工作区", value: cfg.defaultWorkspace.isEmpty ? "未设置" : cfg.defaultWorkspace)
                 }
                 Section {
+                    Button {
+                        _Concurrency.Task { await syncMemories() }
+                    } label: {
+                        HStack {
+                            Label(syncingMemories ? "正在同步共享记忆…" : "同步共享记忆", systemImage: "arrow.left.arrow.right.circle")
+                            Spacer()
+                            if syncingMemories { ProgressView() }
+                        }
+                    }
+                    .disabled(syncingMemories)
                     Button("添加或重新配对") { showPairing = true }
                     Button("解除当前配对", role: .destructive) {
                         if let activeID = model.desktops.activeID {
@@ -50,7 +62,11 @@ struct DesktopSettingsView: View {
                     }
                     .accessibilityIdentifier("desktop-unpair")
                 } footer: {
-                    Text("解除配对会删除这台手机上的凭证；Mac 端可在 设置 →「手机联动」里移除设备。")
+                    if let syncNotice {
+                        Text(syncNotice)
+                    } else {
+                        Text("解除配对会删除这台手机上的凭证；Mac 端可在 设置 →「手机联动」里移除设备。")
+                    }
                 }
             } else {
                 Section {
@@ -75,6 +91,19 @@ struct DesktopSettingsView: View {
         case .reachable: return "Mac 在线"
         case .checking: return "正在连接…"
         case .unreachable(let why): return "连不上（\(why)）"
+        }
+    }
+
+    private func syncMemories() async {
+        syncingMemories = true
+        defer { syncingMemories = false }
+        do {
+            let report = try await model.syncMemoriesWithDesktop()
+            syncNotice = "同步完成：上传 \(report.pushed) 条，拉取 \(report.pulled) 条" + (report.conflicts > 0 ? "，\(report.conflicts) 条冲突已进待确认收件箱。" : "。")
+        } catch let e as DesktopLinkError {
+            syncNotice = e.message
+        } catch {
+            syncNotice = "同步失败：\(error.localizedDescription)"
         }
     }
 }

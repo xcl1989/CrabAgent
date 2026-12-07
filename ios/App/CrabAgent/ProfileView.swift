@@ -67,6 +67,15 @@ struct ProfileView: View {
                         }
                     }
                 }
+                NavigationLink(destination: SkillsPanelView()) {
+                    HStack {
+                        Label("我的技能", systemImage: "wand.and.stars")
+                        Spacer()
+                        if !model.skills.isEmpty {
+                            Text("\(model.skills.count)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 NavigationLink(destination: MemoryPanelView()) {
                     HStack {
                         Label("助手记住的事", systemImage: "checkmark.bubble")

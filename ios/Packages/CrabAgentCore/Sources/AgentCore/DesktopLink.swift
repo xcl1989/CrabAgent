@@ -8,17 +8,58 @@ import Foundation
 /// tailnet, and the UI must say so instead of failing silently.
 public struct DesktopLinkConfig: Codable, Equatable, Sendable {
     public var serverURL: URL
+    /// All known addresses for this desktop (e.g. Tailscale HTTPS + LAN HTTP).
+    /// Stored so `probe()` can automatically fail over when switching networks.
+    public var serverURLs: [URL]
     public var token: String
     public var deviceID: Int
     public var deviceName: String
     public var defaultWorkspace: String
 
-    public init(serverURL: URL, token: String, deviceID: Int, deviceName: String, defaultWorkspace: String) {
+    public init(
+        serverURL: URL,
+        serverURLs: [URL] = [],
+        token: String,
+        deviceID: Int,
+        deviceName: String,
+        defaultWorkspace: String
+    ) {
         self.serverURL = serverURL
+        var merged = [serverURL]
+        for url in serverURLs where !merged.contains(url) { merged.append(url) }
+        self.serverURLs = merged
         self.token = token
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.defaultWorkspace = defaultWorkspace
+    }
+
+    public var candidateURLs: [URL] {
+        var out = [serverURL]
+        for url in serverURLs where !out.contains(url) { out.append(url) }
+        return out
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case serverURL, serverURLs, token, deviceID, deviceName, defaultWorkspace
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let primary = try c.decode(URL.self, forKey: .serverURL)
+        let extras = try c.decodeIfPresent([URL].self, forKey: .serverURLs) ?? []
+        let token = try c.decode(String.self, forKey: .token)
+        let deviceID = try c.decode(Int.self, forKey: .deviceID)
+        let deviceName = try c.decode(String.self, forKey: .deviceName)
+        let defaultWorkspace = try c.decode(String.self, forKey: .defaultWorkspace)
+        self.init(
+            serverURL: primary,
+            serverURLs: extras,
+            token: token,
+            deviceID: deviceID,
+            deviceName: deviceName,
+            defaultWorkspace: defaultWorkspace
+        )
     }
 }
 
@@ -74,8 +115,12 @@ public struct DesktopTask: Codable, Equatable, Sendable, Identifiable {
 
     /// Status bucket the phone UI groups by. Mirrors the desktop's open/done split.
     public var isOpen: Bool { ["pending", "in_progress", "waiting_user"].contains(status) }
+    /// Tasks actively running or waiting for user input on the desktop (excludes
+    /// passive `pending` items such as email-extracted reminders).
+    public var isActive: Bool { ["in_progress", "waiting_user"].contains(status) }
     public var label: String {
         switch status {
+        case "pending": return "待处理"
         case "in_progress": return "进行中"
         case "waiting_user": return "等你处理"
         case "done": return "完成"
@@ -244,6 +289,33 @@ public struct DesktopRunInfo: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+public struct DesktopSkillSummary: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let description: String
+    public let location: String?
+    public let auxiliaryFiles: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, location
+        case auxiliaryFiles = "auxiliary_files"
+    }
+}
+
+public struct DesktopSkillDetail: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let description: String
+    public let content: String
+    public let location: String?
+    public let auxiliaryFiles: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, content, location
+        case auxiliaryFiles = "auxiliary_files"
+    }
+}
+
 public struct DesktopTaskEvent: Codable, Equatable, Sendable, Identifiable {
     public let id: Int
     public let eventType: String
@@ -372,20 +444,23 @@ public final class DesktopLink {
     /// Redeem a scanned code against the first reachable address.
     ///
     /// Unauthenticated by design — the code is the credential. Candidates are
-    /// probed with a cheap `/health` call (1.5 s each, in parallel) and the
-    /// first responder wins; the others are dropped so only one address is
-    /// stored. If nothing answers, the error names every address tried so the
-    /// user understands it is a network problem, not a wrong code.
+    /// probed with `/health` in parallel and the fastest responder wins. If the
+    /// probe times out (for example while iOS presents the Local Network
+    /// permission sheet), redeem still tries every candidate in order instead
+    /// of giving up after `servers[0]`.
     public func pair(code: String, servers: [URL]) async throws {
-        guard !servers.isEmpty else { throw DesktopLinkError.serverRequired }
-        // Probe to pick the best address, but never let a failed probe block the
-        // redeem: if nothing answered we still try the first candidate so the
-        // desktop's real error (expired code, revoked…) surfaces instead of a
-        // generic network message.
-        let server = await firstReachable(servers) ?? servers[0]
+        var uniqueServers: [URL] = []
+        for s in servers where !uniqueServers.contains(s) { uniqueServers.append(s) }
+        guard !uniqueServers.isEmpty else { throw DesktopLinkError.serverRequired }
+
+        let ordered: [URL]
+        if let fastest = await firstReachable(uniqueServers, timeout: 4.0) {
+            ordered = [fastest] + uniqueServers.filter { $0 != fastest }
+        } else {
+            ordered = uniqueServers
+        }
+
         let body = try JSONSerialization.data(withJSONObject: ["code": code, "device_name": deviceName])
-        let (data, status) = try await transport.send(try makeRequest(path: "/api/pairing/redeem", method: "POST", body: body, base: server))
-        guard status == 200 else { throw mapFailure(status, data) }
         struct Redeem: Codable {
             let accessToken: String
             let deviceID: Int
@@ -400,18 +475,52 @@ public final class DesktopLink {
                 case defaultWorkspace = "default_workspace"
             }
         }
-        let decoded = try decode(Redeem.self, from: data)
-        // The redeem response also lists addresses; prefer the one that just
-        // worked so the stored address is known-good.
-        let base = server
-        let cfg = DesktopLinkConfig(
-            serverURL: base, token: decoded.accessToken, deviceID: decoded.deviceID,
-            deviceName: deviceName, defaultWorkspace: decoded.defaultWorkspace ?? ""
-        )
-        guard store.save(cfg) else { throw DesktopLinkError.invalidResponse }
-        config = cfg
-        lastError = nil
-        await probe()
+
+        var failures: [String] = []
+        for candidate in ordered {
+            do {
+                let req = try makeRequest(
+                    path: "/api/pairing/redeem",
+                    method: "POST",
+                    body: body,
+                    base: candidate,
+                    auth: false,
+                    timeout: ordered.count > 1 ? 8 : 15
+                )
+                let (data, status) = try await transport.send(req)
+                if status == 0 {
+                    failures.append("\(candidate.host ?? candidate.absoluteString)：无响应")
+                    continue
+                }
+                guard status == 200 else {
+                    // Server actually answered (e.g. invalid/expired code) — surface
+                    // the real server error immediately instead of masking it.
+                    throw mapFailure(status, data)
+                }
+                let decoded = try decode(Redeem.self, from: data)
+                let returnedURLs = (decoded.serverURLs ?? []).compactMap(URL.init(string:))
+                var allURLs = [candidate]
+                for u in uniqueServers + returnedURLs where !allURLs.contains(u) { allURLs.append(u) }
+                let cfg = DesktopLinkConfig(
+                    serverURL: candidate,
+                    serverURLs: allURLs,
+                    token: decoded.accessToken,
+                    deviceID: decoded.deviceID,
+                    deviceName: deviceName,
+                    defaultWorkspace: decoded.defaultWorkspace ?? ""
+                )
+                guard store.save(cfg) else { throw DesktopLinkError.invalidResponse }
+                config = cfg
+                lastError = nil
+                reachability = .reachable
+                return
+            } catch let err as DesktopLinkError {
+                throw err
+            } catch {
+                failures.append("\(candidate.host ?? candidate.absoluteString)：\(error.localizedDescription)")
+            }
+        }
+        throw DesktopLinkError.unreachable("已尝试 \(failures.joined(separator: "；"))")
     }
 
     public func unpair() {
@@ -423,15 +532,16 @@ public final class DesktopLink {
     }
 
     /// Probe candidates concurrently; return the first that answers /health.
-    private func firstReachable(_ servers: [URL]) async -> URL? {
-        await withTaskGroup(of: (URL, Bool).self) { group in
+    private func firstReachable(_ servers: [URL], timeout: TimeInterval = 4.0) async -> URL? {
+        guard !servers.isEmpty else { return nil }
+        return await withTaskGroup(of: (URL, Bool).self) { group in
             for server in servers {
                 group.addTask { [transport] in
                     var comps = URLComponents(url: server, resolvingAgainstBaseURL: false)
                     let prefix = (comps?.path.isEmpty ?? true) ? "" : (comps!.path == "/" ? "" : comps!.path)
                     comps?.path = prefix + "/health"
                     guard let url = comps?.url else { return (server, false) }
-                    let req = URLRequest(url: url, timeoutInterval: 1.5)
+                    let req = URLRequest(url: url, timeoutInterval: timeout)
                     do {
                         let (_, status) = try await transport.send(req)
                         return (server, status == 200)
@@ -440,21 +550,48 @@ public final class DesktopLink {
                     }
                 }
             }
-            for await (server, ok) in group where ok { return server }
+            for await (server, ok) in group where ok {
+                group.cancelAll()
+                return server
+            }
             return nil
         }
     }
 
     // MARK: Reachability
 
-    /// Cheap liveness check. Sets `reachability`; the UI shows the result.
+    /// Cheap liveness check. If the active address is unreachable and alternate
+    /// addresses were saved (e.g. Tailscale + LAN), automatically switches to
+    /// whichever one answers right now.
     public func probe() async {
-        guard let cfg = config else { reachability = .checking; return }
+        guard var cfg = config else { reachability = .checking; return }
         reachability = .checking
         do {
-            let (_, status) = try await transport.send(try makeRequest(path: "/health", method: "GET", body: nil, base: cfg.serverURL, auth: false))
-            reachability = status == 200 ? .reachable : .unreachable("HTTP \(status)")
+            let (_, status) = try await transport.send(
+                try makeRequest(path: "/health", method: "GET", body: nil, base: cfg.serverURL, auth: false, timeout: 4)
+            )
+            if status == 200 {
+                reachability = .reachable
+                return
+            }
+            let alternates = cfg.candidateURLs.filter { $0 != cfg.serverURL }
+            if let fallback = await firstReachable(alternates, timeout: 4.0) {
+                cfg.serverURL = fallback
+                _ = store.save(cfg)
+                config = cfg
+                reachability = .reachable
+                return
+            }
+            reachability = .unreachable("HTTP \(status)")
         } catch {
+            let alternates = cfg.candidateURLs.filter { $0 != cfg.serverURL }
+            if let fallback = await firstReachable(alternates, timeout: 4.0) {
+                cfg.serverURL = fallback
+                _ = store.save(cfg)
+                config = cfg
+                reachability = .reachable
+                return
+            }
             reachability = .unreachable(error is DesktopLinkError ? (error as! DesktopLinkError).message : "网络不可达")
         }
     }
@@ -462,26 +599,52 @@ public final class DesktopLink {
     // MARK: Data
 
     public func refresh() async {
-        guard let cfg = config else { return }
+        guard let initial = config else { return }
         isRefreshing = true
         defer { isRefreshing = false }
-        do {
-            async let r = fetchRequests(cfg)
-            async let t = fetchTasks(cfg)
-            requests = try await r
-            tasks = try await t
-            // Capabilities & recent sessions are best-effort so older desktop
-            // builds that do not serve `/api/mobile/capabilities` keep working.
-            if let caps = try? await fetchCapabilities() { capabilities = caps }
-            if let recent = try? await fetchSessions(limit: 12) { sessions = recent }
-            lastError = nil
-            reachability = .reachable
-        } catch let error as DesktopLinkError {
-            lastError = error.message
-            if case .unauthorized = error { unpair() }
-            if case .unreachable = error { reachability = .unreachable("Mac 不在线") }
-        } catch {
-            lastError = error.localizedDescription
+        var cfg = initial
+        for attempt in 0..<2 {
+            let current = cfg
+            do {
+                async let r = fetchRequests(current)
+                async let t = fetchTasks(current)
+                requests = try await r
+                tasks = try await t
+                // Capabilities & recent sessions are best-effort so older desktop
+                // builds that do not serve `/api/mobile/capabilities` keep working.
+                if let caps = try? await fetchCapabilities() { capabilities = caps }
+                if let recent = try? await fetchSessions(limit: 12) { sessions = recent }
+                lastError = nil
+                reachability = .reachable
+                return
+            } catch let error as DesktopLinkError {
+                if case .unauthorized = error {
+                    lastError = error.message
+                    unpair()
+                    return
+                }
+                if attempt == 0, cfg.candidateURLs.count > 1 {
+                    await probe()
+                    if let updated = config, updated.serverURL != cfg.serverURL {
+                        cfg = updated
+                        continue
+                    }
+                }
+                lastError = error.message
+                if case .unreachable = error { reachability = .unreachable("Mac 不在线") }
+                return
+            } catch {
+                if attempt == 0, cfg.candidateURLs.count > 1 {
+                    await probe()
+                    if let updated = config, updated.serverURL != cfg.serverURL {
+                        cfg = updated
+                        continue
+                    }
+                }
+                lastError = error.localizedDescription
+                reachability = .unreachable("网络不可达")
+                return
+            }
         }
     }
 
@@ -684,6 +847,24 @@ public final class DesktopLink {
         ))
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode([DesktopMessage].self, from: data)
+    }
+
+    public func listSkills() async throws -> [DesktopSkillSummary] {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(try makeRequest(
+            path: "/api/skills", method: "GET", body: nil, base: cfg.serverURL
+        ))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode([DesktopSkillSummary].self, from: data)
+    }
+
+    public func skillDetail(name: String) async throws -> DesktopSkillDetail {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(try makeRequest(
+            path: "/api/skills/\(percentEncode(name))", method: "GET", body: nil, base: cfg.serverURL
+        ))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(DesktopSkillDetail.self, from: data)
     }
 
     public func sendRaw(_ request: URLRequest) async throws -> (Data, Int) {

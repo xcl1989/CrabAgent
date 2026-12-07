@@ -41,6 +41,9 @@ final class SuggestionFlow: XCTestCase {
         snap("today-suggestions")
 
         app.tabBars.buttons["设置"].tap()
+        let scheduleRow = app.buttons["settings-schedule"]
+        XCTAssertTrue(scheduleRow.waitForExistence(timeout: 5))
+        scheduleRow.tap()
         let toggle = app.switches["suggestion-toggle-event"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         XCTAssertEqual(toggle.value as? String, "1", "on by default")

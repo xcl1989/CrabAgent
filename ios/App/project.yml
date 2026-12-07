@@ -111,6 +111,9 @@ targets:
         NSSpeechRecognitionUsageDescription: 用于把你说的话转成文字。识别优先在本机完成；只有系统没有当前语言的离线模型时才会经过苹果的服务器，此时界面会提示。录音不会保存。
         NSMicrophoneUsageDescription: 用于语音速记：按住说话，转成文字后可以整理成待办。录音不会保存，也不会上传。
         NSRemindersFullAccessUsageDescription: 用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。
+        NSLocalNetworkUsageDescription: 用于在同一 Wi-Fi 局域网内直接连接你的 Mac CrabAgent。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         CFBundleIcons:
           CFBundlePrimaryIcon:
             CFBundleIconName: AppIcon

@@ -601,3 +601,111 @@ extension ToolRegistry {
         return [listTool, createTool, completeTool]
     }
 }
+
+// MARK: - Skills (read & create SKILL.md)
+
+extension ToolRegistry {
+    /// Read-only `skill` tool matching desktop `register_skill_tool`.
+    /// Lists all available skills in its description and loads the full
+    /// `SKILL.md` instructions on demand (L1, no approval).
+    public static func skillTool(skills: [Skill], store: SkillStore) -> Definition {
+        let sorted = skills.sorted { $0.name < $1.name }
+        let catalog = sorted.map { "  - **\($0.name)**: \($0.description)" }.joined(separator: "\n")
+        let description = """
+        加载一个专业技能（Skill）以获取特定领域的工作流和详细指令。当你识别到当前任务匹配以下某个技能时，先调用此工具读取完整指令再按要求执行。
+
+        可用技能：
+        \(catalog)
+        """
+        return Definition(
+            name: "skill",
+            description: description,
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "name": .object([
+                        "type": .string("string"),
+                        "description": .string("要加载的技能名称（从可用技能列表中选择）"),
+                    ]),
+                ]),
+                "required": .array([.string("name")]),
+            ])
+        ) { args in
+            guard case .string(let rawName) = args["name"] else {
+                return ToolReceipt(ok: false, output: "", error: "name 必须是字符串")
+            }
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let live = store.load(name: name) {
+                return ToolReceipt(ok: true, output: SkillStore.formatForPrompt(live))
+            }
+            if let fallback = sorted.first(where: { $0.name == name }) {
+                return ToolReceipt(ok: true, output: SkillStore.formatForPrompt(fallback))
+            }
+            let names = sorted.map(\.name).joined(separator: ", ")
+            return ToolReceipt(ok: false, output: "", error: "未找到技能 '\(name)'。可用技能：\(names)")
+        }
+    }
+
+    /// Write `create_skill` tool (L2, requires user approval). Saves or updates
+    /// a `SKILL.md` inside the local `SkillStore` so future turns can load it.
+    public static func createSkillTool(
+        store: SkillStore,
+        onMutated: (@Sendable () async -> Void)? = nil
+    ) -> Definition {
+        Definition(
+            name: "create_skill",
+            description: "创建或更新一个可复用的技能（SKILL.md），保存后可在后续对话中通过 skill 工具随时加载。写入前会请求用户确认。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "name": .object([
+                        "type": .string("string"),
+                        "description": .string("技能唯一标识（小写字母、数字和连字符，例如 weekly-report）"),
+                    ]),
+                    "description": .object([
+                        "type": .string("string"),
+                        "description": .string("简短说明该技能的用途和适用场景，用于后续自动匹配"),
+                    ]),
+                    "content": .object([
+                        "type": .string("string"),
+                        "description": .string("完整的 Markdown 技能指令、步骤和输出规范（不含 YAML frontmatter）"),
+                    ]),
+                ]),
+                "required": .array([.string("name"), .string("description"), .string("content")]),
+            ]),
+            requiresApproval: true,
+            validateArguments: { args in
+                guard case .string(let rawName) = args["name"], SkillStore.normalizeName(rawName) != nil else {
+                    return "name 无效：请使用小写字母、数字和连字符（如 weekly-report）"
+                }
+                guard case .string(let desc) = args["description"], !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return "description 不能为空"
+                }
+                guard case .string(let content) = args["content"], !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return "content 不能为空"
+                }
+                return nil
+            }
+        ) { args in
+            guard case .string(let name) = args["name"],
+                  case .string(let description) = args["description"],
+                  case .string(let content) = args["content"] else {
+                return ToolReceipt(ok: false, output: "", error: "name, description and content must be strings")
+            }
+            do {
+                let existed = SkillStore.normalizeName(name).flatMap { store.load(name: $0) } != nil
+                let saved = try store.save(name: name, description: description, content: content, source: .local)
+                if let onMutated { await onMutated() }
+                let verb = existed ? "已更新" : "已创建"
+                return ToolReceipt(
+                    ok: true,
+                    output: "\(verb)技能「\(saved.name)」（\(saved.content.count) 字）。用户已确认保存，后续对话可通过 skill 工具调用。"
+                )
+            } catch let failure as SkillStore.Failure {
+                return ToolReceipt(ok: false, output: "", error: failure.errorDescription ?? String(describing: failure))
+            } catch {
+                return ToolReceipt(ok: false, output: "", error: "保存技能失败：\(error.localizedDescription)")
+            }
+        }
+    }
+}

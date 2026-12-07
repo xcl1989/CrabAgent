@@ -489,7 +489,7 @@ struct TodayView: View {
             todos: model.openTodos.prefix(6).map { .init(id: $0.id, title: $0.title, dueAt: $0.dueAt) },
             desktopName: model.desktops.active?.name,
             desktopOnline: online,
-            openDesktopTasks: link?.tasks.filter(\.isOpen).count ?? 0,
+            openDesktopTasks: link?.tasks.filter { $0.source != "email" && $0.isActive }.count ?? 0,
             pendingApprovals: link?.requests.count ?? 0
         )
         WidgetSnapshotStore.save(snap)

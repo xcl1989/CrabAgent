@@ -2,8 +2,8 @@ import AgentCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// "桌面" tab: the Mac executes, the phone follows and decides.
-/// Everything here degrades to a clear message when the Mac is off the tailnet.
+/// "桌面" tab: compact connection header, urgent approvals on top (only when
+/// present), and a clean segmented switch between desktop Tasks and Sessions.
 struct DesktopView: View {
     @Environment(AppModel.self) private var model
     @Binding var pendingNavigation: DesktopLinkInbox.Pending?
@@ -13,6 +13,13 @@ struct DesktopView: View {
     @State private var confirmTarget: ConfirmTarget?
     @State private var sessionTarget: SessionTarget?
     @State private var deepLinkNotice: String?
+    @State private var segment: Segment = .tasks
+    @State private var showAllDoneTasks = false
+
+    private enum Segment: String, CaseIterable, Identifiable {
+        case tasks, sessions
+        var id: Self { self }
+    }
 
     private struct SessionTarget: Identifiable {
         let desktopID: UUID?
@@ -33,6 +40,7 @@ struct DesktopView: View {
     }
 
     private var activeDesktopID: UUID? { model.desktops.activeID }
+    private var activeDesktop: PairedDesktop? { model.desktops.active }
     private var link: DesktopLink { model.desktops.activeLink ?? model.desktop }
     private var isPaired: Bool { model.desktops.hasDesktop || model.desktop.isPaired }
 
@@ -52,8 +60,36 @@ struct DesktopView: View {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button { showNewHandoff = true } label: { Image(systemName: "square.and.pencil") }
                             .accessibilityLabel("交给 Mac 新任务")
-                        Button { showPairing = true } label: { Image(systemName: "plus") }
-                            .accessibilityLabel("添加电脑")
+                        Menu {
+                            if model.desktops.desktops.count > 1 {
+                                Section("切换电脑") {
+                                    ForEach(model.desktops.desktops) { desktop in
+                                        Button {
+                                            model.desktops.setActive(desktop.id)
+                                        } label: {
+                                            if desktop.id == model.desktops.activeID {
+                                                Label(desktop.name, systemImage: "checkmark")
+                                            } else {
+                                                Text(desktop.name)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Button {
+                                _Concurrency.Task { await link.probe(); await link.refresh() }
+                            } label: {
+                                Label("刷新状态", systemImage: "arrow.clockwise")
+                            }
+                            Button {
+                                showPairing = true
+                            } label: {
+                                Label("连接新电脑", systemImage: "qrcode.viewfinder")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .accessibilityLabel("更多桌面操作")
                     }
                 }
             }
@@ -113,8 +149,8 @@ struct DesktopView: View {
 
     private var paired: some View {
         List {
-            desktopsSection
-            statusSection
+            headerSection
+
             if let notice = deepLinkNotice {
                 Section {
                     HStack {
@@ -124,75 +160,92 @@ struct DesktopView: View {
                     }
                 }
             }
+
             if let error = link.lastError {
-                Section { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.footnote) }
+                Section {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange).font(.footnote)
+                }
             }
-            requestsSection
-            tasksSection
-            if !link.sessions.isEmpty { sessionsSection }
+
+            if !link.requests.isEmpty {
+                requestsSection
+            }
+
             Section {
-                Button(role: .destructive) {
-                    if let activeID = model.desktops.activeID {
-                        model.desktops.remove(activeID)
-                    }
-                    if !model.desktops.hasDesktop { model.desktop.unpair() }
-                } label: { Text("移除这台电脑") }
-                    .disabled(!isPaired)
-            } footer: {
-                Text("工作区：\(link.config?.defaultWorkspace.isEmpty == false ? link.config!.defaultWorkspace : "未设置")")
+                Picker("视图", selection: $segment) {
+                    Text(runningTasks.isEmpty ? "任务" : "任务 (\(runningTasks.count))").tag(Segment.tasks)
+                    Text(link.sessions.isEmpty ? "会话" : "会话 (\(link.sessions.count))").tag(Segment.sessions)
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
+            switch segment {
+            case .tasks:
+                tasksContent
+            case .sessions:
+                sessionsContent
             }
         }
     }
 
-    /// Every paired desktop. Tap to make it the active one (what the "桌面"
-    /// tab and notifications default to); swipe to remove.
-    private var desktopsSection: some View {
+    /// Single compact status strip: active Mac name + live online/offline dot.
+    private var headerSection: some View {
         Section {
-            ForEach(model.desktops.desktops) { desktop in
-                Button {
-                    model.desktops.setActive(desktop.id)
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(desktop.name).foregroundStyle(.primary)
-                            Text(desktop.link.serverURL.absoluteString).font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Circle().fill(statusColor).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(activeDesktop?.name ?? link.config?.serverURL.host ?? "Mac")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(statusText)
+                        .font(.caption)
+                        .foregroundStyle(statusTextColor)
+                        .lineLimit(2)
+                }
+                Spacer()
+                if link.isRefreshing {
+                    ProgressView().controlSize(.small)
+                } else if model.desktops.desktops.count > 1 {
+                    Menu {
+                        ForEach(model.desktops.desktops) { desktop in
+                            Button {
+                                model.desktops.setActive(desktop.id)
+                            } label: {
+                                if desktop.id == model.desktops.activeID {
+                                    Label(desktop.name, systemImage: "checkmark")
+                                } else {
+                                    Text(desktop.name)
+                                }
+                            }
                         }
-                        Spacer()
-                        if desktop.id == model.desktops.activeID {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.teal)
-                        }
+                    } label: {
+                        Text("切换")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .background(Color.teal.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.teal)
                     }
                 }
             }
-            .onDelete { indexSet in
-                for index in indexSet { model.desktops.remove(model.desktops.desktops[index].id) }
-                if !model.desktops.hasDesktop { model.desktop.unpair() }
-            }
-        } header: { Text("已连接的电脑") } footer: {
-            Text("在对话里让助手做事，它判断需要电脑时会问你要交给哪台。这里只管理连接。")
+            .padding(.vertical, 2)
         }
     }
 
-    private var statusSection: some View {
-        Section {
-            HStack {
-                reachabilityDot
-                Text(statusText)
-                Spacer()
-                if link.isRefreshing { ProgressView() }
-            }
-            .font(.subheadline)
-        }
-    }
-
-    private var reachabilityDot: some View {
-        Circle().fill(color).frame(width: 10, height: 10)
-    }
-
-    private var color: Color {
+    private var statusColor: Color {
         switch link.reachability {
         case .reachable: return .green
         case .checking: return .gray
+        case .unreachable: return .orange
+        }
+    }
+
+    private var statusTextColor: Color {
+        switch link.reachability {
+        case .reachable: return .secondary
+        case .checking: return .secondary
         case .unreachable: return .orange
         }
     }
@@ -201,61 +254,115 @@ struct DesktopView: View {
         switch link.reachability {
         case .reachable: return "Mac 在线"
         case .checking: return "正在连接…"
-        case .unreachable(let why): return "连不上 Mac（\(why)）— 请确认在同一 Wi-Fi 或已连 Tailscale"
+        case .unreachable(let why): return "连不上 Mac（\(why)）"
         }
     }
 
-    // MARK: Requests
+    // MARK: Urgent Approvals
 
     private var requestsSection: some View {
         Section {
-            if link.requests.isEmpty {
-                Text("没有等你处理的事").foregroundStyle(.secondary).font(.footnote)
-            }
             ForEach(link.requests) { request in
-                Button { confirmTarget = ConfirmTarget(desktopID: activeDesktopID, request: request) } label: { RequestRow(request: request) }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("desktop-request-\(request.requestKey)")
+                Button { confirmTarget = ConfirmTarget(desktopID: activeDesktopID, request: request) } label: {
+                    RequestRow(request: request)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("desktop-request-\(request.requestKey)")
             }
-        } header: { Text("等你处理") }
+        } header: {
+            HStack(spacing: 6) {
+                Text("等你处理")
+                Text("\(link.requests.count)")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.orange)
+            }
+        }
     }
 
     // MARK: Tasks
 
-    private var tasksSection: some View {
-        Section {
-            if link.tasks.isEmpty {
-                Text("还没有任务").foregroundStyle(.secondary).font(.footnote)
-            }
-            ForEach(openTasks) { task in TaskRow(task: task) { detailTarget = DetailTarget(desktopID: activeDesktopID, task: task) } }
-            if !doneTasks.isEmpty {
-                DisclosureGroup("已完成（\(doneTasks.count)）") {
-                    ForEach(doneTasks) { task in TaskRow(task: task) { detailTarget = DetailTarget(desktopID: activeDesktopID, task: task) } }
+    @ViewBuilder
+    private var tasksContent: some View {
+        if desktopTasks.isEmpty {
+            Section {
+                ContentUnavailableView {
+                    Label("暂无桌面任务", systemImage: "checklist")
+                } description: {
+                    Text("点右上角新建，或在「助手」对话里直接让 Mac 帮你处理电脑上的事。")
+                } actions: {
+                    Button("交给 Mac 新任务") { showNewHandoff = true }
+                        .buttonStyle(.bordered)
                 }
             }
-        } header: { Text("任务") }
+        } else {
+            if !runningTasks.isEmpty {
+                Section("进行中") {
+                    ForEach(runningTasks) { task in
+                        TaskRow(task: task) { detailTarget = DetailTarget(desktopID: activeDesktopID, task: task) }
+                    }
+                }
+            }
+
+            if !recentTasks.isEmpty {
+                let visibleDone = showAllDoneTasks ? recentTasks : Array(recentTasks.prefix(5))
+                Section("最近任务") {
+                    ForEach(visibleDone) { task in
+                        TaskRow(task: task) { detailTarget = DetailTarget(desktopID: activeDesktopID, task: task) }
+                    }
+                    if recentTasks.count > 5 {
+                        Button(showAllDoneTasks ? "收起" : "查看全部 \(recentTasks.count) 条") {
+                            showAllDoneTasks.toggle()
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.teal)
+                    }
+                }
+            }
+        }
     }
 
-    private var sessionsSection: some View {
-        Section("桌面最近会话") {
-            ForEach(link.sessions.prefix(6)) { session in
-                Button {
-                    sessionTarget = SessionTarget(desktopID: activeDesktopID, session: session)
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(session.title.isEmpty ? "未命名会话" : session.title)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if let ws = session.workspace, !ws.isEmpty {
-                            Text((ws as NSString).lastPathComponent)
-                                .font(.caption2).foregroundStyle(.secondary)
+    // MARK: Sessions
+
+    @ViewBuilder
+    private var sessionsContent: some View {
+        if link.sessions.isEmpty {
+            Section {
+                ContentUnavailableView(
+                    "暂无桌面会话",
+                    systemImage: "bubble.left.and.bubble.right",
+                    description: Text("Mac 端的近期对话会显示在这里，点开即可继续聊。")
+                )
+            }
+        } else {
+            Section {
+                ForEach(link.sessions.prefix(12)) { session in
+                    Button {
+                        sessionTarget = SessionTarget(desktopID: activeDesktopID, session: session)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(session.title.isEmpty ? "未命名会话" : session.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if let ws = session.workspace, !ws.isEmpty {
+                                    Text((ws as NSString).lastPathComponent)
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2).foregroundStyle(.tertiary)
                         }
                     }
                 }
             }
         }
     }
+
+    // MARK: SSE & Actions
 
     private func subscribeGlobalSSE() async {
         guard let stream = link.eventStream(sessionID: nil) else { return }
@@ -273,8 +380,11 @@ struct DesktopView: View {
         }
     }
 
-    private var openTasks: [DesktopTask] { link.tasks.filter(\.isOpen) }
-    private var doneTasks: [DesktopTask] { link.tasks.filter { !$0.isOpen } }
+    /// Excludes email-extracted background reminders (`source == "email"`) so
+    /// the Desktop tab only shows real desktop agent execution tasks.
+    private var desktopTasks: [DesktopTask] { link.tasks.filter { $0.source != "email" } }
+    private var runningTasks: [DesktopTask] { desktopTasks.filter(\.isActive) }
+    private var recentTasks: [DesktopTask] { desktopTasks.filter { !$0.isActive } }
 
     private func decide(_ request: DesktopRequest, desktopID: UUID?, decision: DesktopLink.Decision, answer: String) async {
         let targetLink = desktopID.flatMap { model.desktops.link(for: $0) } ?? link
@@ -307,6 +417,7 @@ struct DesktopView: View {
             }
         }
         if let taskID = pending.taskID {
+            segment = .tasks
             if let existing = targetLink.tasks.first(where: { $0.id == taskID }) {
                 detailTarget = DetailTarget(desktopID: targetDesktopID, task: existing)
                 return
@@ -350,14 +461,18 @@ private struct TaskRow: View {
 
     var body: some View {
         Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(task.title).font(.body).lineLimit(2).foregroundStyle(.primary)
-                HStack(spacing: 8) {
-                    Text(task.label).font(.caption).foregroundStyle(task.isOpen ? Color.accentColor : Color.secondary)
-                    if task.source == "mobile" {
-                        Text("来自手机").font(.caption2).foregroundStyle(.secondary)
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(task.title).font(.subheadline.weight(.medium)).lineLimit(2).foregroundStyle(.primary)
+                    HStack(spacing: 8) {
+                        Text(task.label).font(.caption).foregroundStyle(task.isActive ? Color.accentColor : Color.secondary)
+                        if task.source == "mobile" {
+                            Text("来自手机").font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                 }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
             }
         }
         .accessibilityIdentifier("desktop-task-\(task.id)")

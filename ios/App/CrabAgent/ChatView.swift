@@ -690,6 +690,8 @@ private struct TranscriptRow: View {
         case "create_todo": return "新建待办"
         case "complete_todo": return "完成待办"
         case "create_artifact": return "保存成果"
+        case "skill": return "加载技能"
+        case "create_skill": return "保存技能"
         case "create_reminder": return "添加提醒"
         case "handoff_to_desktop": return "转交给电脑"
         default: return name

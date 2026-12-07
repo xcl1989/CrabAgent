@@ -341,6 +341,13 @@ public actor RunCoordinator {
             let preview = firstLine.count > 60 ? String(firstLine.prefix(60)) + "…" : firstLine
             return "写入 \(filename).\(format.lowercased())（\(format)，\(content.count) 字）\n\(preview)"
         }
+        if call.name == "create_skill" {
+            let name = (dict["name"] as? String) ?? "unnamed"
+            let desc = (dict["description"] as? String) ?? ""
+            let content = dict["content"] as? String ?? ""
+            let preview = desc.count > 70 ? String(desc.prefix(70)) + "…" : desc
+            return "技能「\(name)」（\(content.count) 字）\n\(preview)"
+        }
         return call.name
     }
 

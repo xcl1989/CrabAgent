@@ -41,12 +41,16 @@ async def _user(db, name="owner"):
 
 
 @pytest.mark.asyncio
-async def test_pairing_code_is_single_use_and_binds_device(db):
+async def test_pairing_code_is_single_use_and_binds_device(db, monkeypatch):
     pairing._pending.clear()
+    # Pin the LAN probe so the test does not depend on the host's network: without
+    # Tailscale the code falls back to the Mac's live LAN address, and with no LAN
+    # and no configured URL there is nothing to advertise.
+    monkeypatch.setattr("crabagent.serve.api.tailscale._lan_ip", lambda: "192.168.1.20")
     user = await _user(db)
     issued = await pairing.create_pairing_code(user=user, db=db)
     assert issued.code and issued.qr_svg.startswith("<svg")
-    assert issued.server_url == ""
+    assert issued.server_url == f"http://192.168.1.20:{pairing.settings.serve_port}"
 
     redeemed = await pairing.redeem_pairing_code(
         pairing.RedeemRequest(code=issued.code, device_name="我的 iPhone"), db=db
@@ -60,6 +64,18 @@ async def test_pairing_code_is_single_use_and_binds_device(db):
     with pytest.raises(HTTPException) as exc:
         await pairing.redeem_pairing_code(pairing.RedeemRequest(code=issued.code), db=db)
     assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_pairing_code_without_lan_or_config_advertises_nothing(db, monkeypatch):
+    pairing._pending.clear()
+    monkeypatch.setattr("crabagent.serve.api.tailscale._lan_ip", lambda: "")
+    monkeypatch.setattr(pairing.settings, "mobile_server_url", "")
+    user = await _user(db)
+    issued = await pairing.create_pairing_code(user=user, db=db)
+    assert issued.code
+    assert issued.server_url == ""
+    assert issued.server_urls == []
 
 
 @pytest.mark.asyncio

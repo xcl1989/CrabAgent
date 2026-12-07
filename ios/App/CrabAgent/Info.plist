@@ -110,10 +110,17 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<false/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描桌面配对二维码、扫描纸质文稿或拍照向助手提问。照片仅在用户主动发送时传给所选模型，不会自动上传。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在同一 Wi-Fi 局域网内直接连接你的 Mac CrabAgent。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于语音速记：按住说话，转成文字后可以整理成待办。录音不会保存，也不会上传。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>

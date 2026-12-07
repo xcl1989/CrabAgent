@@ -172,6 +172,7 @@ public final class AppModel {
     public func bootstrapConversations() async {
         await bootstrapTodos()
         await reloadNotes()
+        reloadSkills()
         await reloadConversations()
         if let first = activeConversations.first {
             await activate(first.id)
@@ -602,6 +603,91 @@ public final class AppModel {
         guard (try? await work.commit(NoteMutations.delete(id: id))) == true else { return false }
         await reloadNotes()
         return true
+    }
+
+    // MARK: - Skills (local SKILL.md + desktop sync)
+
+    public var skillStore: SkillStore {
+        SkillStore(root: container.supportDirectory)
+    }
+
+    public private(set) var skillsRevision = 0
+    private var skillsCached: [Skill] = []
+    public var skills: [Skill] {
+        _ = skillsRevision
+        return skillsCached
+    }
+
+    public func reloadSkills() {
+        skillsCached = skillStore.listAll()
+        skillsRevision &+= 1
+    }
+
+    @discardableResult
+    public func saveSkill(
+        name: String,
+        description: String,
+        content: String,
+        source: Skill.Source = .local
+    ) throws -> Skill {
+        let saved = try skillStore.save(name: name, description: description, content: content, source: source)
+        reloadSkills()
+        return saved
+    }
+
+    @discardableResult
+    public func importSkill(markdown: String) throws -> Skill {
+        let saved = try skillStore.importMarkdown(markdown, source: .local)
+        reloadSkills()
+        return saved
+    }
+
+    public func deleteSkill(name: String) throws {
+        try skillStore.delete(name: name)
+        reloadSkills()
+    }
+
+    public struct SkillSyncReport: Equatable, Sendable {
+        public let synced: Int
+        public let skippedLocal: Int
+        public let names: [String]
+        public init(synced: Int, skippedLocal: Int, names: [String]) {
+            self.synced = synced
+            self.skippedLocal = skippedLocal
+            self.names = names
+        }
+    }
+
+    /// Pulls skills from the active paired desktop (`GET /api/skills` + detail)
+    /// and saves them into the local `SkillStore` as `.desktop`-sourced `SKILL.md`.
+    /// Existing `.local` skills with the same name are preserved so user edits on
+    /// iPhone are never overwritten silently.
+    public func syncSkillsFromDesktop(
+        from explicitLink: DesktopLink? = nil,
+        overwriteLocal: Bool = false
+    ) async throws -> SkillSyncReport {
+        let link = explicitLink ?? desktops.activeLink ?? desktop
+        let summaries = try await link.listSkills()
+        var syncedNames: [String] = []
+        var skippedLocal = 0
+        for summary in summaries {
+            guard let normalized = SkillStore.normalizeName(summary.name) else { continue }
+            if !overwriteLocal, let existing = skillStore.load(name: normalized), existing.source == .local {
+                skippedLocal += 1
+                continue
+            }
+            let detail = try await link.skillDetail(name: summary.name)
+            guard !detail.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let saved = try skillStore.save(
+                name: detail.name,
+                description: detail.description,
+                content: detail.content,
+                source: .desktop
+            )
+            syncedNames.append(saved.name)
+        }
+        reloadSkills()
+        return SkillSyncReport(synced: syncedNames.count, skippedLocal: skippedLocal, names: syncedNames)
     }
 
     public func markCaptureOffered(_ conversationID: String) async {

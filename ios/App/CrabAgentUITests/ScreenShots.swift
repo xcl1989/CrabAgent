@@ -47,7 +47,7 @@ final class ScreenShots: XCTestCase {
         XCTAssertTrue(app.staticTexts["助手记住的事"].waitForExistence(timeout: 5))
         snap("personal")
         app.tabBars.buttons["设置"].tap()
-        XCTAssertTrue(app.staticTexts["日历显示"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["模型设置"].waitForExistence(timeout: 5))
         snap("settings")
         // Search: hints, then a real query.
         app.tabBars.buttons["今天"].tap()

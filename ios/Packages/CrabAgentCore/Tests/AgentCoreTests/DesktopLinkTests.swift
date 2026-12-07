@@ -76,11 +76,10 @@ private let redeemJSON = """
     #expect(link.isPaired)
     #expect(link.config?.deviceID == 7)
     #expect(link.config?.defaultWorkspace == "/Users/me/proj")
-    // Redeem is unauthenticated; the code is the credential.
-    #expect(t.calls.first?.auth == nil)
-    // The liveness probe is anonymous too; only business calls carry the token.
-    #expect(t.calls.last?.path.hasSuffix("/health") == true)
-    #expect(t.calls.last?.auth == nil)
+    // Candidates are probed first (fastest responder wins), then the code is
+    // redeemed against it. Both calls are unauthenticated — the code is the credential.
+    #expect(t.calls.map(\.path) == ["/health", "/api/pairing/redeem"])
+    #expect(t.calls.allSatisfy { $0.auth == nil })
     #expect(store.load()?.token == "dev-token-123")
     #expect(link.reachability == .reachable)
     // And the first authenticated business call sends it as a Bearer header.
@@ -411,4 +410,68 @@ private let tasksJSON = """
     #expect(sent.value?.1 == "整理|整理下载文件夹")
     // One-shot: the slot is empty again.
     #expect(DesktopHandoffChoice.take() == nil)
+}
+
+@Test @MainActor func pairingFallsBackToLANWhenTailscaleFailsAndProbeSwitchesAutomatically() async throws {
+    let tsURL = URL(string: "https://mac.example.ts.net")!
+    let lanURL = URL(string: "http://172.16.4.189:5210")!
+
+    final class HostSwitchTransport: DesktopTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var tsReachable = false
+        private var lanReachable = false
+        private var redeemHits = 0
+
+        func setReachability(ts: Bool, lan: Bool) {
+            lock.lock(); tsReachable = ts; lanReachable = lan; lock.unlock()
+        }
+
+        private func snapshot(isRedeem: Bool) -> (Bool, Bool, Int) {
+            lock.withLock {
+                if isRedeem { redeemHits += 1 }
+                return (tsReachable, lanReachable, redeemHits)
+            }
+        }
+
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            let (allowTS, allowLAN, hits) = snapshot(isRedeem: path.hasSuffix("/api/pairing/redeem"))
+
+            if host == "mac.example.ts.net" {
+                if !allowTS { throw URLError(.cannotConnectToHost) }
+                if path.hasSuffix("/health") { return (Data(#"{"status":"ok"}"#.utf8), 200) }
+            }
+            if host == "172.16.4.189" {
+                if path.hasSuffix("/health") {
+                    if !allowLAN { throw URLError(.timedOut) }
+                    return (Data(#"{"status":"ok"}"#.utf8), 200)
+                }
+                if path.hasSuffix("/api/pairing/redeem") {
+                    // Simulate LAN becoming reachable right after initial probe timed out.
+                    if hits >= 2 {
+                        return (Data(redeemJSON.utf8), 200)
+                    }
+                    throw URLError(.cannotConnectToHost)
+                }
+            }
+            return (Data("{}".utf8), 404)
+        }
+    }
+
+    let transport = HostSwitchTransport()
+    let store = MemoryStore()
+    let link = DesktopLink(transport: transport, store: store, deviceName: "测试 iPhone")
+
+    // Initial probes time out on both, then redeem tries TS (fails) and falls back to LAN (succeeds).
+    try await link.pair(code: "code-1", servers: [tsURL, lanURL])
+    #expect(link.config?.serverURL == lanURL)
+    #expect(link.config?.candidateURLs.contains(tsURL) == true)
+    #expect(link.config?.candidateURLs.contains(lanURL) == true)
+
+    // Later, user leaves Wi-Fi and turns on Tailscale: probe auto-switches from LAN to TS.
+    transport.setReachability(ts: true, lan: false)
+    await link.probe()
+    #expect(link.reachability == .reachable)
+    #expect(link.config?.serverURL == tsURL)
 }
