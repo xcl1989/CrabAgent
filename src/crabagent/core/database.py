@@ -879,6 +879,9 @@ class TokenUsage(Base):
     total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     iteration: Mapped[int] = mapped_column(Integer, default=0)
+    # Number of LLM calls represented by this row (1 for normal loop iterations;
+    # >=1 for external ACP agents that report one aggregate usage block per turn).
+    call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     branch_id: Mapped[str] = mapped_column(String(32), default="main")
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -1352,6 +1355,7 @@ async def init_db() -> None:
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_execution_spans_run_id ON execution_spans (run_id)"))
         # Add provider column for existing databases
         await ensure_column(conn, "execution_spans", "provider", "VARCHAR(100) DEFAULT ''")
+        await ensure_column(conn, "token_usage", "call_count", "INTEGER NOT NULL DEFAULT 1")
 
     from crabagent.core.provider_store import migrate_plaintext_keys
 
@@ -2610,6 +2614,7 @@ async def run_record_finalize(
     tool_calls: list[dict] | None = None,
     result_summary: str = "",
     error: str = "",
+    model: str = "",
 ) -> None:
     from sqlalchemy import update as sa_update
 
@@ -2621,6 +2626,8 @@ async def run_record_finalize(
             "iterations": iterations,
             "finished_at": _time.time(),
         }
+        if model:
+            values["model"] = model
         if tool_calls:
             values["tool_calls"] = tool_calls
         if result_summary:
@@ -2807,6 +2814,7 @@ async def token_usage_batch_create(records: list[dict]) -> None:
                     reasoning_tokens=r.get("reasoning_tokens", 0),
                     total_tokens=prompt + completion,
                     iteration=r.get("iteration", 0),
+                    call_count=max(int(r.get("call_count") or 1), 1),
                     branch_id=r.get("branch_id", "main"),
                 )
             )
@@ -2828,6 +2836,7 @@ def _usage_to_dict(u: TokenUsage) -> dict:
         "reasoning_tokens": u.reasoning_tokens,
         "total_tokens": u.total_tokens,
         "iteration": u.iteration,
+        "call_count": u.call_count or 1,
         "branch_id": u.branch_id,
         "created_at": u.created_at.isoformat() if u.created_at else "",
     }
@@ -2872,6 +2881,8 @@ async def token_usage_overview(user_id: int, days: int = 30, workspace: str = ""
                 return _empty_overview()
             conds.append(TokenUsage.session_id.in_(ws_session_ids))
 
+        calls_expr = func.coalesce(func.sum(func.coalesce(TokenUsage.call_count, 1)), 0)
+
         # Totals
         totals_result = await db.execute(
             select(
@@ -2881,7 +2892,7 @@ async def token_usage_overview(user_id: int, days: int = 30, workspace: str = ""
                 func.sum(TokenUsage.completion_tokens).label("completion"),
                 func.sum(TokenUsage.reasoning_tokens).label("reasoning"),
                 func.sum(TokenUsage.total_tokens).label("total"),
-                func.count(TokenUsage.id).label("calls"),
+                calls_expr.label("calls"),
             ).where(*conds)
         )
         row = totals_result.one()
@@ -2910,7 +2921,7 @@ async def token_usage_overview(user_id: int, days: int = 30, workspace: str = ""
                 func.sum(TokenUsage.prompt_tokens).label("prompt"),
                 func.sum(TokenUsage.cached_tokens).label("cached"),
                 func.sum(TokenUsage.completion_tokens).label("completion"),
-                func.count(TokenUsage.id).label("calls"),
+                calls_expr.label("calls"),
             )
             .where(*conds)
             .group_by(TokenUsage.agent_name)
@@ -2936,7 +2947,7 @@ async def token_usage_overview(user_id: int, days: int = 30, workspace: str = ""
                 func.sum(TokenUsage.prompt_tokens).label("prompt"),
                 func.sum(TokenUsage.cached_tokens).label("cached"),
                 func.sum(TokenUsage.completion_tokens).label("completion"),
-                func.count(TokenUsage.id).label("calls"),
+                calls_expr.label("calls"),
             )
             .where(*conds)
             .group_by(TokenUsage.model)
@@ -3078,7 +3089,7 @@ async def token_usage_sessions(
                 func.sum(TokenUsage.non_cached_tokens).label("non_cached"),
                 func.sum(TokenUsage.completion_tokens).label("completion"),
                 func.sum(TokenUsage.reasoning_tokens).label("reasoning"),
-                func.count(TokenUsage.id).label("calls"),
+                func.coalesce(func.sum(func.coalesce(TokenUsage.call_count, 1)), 0).label("calls"),
                 func.max(TokenUsage.created_at).label("last_active"),
                 func.min(TokenUsage.created_at).label("created"),
             )
@@ -3134,7 +3145,7 @@ async def token_usage_workspaces(user_id: int) -> list[dict]:
             select(
                 Conversation.workspace,
                 func.sum(TokenUsage.total_tokens).label("total"),
-                func.count(TokenUsage.id).label("calls"),
+                func.coalesce(func.sum(func.coalesce(TokenUsage.call_count, 1)), 0).label("calls"),
             )
             .join(TokenUsage, TokenUsage.session_id == Conversation.session_id)
             .where(TokenUsage.user_id == user_id, Conversation.workspace != "")
@@ -3183,7 +3194,7 @@ async def token_usage_session_detail(user_id: int, session_id: str) -> dict | No
             e["cached_tokens"] += r.cached_tokens
             e["completion_tokens"] += r.completion_tokens
             e["total_tokens"] += r.total_tokens
-            e["calls"] += 1
+            e["calls"] += r.call_count or 1
 
         # By model
         model_map: dict[str, dict] = {}
@@ -3202,7 +3213,7 @@ async def token_usage_session_detail(user_id: int, session_id: str) -> dict | No
             e["cached_tokens"] += r.cached_tokens
             e["completion_tokens"] += r.completion_tokens
             e["total_tokens"] += r.total_tokens
-            e["calls"] += 1
+            e["calls"] += r.call_count or 1
 
         return {
             "session_id": session_id,
@@ -3214,7 +3225,7 @@ async def token_usage_session_detail(user_id: int, session_id: str) -> dict | No
                 "reasoning_tokens": total_reasoning,
                 "total_tokens": total_tokens,
                 "cache_hit_rate": round(total_cached / total_prompt, 4) if total_prompt > 0 else 0,
-                "calls": len(rows),
+                "calls": sum((r.call_count or 1) for r in rows),
             },
             "by_agent": list(agent_map.values()),
             "by_model": list(model_map.values()),
@@ -3235,7 +3246,7 @@ async def token_usage_session_summary(user_id: int, session_id: str) -> dict:
     async with async_session_factory() as db:
         agg = await db.execute(
             select(
-                func.count(TokenUsage.id),
+                func.coalesce(func.sum(func.coalesce(TokenUsage.call_count, 1)), 0),
                 func.coalesce(func.sum(TokenUsage.prompt_tokens), 0),
                 func.coalesce(func.sum(TokenUsage.cached_tokens), 0),
                 func.coalesce(func.sum(TokenUsage.non_cached_tokens), 0),

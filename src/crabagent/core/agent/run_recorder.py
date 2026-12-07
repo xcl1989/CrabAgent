@@ -94,7 +94,7 @@ class RunRecorder:
         model = data.get("model") or self._model
         self._main_run_id = await run_record_create(
             user_id=self._user_id,
-            agent_name="main",
+            agent_name=data.get("agent") or "main",
             model=model,
             session_id=self._session_id,
             task_summary=data.get("query", "")[:200],
@@ -142,15 +142,18 @@ class RunRecorder:
         from crabagent.core.database import run_record_finalize
 
         elapsed = round(_time.time() - self._main_started_at, 1)
-        await run_record_finalize(
-            run_id=self._main_run_id,
-            status="cancelled" if data.get("cancelled") else "completed",
-            elapsed=elapsed,
-            tokens_used=data.get("tokens", 0),
-            iterations=data.get("iterations", 0),
-            tool_calls=self._main_tool_buf[:] if self._main_tool_buf else None,
-            result_summary=data.get("result", "")[:1000],
-        )
+        finalize_kwargs = {
+            "run_id": self._main_run_id,
+            "status": "cancelled" if data.get("cancelled") else "completed",
+            "elapsed": elapsed,
+            "tokens_used": data.get("tokens", 0),
+            "iterations": data.get("iterations", 0),
+            "tool_calls": self._main_tool_buf[:] if self._main_tool_buf else None,
+            "result_summary": data.get("result", "")[:1000],
+        }
+        if data.get("model"):
+            finalize_kwargs["model"] = data["model"]
+        await run_record_finalize(**finalize_kwargs)
         self._main_run_id = None
         self._main_tool_buf = []
 

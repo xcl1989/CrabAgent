@@ -80,6 +80,10 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
     usage: dict[str, Any] = {}
     stop_reason: str | None = None
     tool_seq = 0
+    in_prompt = False
+    usage_updates = 0
+    tool_batches = 0
+    in_tool_burst = False
     last_flush = [0.0]
     pending_text = [""]
     pending_thought = [""]
@@ -183,10 +187,12 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
             pending_thought[0] = ""
 
     async def _on_update(params: dict[str, Any]) -> None:
-        nonlocal stop_reason, tool_seq
+        nonlocal stop_reason, tool_seq, usage_updates, tool_batches, in_tool_burst
         su = params.get("sessionUpdate")
         now = time.time()
         if su == "agent_message_chunk":
+            if in_prompt:
+                in_tool_burst = False
             content = (params.get("content") or {}).get("text")
             if content:
                 text_parts.append(content)
@@ -196,6 +202,8 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
                     last_flush[0] = now
                     await _flush_text()
         elif su == "agent_thought_chunk":
+            if in_prompt:
+                in_tool_burst = False
             content = (params.get("content") or {}).get("text")
             if content:
                 thought_parts.append(content)
@@ -204,6 +212,9 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
                     last_flush[0] = now
                     await _flush_thought()
         elif su == "tool_call":
+            if in_prompt and not in_tool_burst:
+                tool_batches += 1
+                in_tool_burst = True
             tc, entry = _tool_entry(params)
             # A tool card splits the reply into bubbles on the frontend; close the
             # text before it so each bubble is finalised with its own text.
@@ -229,6 +240,8 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
             status = str(entry.get("status") or "")
             if status not in ("completed", "failed", "cancelled", "error"):
                 return
+            if in_prompt:
+                in_tool_burst = False
             parts: list[str] = []
             if params.get("rawOutput"):
                 parts.append(str(params["rawOutput"]))
@@ -258,19 +271,13 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
             )
         elif su == "usage_update":
             u = params.get("usage") if isinstance(params.get("usage"), dict) else params
-            if isinstance(u.get("used"), int):
-                usage["used"] = u["used"]
-                context.visible_tokens = int(u["used"])
-                # Surface progress mid-turn: agy reports context occupancy as the turn
-                # runs, and without this the stats bar stays empty until the whole turn
-                # ends. The event carries the running total so the UI can show it
-                # without a DB write — the real breakdown is persisted once, at the end.
-                await context.event_bus.emit(
-                    AgentEvent(
-                        type=EventType.ITERATION_END,
-                        data={"iteration": 1, "visible_tokens": context.visible_tokens},
-                    )
-                )
+            if in_prompt:
+                if isinstance(u.get("used"), int) and u["used"] > 0:
+                    usage["context_used"] = int(u["used"])
+                    context.visible_tokens = int(u["used"])
+                    usage_updates += 1
+                if isinstance(u.get("size"), int) and u["size"] > 0:
+                    usage["context_size"] = int(u["size"])
 
     async def _on_notification(method: str, params: dict[str, Any]) -> None:
         if method == "session/update":
@@ -285,7 +292,16 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
         return {}
 
     await context.event_bus.emit(
-        AgentEvent(type=EventType.AGENT_START, data={"mcp_servers": [], "runtime": "acp", "agent": agent_name})
+        AgentEvent(
+            type=EventType.AGENT_START,
+            data={
+                "mcp_servers": [],
+                "runtime": "acp",
+                "agent": agent_name,
+                "model": context.metadata["resolved_model"],
+                "query": query[:200],
+            },
+        )
     )
 
     client: ACPClient | None = None
@@ -305,8 +321,11 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
             raise ACPConversationError(f"Failed to start external agent: {exc}") from exc
 
         try:
-            resumed = await _resume_or_new(client, context, agent_def, cfg, cwd)
+            resumed, active_model = await _resume_or_new(client, context, agent_def, cfg, cwd)
+            if active_model:
+                context.metadata["resolved_model"] = active_model
             prompt_text = _build_conversation_prompt(context, resumed, query)
+            in_prompt = True
             result = await client.request(
                 "session/prompt",
                 {
@@ -319,9 +338,6 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
                 final_usage = result.get("usage")
                 if isinstance(final_usage, dict):
                     usage["details"] = final_usage
-                    total = final_usage.get("totalTokens")
-                    if isinstance(total, int) and total > 0:
-                        usage["used"] = total
             await _flush_thought()
             # Close the trailing bubble. When the last chunk arrived inside the
             # throttle window the segment is non-empty and goes out with its own
@@ -385,21 +401,33 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
         context.accumulated_completion = completion
         context.accumulated_reasoning = reasoning
 
-        # The end-of-turn capsule shows the agent's current context-window occupancy,
-        # which is what agy's ``totalTokens`` means (the whole accumulated history plus
-        # every file it read). It answers "how full is the window", not "what did this
-        # cost" — the chat stats bar reports cumulative spend from ``token_usage``.
-        total = detail.get("totalTokens") or usage.get("used")
-        context.visible_tokens = (
-            int(total) if isinstance(total, int) and total > 0 else uncached + cached + completion
-        )
+        # ``usage_update.used`` is the agent's real context-window occupancy (out of
+        # ``size``, e.g. 1M). By contrast, ``final_usage["totalTokens"]`` is the
+        # *cumulative* sum across all internal LLM calls in this turn (on a 20-step
+        # turn it easily reaches several million). Prefer ``context_used`` so the
+        # end-of-turn capsule matches the LLM loop's ``visible_tokens`` (last-step
+        # context size), falling back to ``totalTokens`` / ``prompt + completion``
+        # only when the agent emitted no ``usage_update``.
+        context_used = usage.get("context_used")
+        if isinstance(context_used, int) and context_used > 0:
+            context.visible_tokens = context_used
+        else:
+            total = detail.get("totalTokens")
+            context.visible_tokens = (
+                int(total) if isinstance(total, int) and total > 0 else uncached + cached + completion
+            )
+
+        steps = max(usage_updates, tool_batches + (1 if text_parts or not tool_calls else 0), 1)
+        context.iteration = steps
 
         # Persist through the same pipeline the LLM loop uses, so the chat stats bar
-        # and the usage page show external agents too. One row per turn: agy reports a
-        # single aggregate for the whole turn rather than per iteration.
+        # and the usage page show external agents too. One row per turn carrying
+        # ``call_count = steps`` so call counts and per-call averages reflect actual
+        # internal LLM steps rather than treating a 20-step turn as 1 call.
         context.usage_records.append(
             {
-                "iteration": 1,
+                "iteration": steps,
+                "call_count": steps,
                 "prompt_tokens": prompt,
                 "cached_tokens": cached,
                 "non_cached_tokens": uncached,
@@ -429,11 +457,15 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
         _ = t0
 
 
-async def _resume_or_new(client: ACPClient, context, agent_def: dict[str, Any], cfg: dict[str, Any], cwd: str) -> bool:
+async def _resume_or_new(
+    client: ACPClient, context, agent_def: dict[str, Any], cfg: dict[str, Any], cwd: str
+) -> tuple[bool, str]:
     """Reuse the agy session stored on the conversation when it still exists, else create one.
 
-    Returns ``True`` when an existing session was resumed (the agent already has its own
-    history, so the caller must not prepend a transcript).
+    Returns ``(resumed, active_model)`` where ``resumed`` is ``True`` when an existing
+    session was resumed (the agent already has its own history, so the caller must not
+    prepend a transcript) and ``active_model`` is the model name reported/set on the
+    ACP session.
 
     Antigravity detail (1.5.x, ``--process-per-session``): ``session/list`` enumerates the
     on-disk conversation catalogue, **not** the sessions this process can prompt. A listed
@@ -451,8 +483,10 @@ async def _resume_or_new(client: ACPClient, context, agent_def: dict[str, Any], 
             resumed_id = resp.get("sessionId") if isinstance(resp, dict) else None
             if resumed_id:
                 context.metadata["_acp_session_id"] = resumed_id
-                await _apply_session_options(client, resumed_id, resp if isinstance(resp, dict) else {}, cfg, agent_def)
-                return True
+                active_model = await _apply_session_options(
+                    client, resumed_id, resp if isinstance(resp, dict) else {}, cfg, agent_def
+                )
+                return True, active_model
         except ACPError as exc:
             logger.debug("ACP resume of %s failed (%s); creating a new session", existing, exc.message)
         context.metadata.pop("_acp_session_id", None)
@@ -464,8 +498,8 @@ async def _resume_or_new(client: ACPClient, context, agent_def: dict[str, Any], 
     if not sid:
         raise ACPError(-3, "agent returned no sessionId")
     context.metadata["_acp_session_id"] = sid
-    await _apply_session_options(client, sid, resp, cfg, agent_def)
-    return False
+    active_model = await _apply_session_options(client, sid, resp, cfg, agent_def)
+    return False, active_model
 
 
 def _build_conversation_prompt(context, resumed: bool, query: str) -> str:

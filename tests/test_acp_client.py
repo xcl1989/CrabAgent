@@ -670,9 +670,14 @@ async def test_sub_agent_end_event_reports_context_occupancy(tmp_path: Path, mon
     end = next(e.data for e in ctx.event_bus.events if e.type.value == "sub_agent_end")
     assert end["tokens"] == 700_000, "event carries context occupancy"
 
-    # ...while the usage row records what the call actually consumed.
+    # ...while the usage row records what the call actually consumed, attributed to
+    # the external agent itself rather than the parent LLM agent.
     assert len(ctx.usage_records) == 1
     record = ctx.usage_records[0]
+    assert record["agent_name"] == "antigravity"
+    assert record["model"] == "gemini-b"
+    assert record["provider"] == "antigravity-acp"
+    assert record["call_count"] >= 1
     assert record["prompt_tokens"] == 300
     assert record["completion_tokens"] == 50
     assert record["non_cached_tokens"] == 300

@@ -277,8 +277,9 @@ async def _start_prompt(session_id, req, request, user, db, *, automatic=False):
     acp_agent_def: dict | None = None
     acp_saved_state: dict = {}
     if effective_agent != "default":
+        from crabagent.core.acp.setup import gate as _acp_gate
+        from crabagent.core.acp.setup import lookup_agent_for_gate
         from crabagent.core.agent.agents import get_agent as _get_agent_for_runtime
-        from crabagent.core.acp.setup import gate as _acp_gate, lookup_agent_for_gate
 
         _maybe = await _get_agent_for_runtime(effective_agent)
         if _maybe is None:
@@ -1115,6 +1116,7 @@ Use ordinary Markdown when a visualization is not helpful.
         return await context.ask(question, options, multiple, recommended=recommended, header=header)
 
     async def _run():
+        nonlocal usage_flushed
         t0 = time.time()
         try:
             if not conv.title:
@@ -1216,27 +1218,11 @@ Use ordinary Markdown when a visualization is not helpful.
             except Exception:
                 logger.warning("Failed to emit stats event", exc_info=True)
 
-            try:
-                await context.event_bus.emit(
-                    AgentEvent(
-                        type=EventType.AGENT_END,
-                        data={
-                            **stats_data,
-                            "cancelled": bool(context.metadata.get("_run_cancelled")),
-                        },
-                    )
-                )
-            except Exception:
-                logger.warning("Failed to emit AGENT_END event", exc_info=True)
-
-            await persistence.finalize()
-
-            # Compression persistence is now handled inline by compress.py
-            # (persist_compression), so no post-run batch persist is needed.
-
-            # ── Persist per-iteration token usage to DB ──
-            # Most records were already flushed incrementally on ITERATION_END
-            # (_usage_flush_handler); this only writes the remaining tail.
+            # ── Persist remaining per-iteration / ACP token usage BEFORE AGENT_END ──
+            # Most LLM-loop records were already flushed incrementally on ITERATION_END;
+            # external (ACP) turns append their summary record at the end of the turn.
+            # Flushing here guarantees the DB already has the row when AGENT_END reaches
+            # the frontend and triggers the chat stats bar refresh.
             if context.usage_records[usage_flushed:]:
                 try:
                     from crabagent.core.database import token_usage_batch_create
@@ -1254,8 +1240,27 @@ Use ordinary Markdown when a visualization is not helpful.
                         for r in context.usage_records[usage_flushed:]
                     ]
                     await token_usage_batch_create(records)
+                    usage_flushed += len(records)
                 except Exception:
                     logger.debug("Failed to write token_usage", exc_info=True)
+
+            try:
+                await context.event_bus.emit(
+                    AgentEvent(
+                        type=EventType.AGENT_END,
+                        data={
+                            **stats_data,
+                            "cancelled": bool(context.metadata.get("_run_cancelled")),
+                        },
+                    )
+                )
+            except Exception:
+                logger.warning("Failed to emit AGENT_END event", exc_info=True)
+
+            await persistence.finalize()
+
+            # Compression persistence is now handled inline by compress.py
+            # (persist_compression), so no post-run batch persist is needed.
 
             # ── Persist execution spans to DB ──
             if context.spans:

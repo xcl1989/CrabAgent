@@ -611,3 +611,67 @@ async def test_cached_input_counts_once(tmp_path: Path, monkeypatch: pytest.Monk
     assert ctx.usage_records[0]["non_cached_tokens"] == 40
     # The capsule shows the occupancy agy sent (500), not the turn's cost.
     assert ctx.visible_tokens == 500
+
+
+async def test_multi_step_turn_uses_context_occupancy_and_counts_internal_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """On a multi-step ACP turn, ``final_usage.totalTokens`` is cumulative across all
+    internal LLM calls (easily exceeding the 1M context window), whereas ``usage_update.used``
+    is the real context-window occupancy. We must:
+    - keep ``visible_tokens`` at the last ``usage_update.used`` (not 4.4M),
+    - set ``context.iteration`` and ``call_count`` to the actual step count,
+    - resolve the real model advertised by ``session/new`` instead of ``agy-default``.
+    """
+    monkeypatch.setenv(
+        "FAKE_ACP_SCRIPT",
+        json.dumps(
+            [
+                {"notify": "tool_call", "title": "read", "kind": "read", "toolCallId": "c1"},
+                {"notify": "tool_call", "title": "search", "kind": "search", "toolCallId": "c2"},
+                {"notify": "usage_update", "usage": {"used": 120_000, "size": 1_048_576}},
+                {"notify": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": "ok"},
+                {"notify": "tool_call_update", "toolCallId": "c2", "status": "completed", "rawOutput": "ok"},
+                {"notify": "tool_call", "title": "edit", "kind": "read", "toolCallId": "c3"},
+                {"notify": "usage_update", "usage": {"used": 165_000, "size": 1_048_576}},
+                {"notify": "tool_call_update", "toolCallId": "c3", "status": "completed", "rawOutput": "ok"},
+                {"notify": "agent_message_chunk", "text": "All fixed."},
+                {"notify": "usage_update", "usage": {"used": 180_000, "size": 1_048_576}},
+            ]
+        ),
+    )
+    monkeypatch.setenv(
+        "FAKE_ACP_USAGE",
+        json.dumps(
+            {
+                "inputTokens": 51_889,
+                "cachedReadTokens": 4_376_772,
+                "outputTokens": 15_697,
+                "thoughtTokens": 5_620,
+                "totalTokens": 4_444_358,
+            }
+        ),
+    )
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    # Unconfigured model on the profile → must resolve to fake agent's currentValue ("gemini-a").
+    agent = _agent_def()
+    agent["model"] = ""
+    ctx = _Ctx(tmp_path)
+    await run_acp_turn(ctx, agent, "fix bugs")
+
+    assert ctx.metadata["resolved_model"] == "gemini-a"
+    assert ctx.visible_tokens == 180_000
+    assert ctx.iteration == 3
+    assert len(ctx.usage_records) == 1
+    rec = ctx.usage_records[0]
+    assert rec["iteration"] == 3
+    assert rec["call_count"] == 3
+    assert rec["prompt_tokens"] == 51_889 + 4_376_772
+    assert rec["cached_tokens"] == 4_376_772
+    assert rec["non_cached_tokens"] == 51_889
+    assert rec["completion_tokens"] == 15_697
+    assert rec["reasoning_tokens"] == 5_620
+    # No empty-record ITERATION_END spam on usage_update
+    assert "iteration_end" not in ctx.event_bus.types()

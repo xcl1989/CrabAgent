@@ -205,3 +205,54 @@ async def test_cached_and_non_cached_are_both_recorded(factory, monkeypatch):
     # And the session summary can still derive a meaningful cache-hit rate from it.
     summary = await db.token_usage_session_summary(1, "s-cached")
     assert summary["cache_hit_rate"] == round(13573 / 15735, 4)
+
+
+async def test_call_count_aggregates_multi_step_acp_turns(factory):
+    """One aggregate ACP row with call_count=12 must count as 12 LLM calls across all summaries."""
+    await db.token_usage_batch_create(
+        [
+            {
+                "user_id": 1,
+                "session_id": "s-multi",
+                "agent_name": "antigravity",
+                "model": "gemini-4-neon",
+                "provider": "antigravity-acp",
+                "prompt_tokens": 1_200_000,
+                "cached_tokens": 1_150_000,
+                "completion_tokens": 12_000,
+                "reasoning_tokens": 4_000,
+                "iteration": 12,
+                "call_count": 12,
+            },
+            {
+                "user_id": 1,
+                "session_id": "s-multi",
+                "agent_name": "default",
+                "model": "glm-5.4",
+                "provider": "ZAI",
+                "prompt_tokens": 100_000,
+                "cached_tokens": 90_000,
+                "completion_tokens": 1_000,
+                "reasoning_tokens": 500,
+                "iteration": 1,
+            },
+        ]
+    )
+
+    summary = await db.token_usage_session_summary(1, "s-multi")
+    assert summary["calls"] == 13
+
+    overview = await db.token_usage_overview(1, days=30)
+    assert overview["total_calls"] == 13
+    by_agent = {a["agent_name"]: a for a in overview["by_agent"]}
+    assert by_agent["antigravity"]["calls"] == 12
+    assert by_agent["default"]["calls"] == 1
+
+    sessions, _ = await db.token_usage_sessions(1, days=30)
+    assert sessions[0]["calls"] == 13
+
+    detail = await db.token_usage_session_detail(1, "s-multi")
+    assert detail is not None
+    assert detail["total"]["calls"] == 13
+    assert detail["records"][0]["call_count"] == 12
+    assert detail["records"][1]["call_count"] == 1

@@ -32,6 +32,41 @@ async def test_on_event_handles_agent_start(recorder, monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
+async def test_on_event_records_external_agent_name_and_final_model(recorder, monkeypatch: pytest.MonkeyPatch):
+    created = {}
+    finalized = {}
+
+    async def fake_create(**kwargs):
+        created.update(kwargs)
+        return 55
+
+    async def fake_finalize(**kwargs):
+        finalized.update(kwargs)
+
+    monkeypatch.setattr("crabagent.core.database.run_record_create", fake_create)
+    monkeypatch.setattr("crabagent.core.database.run_record_finalize", fake_finalize)
+
+    await recorder.on_event(
+        AgentEvent(
+            type=EventType.AGENT_START,
+            data={"agent": "antigravity", "model": "agy-default", "query": "check stats"},
+        )
+    )
+    assert created["agent_name"] == "antigravity"
+    assert created["task_summary"] == "check stats"
+
+    await recorder.on_event(
+        AgentEvent(
+            type=EventType.AGENT_END,
+            data={"model": "gemini-4-neon", "tokens": 180_000, "iterations": 6},
+        )
+    )
+    assert finalized["model"] == "gemini-4-neon"
+    assert finalized["tokens_used"] == 180_000
+    assert finalized["iterations"] == 6
+
+
+@pytest.mark.asyncio
 async def test_on_event_handles_tool_call(recorder, monkeypatch: pytest.MonkeyPatch):
     recorder._main_run_id = 1
 

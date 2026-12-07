@@ -171,23 +171,35 @@ async def _apply_session_options(
     sid_resp: Any,
     cfg: dict[str, Any],
     agent_def: dict[str, Any],
-) -> None:
+) -> str:
     """Apply model / thinking level / mode through ``session/set_config_option``.
 
     ``session/new`` returns ``configOptions`` with ids ``model``, ``thought_level`` and
     ``mode`` (Antigravity 1.5.x). We only send values the server listed, so an unknown
     model never aborts the turn.
 
+    Returns the effective active model name (preferring what was actually set or
+    advertised by the agent over a generic fallback).
+
     The session mode is the profile's ``session_mode`` (default ``default``) — never a
     per-call override, since it decides how much the agent does without asking. The user
     picks it on the Agents page. Commands that leave agy's sandbox still arrive here as
     ``session/request_permission`` and go to the user regardless of mode.
     """
+    fallback_model = effective_model(cfg, agent_def)
     if not agy_session_id or not isinstance(sid_resp, dict):
-        return
+        return fallback_model
     options = {
         str(o.get("id") or o.get("category")): o for o in sid_resp.get("configOptions") or [] if isinstance(o, dict)
     }
+
+    active_model = ""
+    if "model" in options:
+        active_model = str(options["model"].get("currentValue") or "").strip()
+    if not active_model and isinstance(sid_resp.get("models"), dict):
+        raw_current = str(sid_resp["models"].get("currentModelId") or "").strip()
+        if raw_current:
+            active_model = split_model_spec(raw_current)[0]
 
     def _allowed(opt: dict[str, Any]) -> set[str]:
         return {str(o.get("value") or o.get("id") or "") for o in opt.get("options") or [] if isinstance(o, dict)}
@@ -213,8 +225,12 @@ async def _apply_session_options(
                 {"sessionId": agy_session_id, "configId": _config_id(options[key]), "value": value},
                 timeout=SESSION_TIMEOUT,
             )
+            if key == "model":
+                active_model = value
         except ACPError as exc:
             logger.debug("ACP set_config_option %s=%s ignored: %s", key, value, exc.message)
+
+    return active_model or fallback_model
 
 
 OPTION_KEYS = frozenset({"model", "thinking_level", "default_model"})  # session_mode is profile-only
@@ -296,6 +312,11 @@ async def run_acp_sub_agent(
     detail_lines: list[str] = []
     last_flush = [0.0]
     pending_delta = [""]
+    in_prompt = False
+    usage_updates = 0
+    tool_batches = 0
+    in_tool_burst = False
+    actual_model = effective_model(cfg, agent_def)
 
     async def _flush_text(role: str) -> None:
         if pending_delta[0]:
@@ -308,9 +329,11 @@ async def run_acp_sub_agent(
             pending_delta[0] = ""
 
     async def _on_update(params: dict[str, Any]) -> None:
-        nonlocal stop_reason
+        nonlocal stop_reason, usage_updates, tool_batches, in_tool_burst
         su = params.get("sessionUpdate")
         if su == "agent_message_chunk":
+            if in_prompt:
+                in_tool_burst = False
             content = (params.get("content") or {}).get("text")
             if content:
                 text_parts.append(content)
@@ -320,6 +343,8 @@ async def run_acp_sub_agent(
                     last_flush[0] = now
                     await _flush_text("")
         elif su == "agent_thought_chunk":
+            if in_prompt:
+                in_tool_burst = False
             content = (params.get("content") or {}).get("text")
             if content:
                 pending_delta[0] += content
@@ -328,6 +353,9 @@ async def run_acp_sub_agent(
                     last_flush[0] = now
                     await _flush_text("thinking")
         elif su == "tool_call":
+            if in_prompt and not in_tool_burst:
+                tool_batches += 1
+                in_tool_burst = True
             tc = params.get("toolCallId") or ""
             title = clean_tool_title(params.get("title") or params.get("name") or "")
             kind = params.get("kind") or ""
@@ -361,6 +389,8 @@ async def run_acp_sub_agent(
             # Only surface terminal states; intermediate ones carry no result yet.
             if status not in ("completed", "failed", "cancelled", "error"):
                 return
+            if in_prompt:
+                in_tool_burst = False
             summary_parts: list[str] = []
             if params.get("rawOutput"):
                 summary_parts.append(str(params["rawOutput"]))
@@ -392,10 +422,12 @@ async def run_acp_sub_agent(
         elif su == "usage_update":
             # Antigravity flattens {used, size}; the spec nests them under "usage".
             u = params.get("usage") if isinstance(params.get("usage"), dict) else params
-            if isinstance(u.get("used"), int):
-                usage["used"] = u["used"]
-            if isinstance(u.get("size"), int):
-                usage["size"] = u["size"]
+            if in_prompt:
+                if isinstance(u.get("used"), int):
+                    usage["used"] = u["used"]
+                    usage_updates += 1
+                if isinstance(u.get("size"), int):
+                    usage["size"] = u["size"]
         elif su == "plan":
             entries = params.get("entries") or []
             lines = [f"- [{e.get('priority', '')}] {e.get('content', '')}" for e in entries if isinstance(e, dict)]
@@ -479,7 +511,9 @@ async def run_acp_sub_agent(
             sid_resp = await client.request("session/new", new_params, timeout=SESSION_TIMEOUT)
             agy_session_id = sid_resp.get("sessionId") if isinstance(sid_resp, dict) else None
 
-            await _apply_session_options(client, agy_session_id, sid_resp, cfg, agent_def)
+            actual_model = (
+                await _apply_session_options(client, agy_session_id, sid_resp, cfg, agent_def) or actual_model
+            )
 
             history_lines: list[str] = []
             if include_history and parent_context.messages:
@@ -502,6 +536,7 @@ async def run_acp_sub_agent(
             prompt_text = build_prompt(agent_def, task, shared_context, history_lines)
 
             await _flush_text("")
+            in_prompt = True
             result = await client.request(
                 "session/prompt",
                 {
@@ -536,11 +571,16 @@ async def run_acp_sub_agent(
             )
         # else: no final breakdown was sent (older agents) — keep whatever the
         # streamed usage_update reported rather than inventing a number.
+        steps = max(usage_updates, tool_batches + (1 if text_parts or not tool_calls else 0), 1)
         if _detail:
             try:
                 parent_context.usage_records.append(
                     {
-                        "iteration": 1,
+                        "agent_name": agent_name,
+                        "model": actual_model or "agy-default",
+                        "provider": "antigravity-acp",
+                        "iteration": steps,
+                        "call_count": steps,
                         "prompt_tokens": _uncached + _cached,
                         "cached_tokens": _cached,
                         "non_cached_tokens": _uncached,
@@ -581,7 +621,7 @@ async def run_acp_sub_agent(
                     success=stop_reason != "cancelled",
                     elapsed=elapsed,
                     tokens=int(usage.get("used") or 0),
-                    iterations=len(tool_calls),
+                    iterations=steps,
                 )
             except Exception:
                 logger.debug("Failed to record task for %s", agent_name)
@@ -595,10 +635,10 @@ async def run_acp_sub_agent(
                     "display_name": display_name,
                     "elapsed": elapsed,
                     "tokens": int(usage.get("used") or 0),
-                    "iterations": len(tool_calls),
+                    "iterations": steps,
                     "result": final_text,
                     "task": task[:200],
-                    "model": effective_model(cfg, agent_def),
+                    "model": actual_model,
                     "stop_reason": stop_reason,
                     "runtime": "acp",
                 },
@@ -614,9 +654,9 @@ async def run_acp_sub_agent(
                 "display_name": display_name,
                 "elapsed": elapsed,
                 "tokens": int(usage.get("used") or 0),
-                "iterations": len(tool_calls),
+                "iterations": steps,
                 "task": task[:200],
-                "model": effective_model(cfg, agent_def),
+                "model": actual_model,
                 "runtime": "acp",
             },
             ensure_ascii=False,
