@@ -11,11 +11,36 @@ public struct PendingApproval: Sendable, Equatable {
     public let runID: String
     public let executionID: String
     public let toolName: String
+    /// Skill identifier for `run_skill_script` (parsed from `"<skill>:<path>"`),
+    /// so the UI can offer "always trust this skill".
+    public let skillName: String?
     /// Human-readable summary (format + first line of content for
     /// artifacts; never the full payload).
     public let summary: String
     public let argumentsDigest: String
     public let expiresAt: Date
+
+    public init(
+        requestID: String,
+        taskID: String,
+        runID: String,
+        executionID: String,
+        toolName: String,
+        skillName: String? = nil,
+        summary: String,
+        argumentsDigest: String,
+        expiresAt: Date
+    ) {
+        self.requestID = requestID
+        self.taskID = taskID
+        self.runID = runID
+        self.executionID = executionID
+        self.toolName = toolName
+        self.skillName = skillName
+        self.summary = summary
+        self.argumentsDigest = argumentsDigest
+        self.expiresAt = expiresAt
+    }
 }
 
 /// Decision point for L2 actions. The coordinator calls `decide` *after*
@@ -42,9 +67,12 @@ public struct RefusingApprovalGate: ApprovalGate {
 /// the last committed checkpoint.
 public actor RunCoordinator {
     public struct Budget: Sendable, Equatable {
-        public var maxModelTurns: Int = 8
-        public var maxToolCalls: Int = 12
-        public init(maxModelTurns: Int = 8, maxToolCalls: Int = 12) {
+        /// Maximum model turns per run, or `nil` for unlimited.
+        public var maxModelTurns: Int?
+        /// Maximum tool calls per run, or `nil` for unlimited.
+        public var maxToolCalls: Int?
+        public static let unlimited = Budget(maxModelTurns: nil, maxToolCalls: nil)
+        public init(maxModelTurns: Int? = nil, maxToolCalls: Int? = nil) {
             self.maxModelTurns = maxModelTurns
             self.maxToolCalls = maxToolCalls
         }
@@ -147,7 +175,7 @@ public actor RunCoordinator {
         var turnIndex = 0
         var toolCallsUsed = 0
 
-        while turnIndex < budget.maxModelTurns {
+        while budget.maxModelTurns.map({ turnIndex < $0 }) ?? true {
             guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
             turnIndex += 1
             onStep(.modelTurnStarted(turnIndex))
@@ -227,7 +255,8 @@ public actor RunCoordinator {
                 )
                 let pending = PendingApproval(
                     requestID: request.id, taskID: ownerTaskID, runID: runID, executionID: executionID,
-                    toolName: call.name, summary: request.summary, argumentsDigest: digest, expiresAt: request.expiresAt
+                    toolName: call.name, skillName: Self.approvalSkillName(for: call),
+                    summary: request.summary, argumentsDigest: digest, expiresAt: request.expiresAt
                 )
                 guard (try? await store.commit(TaskMutations.requestUser(request, now: now()))) != nil else {
                     return .interrupted(reason: "could not persist approval request")
@@ -253,7 +282,7 @@ public actor RunCoordinator {
 
             for call in assembled.calls {
                 guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
-                guard toolCallsUsed < budget.maxToolCalls else {
+                if let maxToolCalls = budget.maxToolCalls, toolCallsUsed >= maxToolCalls {
                     return .interrupted(reason: "tool call budget exhausted")
                 }
                 toolCallsUsed += 1
@@ -352,19 +381,41 @@ public actor RunCoordinator {
         }
         if call.name == "run_skill_script" {
             let script = (dict["script"] as? String) ?? "未知脚本"
+            let displayScript: String
+            if let colon = script.firstIndex(of: ":") {
+                displayScript = String(script[script.index(after: colon)...])
+            } else {
+                displayScript = script
+            }
             let rawArgs = (dict["arguments"] as? [Any])?.map { String(describing: $0) } ?? []
             if rawArgs.isEmpty {
-                return "运行脚本：\(script)"
+                return "脚本：\(displayScript)"
             }
             let joined = rawArgs.joined(separator: " ")
-            let preview = joined.count > 120 ? String(joined.prefix(120)) + "…" : joined
-            return "运行脚本：\(script)\n参数：\(preview)"
+            let preview = joined.count > 160 ? String(joined.prefix(160)) + "…" : joined
+            return "脚本：\(displayScript)\n参数：\(preview)"
         }
         if call.name == "skill" {
             let name = (dict["name"] as? String) ?? ""
             return name.isEmpty ? "加载技能" : "加载技能：\(name)"
         }
         return call.name
+    }
+
+    public static func skillName(fromScriptID scriptID: String) -> String? {
+        guard let colon = scriptID.firstIndex(of: ":") else { return nil }
+        let name = String(scriptID[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    static func approvalSkillName(for call: ToolCallAssembler.AssembledCall) -> String? {
+        guard call.name == "run_skill_script",
+              let data = call.argumentsJSON.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let script = dict["script"] as? String else {
+            return nil
+        }
+        return Self.skillName(fromScriptID: script)
     }
 
     private func wireMessages(systemPrompt: String, history: [Message]) -> [JSONValue] {

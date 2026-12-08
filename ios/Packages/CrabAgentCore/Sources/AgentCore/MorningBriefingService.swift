@@ -72,9 +72,9 @@ public struct MorningBriefingService: Sendable {
 
         let req = TextCompletionRequest(
             systemPrompt: """
-            你是用户的随身个人助理。请根据今天的多源本地信息，提炼最多 3 条「今天最值得注意的关联或行动提醒」。
+            你是用户的随身个人助理。请根据今天及未来几天的多源本地信息，提炼最多 3 条「今天最值得注意的关联或提前准备提醒」。
             要求：
-            1. 只基于给出的事实，不要编造没发生的事；每条说明依据。
+            1. 只基于给出的事实，不要编造没发生的事；每条说明依据。若未来 1–2 天有重要日程需要今天提前准备，优先提示。
             2. 输出纯 JSON 数组，不要 Markdown 代码块，格式：
                [{"headline":"≤24字结论","rationale":"≤45字原因和建议","target_kind":"conversation|todo|note|none","target_id":"对应id或null"}]
             3. 如果信息不足以形成有价值关联，返回空数组 []。
@@ -91,7 +91,7 @@ public struct MorningBriefingService: Sendable {
     public static func buildPrompt(input: Input, now: Date) -> String {
         var sections: [String] = []
         if !input.scheduleLines.isEmpty {
-            sections.append("【今日日程】\n" + input.scheduleLines.prefix(8).joined(separator: "\n"))
+            sections.append("【近期日程（含未来几天）】\n" + input.scheduleLines.prefix(10).joined(separator: "\n"))
         }
         if !input.openTodos.isEmpty {
             let df = DateFormatter()

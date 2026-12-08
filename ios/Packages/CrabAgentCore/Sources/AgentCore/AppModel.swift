@@ -80,6 +80,22 @@ public final class AppModel {
             /// by a modal. `choices` are the paired desktops; tapping one
             /// resumes the pending approval.
             case handoff(summary: String, choices: [HandoffChoice], decided: Bool)
+            /// An L2 tool action waiting for inline confirmation in the chat
+            /// stream (no modal system alert).
+            case approval(
+                requestID: String,
+                toolName: String,
+                skillName: String?,
+                summary: String,
+                outcome: ApprovalOutcome
+            )
+        }
+
+        public enum ApprovalOutcome: String, Sendable, Equatable {
+            case pending
+            case approved
+            case approvedAlways
+            case declined
         }
 
         public struct HandoffChoice: Sendable, Equatable, Identifiable {
@@ -342,6 +358,22 @@ public final class AppModel {
         guard let index = liveItems.firstIndex(where: { $0.id == id }),
               case .handoff(let summary, let choices, _) = liveItems[index].kind else { return }
         liveItems[index].kind = .handoff(summary: summary, choices: approved ? [] : choices, decided: true)
+        transcriptRevision &+= 1
+    }
+
+    /// Mark an inline approval card as decided so it stops offering buttons.
+    public func resolveApprovalCard(_ id: UUID, outcome: TranscriptItem.ApprovalOutcome) {
+        guard let index = liveItems.firstIndex(where: { $0.id == id }),
+              case .approval(let requestID, let toolName, let skillName, let summary, _) = liveItems[index].kind else {
+            return
+        }
+        liveItems[index].kind = .approval(
+            requestID: requestID,
+            toolName: toolName,
+            skillName: skillName,
+            summary: summary,
+            outcome: outcome
+        )
         transcriptRevision &+= 1
     }
 

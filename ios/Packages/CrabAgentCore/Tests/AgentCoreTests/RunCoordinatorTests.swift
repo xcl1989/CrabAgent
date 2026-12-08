@@ -136,3 +136,48 @@ func toolScoping() async {
     let truncated = await registry.execute(name: "read_document", argumentsJSON: "{\"document_id\":\"doc1\",\"limit\":5}")
     #expect(truncated.ok && truncated.output.contains("已截断"))
 }
+
+@Test("default budget allows long multi-turn and multi-tool runs without artificial caps")
+func defaultBudgetUnlimited() async throws {
+    let store = try await startStore()
+    var turns: [Int: [ProviderEvent]] = [:]
+    for i in 1...15 {
+        turns[i] = [call("call_\(i)", "list_documents", "{}"), .turnFinished(finishReason: "tool_calls")]
+    }
+    turns[16] = [.textDelta("长任务完成"), .turnFinished(finishReason: "stop")]
+
+    let budget = RunCoordinator.Budget()
+    #expect(budget.maxModelTurns == nil)
+    #expect(budget.maxToolCalls == nil)
+
+    let outcome = await RunCoordinator(store: store, transport: ScriptedTransport(turns: turns), tools: docTools())
+        .run(runID: "r1", history: [.user("做个长任务")], systemPrompt: "")
+    guard case .completed(let text) = outcome else { Issue.record("expected completed, got \(outcome)"); return }
+    #expect(text == "长任务完成")
+    let count = try await store.read { $0.invocations.count }
+    #expect(count == 15)
+}
+
+@Test("explicit budget caps still interrupt when configured")
+func explicitBudgetCapsEnforced() async throws {
+    let store1 = try await startStore(runID: "r-turn")
+    let turns: [Int: [ProviderEvent]] = [
+        1: [call("c1", "list_documents", "{}"), .turnFinished(finishReason: "tool_calls")],
+        2: [call("c2", "list_documents", "{}"), .turnFinished(finishReason: "tool_calls")],
+        3: [.textDelta("done"), .turnFinished(finishReason: "stop")],
+    ]
+    let turnLimited = await RunCoordinator(
+        store: store1, transport: ScriptedTransport(turns: turns), tools: docTools(),
+        budget: .init(maxModelTurns: 2, maxToolCalls: nil)
+    ).run(runID: "r-turn", history: [.user("hi")], systemPrompt: "")
+    guard case .interrupted(let turnReason) = turnLimited else { Issue.record("expected turn limit interruption"); return }
+    #expect(turnReason.contains("model turn budget"))
+
+    let store2 = try await startStore(runID: "r-tool")
+    let toolLimited = await RunCoordinator(
+        store: store2, transport: ScriptedTransport(turns: turns), tools: docTools(),
+        budget: .init(maxModelTurns: nil, maxToolCalls: 1)
+    ).run(runID: "r-tool", history: [.user("hi")], systemPrompt: "")
+    guard case .interrupted(let toolReason) = toolLimited else { Issue.record("expected tool limit interruption"); return }
+    #expect(toolReason.contains("tool call budget"))
+}

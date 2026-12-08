@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 /// and pull skills from a paired Mac.
 struct SkillsPanelView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SkillScriptTrustStore.self) private var scriptTrust
     @State private var selectedSkill: Skill?
     @State private var creatingNew = false
     @State private var importingFile = false
@@ -33,6 +34,27 @@ struct SkillsPanelView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+            }
+
+            if !model.skills.isEmpty {
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { scriptTrust.autoRunAll },
+                        set: { scriptTrust.setAutoRunAll($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自动运行全部技能脚本")
+                            Text("开启后，所有已安装技能的脚本都会直接执行")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("skills-auto-run-all")
+                } header: {
+                    Text("脚本执行权限")
+                } footer: {
+                    Text("关闭时，未信任技能首次运行脚本会在对话内联卡片中询问，可点「始终允许」按技能记住。")
                 }
             }
 
@@ -81,6 +103,13 @@ struct SkillsPanelView: View {
                                             .padding(.horizontal, 6).padding(.vertical, 1)
                                             .background(Color.purple.opacity(0.14), in: Capsule())
                                             .foregroundStyle(.purple)
+                                        if scriptTrust.isAutoApproved(skillName: skill.name) {
+                                            Text("自动运行")
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(.green)
+                                        }
                                     }
                                     Spacer()
                                     Text(skill.updatedAt, style: .relative)
@@ -155,6 +184,7 @@ struct SkillsPanelView: View {
     private func deleteSkill(_ skill: Skill) {
         do {
             try model.deleteSkill(name: skill.name)
+            scriptTrust.removeTrust(for: skill.name)
         } catch {
             noticeIsError = true
             notice = error.localizedDescription
@@ -215,6 +245,7 @@ struct SkillsPanelView: View {
 
 struct SkillEditorSheet: View {
     @Environment(AppModel.self) private var model
+    @Environment(SkillScriptTrustStore.self) private var scriptTrust
     @Environment(\.dismiss) private var dismiss
     let skill: Skill?
 
@@ -262,6 +293,29 @@ struct SkillEditorSheet: View {
                             Text(descriptionText)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                            let scriptCount = model.skillPackages.entryPoints(skill: skill.name).count
+                            if scriptCount > 0 {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Toggle(isOn: Binding(
+                                        get: { scriptTrust.autoRunAll || scriptTrust.isTrusted(skillName: skill.name) },
+                                        set: { scriptTrust.setTrusted($0, for: skill.name) }
+                                    )) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("始终自动运行此技能脚本")
+                                                .font(.subheadline.weight(.medium))
+                                            Text(scriptTrust.autoRunAll
+                                                ? "已通过「全部技能自动运行」总开关放行"
+                                                : "开启后，该技能的 \(scriptCount) 个脚本运行前不再询问")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .disabled(scriptTrust.autoRunAll)
+                                    .tint(.teal)
+                                }
+                                .padding(12)
+                                .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
                             Divider()
                             MarkdownMessageView(text: content)
                         }

@@ -127,9 +127,11 @@ struct Phase1UpgradeTests {
             ConversationMessage(conversationID: "c", seq: 5, role: .user, content: "图三", attachments: [att3]),
         ]
 
+        #expect(ContextBudget.defaultContextLimit == 1_000_000)
+
         let prepared = await ContextBudget.prepare(
             storedMessages: msgs, existingSummary: nil, compressedUpToSeq: 0,
-            systemPrompt: "sys", contextLimit: 32_768,
+            systemPrompt: "sys", contextLimit: ContextBudget.defaultContextLimit,
             imageLoader: { "B64_\($0.id)" }, transport: nil
         )
         #expect(prepared.messages.count == 5)

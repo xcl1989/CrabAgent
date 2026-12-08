@@ -13,6 +13,7 @@ struct CrabAgentApp: App {
     @State private var suggestions: SuggestionCenter
     @State private var briefings: BriefingStore
     @State private var identity: AssistantIdentity
+    @State private var scriptTrust: SkillScriptTrustStore
     private let notificationRouter = NotificationRouter()
     private let shareInbox: ShareInbox?
 
@@ -89,10 +90,13 @@ struct CrabAgentApp: App {
         _briefings = State(initialValue: briefingStore)
         #if DEBUG
         let identityStore = AssistantIdentity(defaults: testRoot.flatMap { UserDefaults(suiteName: $0.lastPathComponent) })
+        let trustStore = SkillScriptTrustStore(defaults: testRoot.flatMap { UserDefaults(suiteName: $0.lastPathComponent) } ?? .standard)
         #else
         let identityStore = AssistantIdentity()
+        let trustStore = SkillScriptTrustStore()
         #endif
         _identity = State(initialValue: identityStore)
+        _scriptTrust = State(initialValue: trustStore)
         notificationRouter.attach(suggestionCenter)
         #if DEBUG
         if let title = env["UITEST_SEED_EVENT"], !title.isEmpty {
@@ -130,6 +134,7 @@ struct CrabAgentApp: App {
                 .environment(suggestions)
                 .environment(briefings)
                 .environment(identity)
+                .environment(scriptTrust)
         }
     }
 }

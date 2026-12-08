@@ -13,7 +13,7 @@ import WorkStore
 ///    older messages beyond `keepRecentMessages` are compressed into a rolling
 ///    `<earlier-conversation-summary>` (or safely trimmed if offline/failing).
 public enum ContextBudget: Sendable {
-    public static let defaultContextLimit = 32_768
+    public static let defaultContextLimit = 1_000_000
     public static let compressionRatio = 0.75
     public static let keepRecentMessages = 6
     public static let maxImageUserTurns = 2

@@ -174,7 +174,7 @@ private struct ProviderEditorSheet: View {
                             Text("关闭 (off)").tag("off")
                         }
 
-                        TextField("上下文上限（可选，默认 32768）", text: $contextLimitText)
+                        TextField("上下文上限（可选，默认 1000000）", text: $contextLimitText)
                             .keyboardType(.numberPad)
                     }
 

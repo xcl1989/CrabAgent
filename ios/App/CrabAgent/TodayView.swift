@@ -14,11 +14,13 @@ struct TodayView: View {
     let onNotes: () -> Void
     let onSettings: () -> Void
     let onOpenSuggestion: (String) -> Void
+    let onOpenEvent: (SystemSchedule.Entry) -> Void
     let onTellAssistant: () -> Void
     let onSearch: () -> Void
     @State private var addReminder = false
     @State private var showVoiceNote = false
     @State private var showWeeklyReview = false
+    @State private var showFullSchedule = false
     @State private var morningBriefing: MorningBriefing?
     @State private var loadingBriefing = false
     @State private var pending = 0
@@ -96,6 +98,18 @@ struct TodayView: View {
             }
             .sheet(isPresented: $showWeeklyReview) {
                 WeeklyReviewSheet()
+            }
+            .sheet(isPresented: $showFullSchedule) {
+                ScheduleDetailSheet(
+                    onOpenEvent: { event in
+                        showFullSchedule = false
+                        onOpenEvent(event)
+                    },
+                    onManage: {
+                        showFullSchedule = false
+                        onSettings()
+                    }
+                )
             }
             .sheet(isPresented: $addReminder) {
                 ReminderEditor(initialTitle: pendingPrefill?.title ?? "", initialDue: pendingPrefill?.due ?? .now.addingTimeInterval(3600)) { draft in
@@ -318,18 +332,25 @@ struct TodayView: View {
 
     private var scheduleCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 12) {
                 Label("今日日程", systemImage: "calendar").font(.headline)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
                 if schedule.state == .ready {
+                    if schedule.mode == .basic {
+                        Button("显示详情") { schedule.setMode(.detailed) }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.teal)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("schedule-show-details")
+                    }
                     Button("管理", action: onSettings).font(.subheadline)
                         .frame(minHeight: 44).accessibilityLabel("管理日历显示")
                 }
             }
             switch schedule.state {
             case .unconnected:
-                Text("连接后可以直接看今天的安排。日历内容只在本机显示，不发给 AI。")
+                Text("连接后可直接查看今天及未来几天的安排，提前做好准备。日程详情仅保存在本机。")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Button(schedule.requestingCalendar ? "正在连接…" : "连接日历") {
                     _Concurrency.Task { await schedule.connectCalendar() }
@@ -339,43 +360,175 @@ struct TodayView: View {
                     .font(.subheadline).foregroundStyle(.secondary)
                 Button("打开系统设置") { openAppSettings() }.buttonStyle(.bordered)
             case .ready:
-                if schedule.busy.isEmpty && schedule.entries.isEmpty {
-                    Text(schedule.mode == .basic ? "今天没有忙碌时段。" : "今天没有日程。")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                Picker("日程范围", selection: Binding(
+                    get: { schedule.horizon },
+                    set: { schedule.setHorizon($0) }
+                )) {
+                    ForEach(SystemSchedule.Horizon.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
                 }
-                ForEach(schedule.busy.prefix(4), id: \.start) { slot in
-                    Label("\(timeRange(start: slot.start, end: slot.end)) · 忙碌", systemImage: "clock")
-                        .font(.subheadline)
-                }
-                ForEach(schedule.entries.prefix(4)) { event in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(event.title).font(.subheadline.weight(.semibold))
-                        Text(event.isAllDay ? "全天" : timeRange(start: event.start, end: event.end))
-                            .font(.caption).foregroundStyle(.secondary)
-                        if let location = event.location, !location.isEmpty {
-                            Text(location).font(.caption).foregroundStyle(.secondary)
-                        }
-                        if !event.attendees.isEmpty {
-                            Text(event.attendees.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.privacySensitive()
-                }
-                let hidden = max(schedule.busy.count, schedule.entries.count) - 4
-                if hidden > 0 {
-                    Text("另有 \(hidden) 项，请在系统日历查看。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("schedule-horizon-picker")
+
+                scheduleContent
             }
         }
         .themeCard()
     }
 
-    private func timeRange(start: Date, end: Date) -> String {
+    private static let maxInlineScheduleItems = 6
+
+    @ViewBuilder
+    private var scheduleContent: some View {
+        let visible = schedule.visibleDays
+        let totalItems = visible.reduce(0) { $0 + (schedule.mode == .basic ? $1.busy.count : $1.entries.count) }
+
+        if totalItems == 0 {
+            Text(emptyScheduleText)
+                .font(.subheadline).foregroundStyle(.secondary)
+        } else {
+            let slices = slicedScheduleDays(from: visible, limit: Self.maxInlineScheduleItems)
+            if schedule.horizon != .today, let first = visible.first, first.isEmpty {
+                Text(schedule.mode == .basic ? "今天没有忙碌时段" : "今天没有日程")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(slices.enumerated()), id: \.element.bucket.id) { index, slice in
+                    if index > 0 { Divider() }
+                    VStack(alignment: .leading, spacing: 8) {
+                        if schedule.horizon != .today {
+                            Text(daySectionTitle(for: slice.bucket.date))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(slice.bucket.isToday ? .teal : .secondary)
+                        }
+                        if schedule.mode == .basic {
+                            ForEach(slice.busy, id: \.start) { slot in
+                                Label("\(timeRange(start: slot.start, end: slot.end, on: slice.bucket.date)) · 忙碌", systemImage: "clock")
+                                    .font(.subheadline)
+                            }
+                        } else {
+                            ForEach(slice.entries) { event in
+                                scheduleEventRow(event, on: slice.bucket.date)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if totalItems > Self.maxInlineScheduleItems {
+                Button { showFullSchedule = true } label: {
+                    HStack {
+                        Text("查看全部 \(totalItems) 项日程")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
+                    .foregroundStyle(.teal)
+                    .padding(.top, 2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("schedule-show-all")
+            }
+        }
+
+        if schedule.mode == .basic {
+            Text("当前仅显示忙碌时段，点「显示详情」可查看具体内容与准备建议。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private struct ScheduleDaySlice {
+        let bucket: SystemSchedule.DayBucket
+        let busy: [BusyBlock]
+        let entries: [SystemSchedule.Entry]
+    }
+
+    private func slicedScheduleDays(from buckets: [SystemSchedule.DayBucket], limit: Int) -> [ScheduleDaySlice] {
+        var remaining = limit
+        var result: [ScheduleDaySlice] = []
+        for bucket in buckets where remaining > 0 {
+            if schedule.mode == .basic {
+                guard !bucket.busy.isEmpty else { continue }
+                let take = Array(bucket.busy.prefix(remaining))
+                remaining -= take.count
+                result.append(ScheduleDaySlice(bucket: bucket, busy: take, entries: []))
+            } else {
+                guard !bucket.entries.isEmpty else { continue }
+                let take = Array(bucket.entries.prefix(remaining))
+                remaining -= take.count
+                result.append(ScheduleDaySlice(bucket: bucket, busy: [], entries: take))
+            }
+        }
+        return result
+    }
+
+    private var emptyScheduleText: String {
+        switch (schedule.horizon, schedule.mode) {
+        case (.today, .basic): return "今天没有忙碌时段。"
+        case (.today, _): return "今天没有日程。"
+        case (let horizon, .basic): return "未来 \(horizon.rawValue) 天没有忙碌时段。"
+        case (let horizon, _): return "未来 \(horizon.rawValue) 天没有日程。"
+        }
+    }
+
+    private func scheduleEventRow(_ event: SystemSchedule.Entry, on day: Date) -> some View {
+        Button { onOpenEvent(event) } label: {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(event.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                    Text(event.isAllDay ? "全天" : timeRange(start: event.start, end: event.end, on: day))
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let location = event.location, !location.isEmpty {
+                        Text(location).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !event.attendees.isEmpty {
+                        Text(event.attendees.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .privacySensitive()
+                Spacer(minLength: 6)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 4)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func daySectionTitle(for date: Date) -> String {
+        Self.formatDaySectionTitle(date, relativeTo: schedule.day)
+    }
+
+    static func formatDaySectionTitle(_ date: Date, relativeTo anchor: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
+        let zh = Locale(identifier: "zh_CN")
+        let mdWeek = date.formatted(.dateTime.month().day().weekday(.abbreviated).locale(zh))
+        let startAnchor = calendar.startOfDay(for: anchor)
+        let startDate = calendar.startOfDay(for: date)
+        let diff = calendar.dateComponents([.day], from: startAnchor, to: startDate).day
+        switch diff {
+        case 0: return "今天 · \(mdWeek)"
+        case 1: return "明天 · \(mdWeek)"
+        case 2: return "后天 · \(mdWeek)"
+        default: return mdWeek
+        }
+    }
+
+    static func formatTimeRange(start: Date, end: Date, on day: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
         let format = Date.FormatStyle().hour().minute()
-        let day = Calendar.current.dateInterval(of: .day, for: schedule.day)
-        let startText = day.map { start < $0.start } == true ? "00:00" : start.formatted(format)
-        let endText = day.map { end >= $0.end } == true ? "当日结束" : end.formatted(format)
+        let interval = calendar.dateInterval(of: .day, for: day)
+        let startText = interval.map { start < $0.start } == true ? "00:00" : start.formatted(format)
+        let endText = interval.map { end >= $0.end } == true ? "当日结束" : end.formatted(format)
         return "\(startText)–\(endText)"
+    }
+
+    private func timeRange(start: Date, end: Date, on day: Date? = nil) -> String {
+        Self.formatTimeRange(start: start, end: end, on: day ?? schedule.day)
     }
 
     private var morningBriefingTrigger: some View {
@@ -460,14 +613,31 @@ struct TodayView: View {
         defer { loadingBriefing = false }
         let scheduleLines: [String]
         if schedule.state == .ready {
+            let lookaheadDays = Array(schedule.days.prefix(3))
             if schedule.mode == .detailed {
-                scheduleLines = schedule.entries.prefix(6).map { e in
-                    let time = e.isAllDay ? "全天" : timeRange(start: e.start, end: e.end)
-                    let loc = e.location.map { " @ \($0)" } ?? ""
-                    return "\(time) \(e.title)\(loc)"
+                var lines: [String] = []
+                for bucket in lookaheadDays {
+                    let dayLabel = Self.formatDaySectionTitle(bucket.date, relativeTo: schedule.day)
+                    for e in bucket.entries {
+                        let time = e.isAllDay ? "全天" : timeRange(start: e.start, end: e.end, on: bucket.date)
+                        let loc = e.location.map { " @ \($0)" } ?? ""
+                        lines.append("\(dayLabel) \(time) \(e.title)\(loc)")
+                        if lines.count >= 10 { break }
+                    }
+                    if lines.count >= 10 { break }
                 }
+                scheduleLines = lines
             } else if schedule.mode == .basic {
-                scheduleLines = schedule.busy.prefix(6).map { "\(timeRange(start: $0.start, end: $0.end)) 忙碌时段" }
+                var lines: [String] = []
+                for bucket in lookaheadDays {
+                    let dayLabel = Self.formatDaySectionTitle(bucket.date, relativeTo: schedule.day)
+                    for slot in bucket.busy {
+                        lines.append("\(dayLabel) \(timeRange(start: slot.start, end: slot.end, on: bucket.date)) 忙碌时段")
+                        if lines.count >= 10 { break }
+                    }
+                    if lines.count >= 10 { break }
+                }
+                scheduleLines = lines
             } else {
                 scheduleLines = []
             }
@@ -560,6 +730,89 @@ struct ReminderEditor: View {
                 }
             }
         }
+    }
+}
+
+struct ScheduleDetailSheet: View {
+    @Environment(SystemSchedule.self) private var schedule
+    @Environment(\.dismiss) private var dismiss
+    let onOpenEvent: (SystemSchedule.Entry) -> Void
+    let onManage: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if schedule.mode == .basic {
+                    Section {
+                        HStack {
+                            Text("当前仅显示忙碌时段")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("显示详情") { schedule.setMode(.detailed) }
+                                .font(.subheadline.weight(.semibold))
+                                .tint(.teal)
+                        }
+                    }
+                }
+                let nonEmptyDays = schedule.days.filter { !$0.isEmpty }
+                if nonEmptyDays.isEmpty {
+                    Section {
+                        Text(schedule.mode == .basic ? "未来 7 天没有忙碌时段。" : "未来 7 天没有日程。")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(nonEmptyDays) { bucket in
+                        Section(TodayView.formatDaySectionTitle(bucket.date, relativeTo: schedule.day)) {
+                            if schedule.mode == .basic {
+                                ForEach(bucket.busy, id: \.start) { slot in
+                                    Label("\(TodayView.formatTimeRange(start: slot.start, end: slot.end, on: bucket.date)) · 忙碌", systemImage: "clock")
+                                        .font(.subheadline)
+                                }
+                            } else {
+                                ForEach(bucket.entries) { event in
+                                    Button { onOpenEvent(event) } label: {
+                                        HStack(alignment: .top, spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(event.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                Text(event.isAllDay ? "全天" : TodayView.formatTimeRange(start: event.start, end: event.end, on: bucket.date))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                if let location = event.location, !location.isEmpty {
+                                                    Text(location).font(.caption).foregroundStyle(.secondary)
+                                                }
+                                                if !event.attendees.isEmpty {
+                                                    Text(event.attendees.joined(separator: "、"))
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .privacySensitive()
+                                            Spacer(minLength: 6)
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                                .padding(.top, 4)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("未来 7 天日程")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) { Button("管理", action: onManage) }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 

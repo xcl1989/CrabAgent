@@ -15,6 +15,7 @@ struct RootView: View {
     @State private var bootstrapped = false
     @State private var showingConversations = false
     @State private var personalPath: [PersonalPage] = []
+    @State private var settingsPath: [SettingsRoute] = []
     private enum PersonalPage: Hashable { case memories, artifacts, notes(String?) }
     @State private var ready = false
     @State private var voiceTrigger = 0
@@ -36,8 +37,9 @@ struct RootView: View {
                 onContinue: continueChat,
                 onMemories: { tab = .personal; personalPath = [.memories] },
                 onNotes: { tab = .personal; personalPath = [.notes(nil)] },
-                onSettings: { tab = .settings },
+                onSettings: { tab = .settings; settingsPath = [.schedule] },
                 onOpenSuggestion: { openBriefing(id: $0) },
+                onOpenEvent: { openBriefing(for: $0) },
                 onTellAssistant: { tab = .personal; profileAddingRequested += 1 },
                 onSearch: { showingSearch = true },
                 prefillReminder: todayReminder,
@@ -51,7 +53,7 @@ struct RootView: View {
                 .tabItem { Label("助手", systemImage: "bubble.left.and.bubble.right") }.tag(Tab.chat)
             personalView
                 .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(Tab.personal)
-            SettingsView()
+            SettingsView(path: $settingsPath)
                 .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
         }
         .tint(.teal)
@@ -60,7 +62,7 @@ struct RootView: View {
             refresh: drainSharesIfReady, isImporting: model.isImportingShare,
             error: $shareError, hasFailedItems: !failedShares.isEmpty, discard: discardFailedShares
         ))
-        .approvalSheet()
+        .approvalSheet(isOnChatTab: tab == .chat, onGoToChat: { tab = .chat })
         .sheet(isPresented: $showingSearch) {
             SearchView(
                 tab: $tab,
@@ -313,6 +315,33 @@ struct RootView: View {
         let whereLine = whereLine(for: suggestion)
         let local = Briefing.LocalBrief(item: item, relatedFollowUps: related, whenLine: when, whereLine: whereLine)
         briefings.open(local, id: id)
+        showBriefing = true
+    }
+
+    private func openBriefing(for event: SystemSchedule.Entry) {
+        let item = Briefing.Item(
+            title: event.title,
+            start: event.start,
+            end: event.end,
+            location: event.location,
+            kind: .event,
+            hasDetail: schedule.mode == .detailed
+        )
+        let related = model.activeConversations
+            .filter { $0.followUp == true }
+            .map { Briefing.FollowUpRef(conversationID: $0.id, title: $0.title) }
+        let zh = Locale(identifier: "zh_CN")
+        let when: String
+        if event.isAllDay {
+            when = TodayView.formatDaySectionTitle(event.start, relativeTo: schedule.day) + " · 全天"
+        } else {
+            let dayPart = TodayView.formatDaySectionTitle(event.start, relativeTo: schedule.day)
+            let timePart = event.start.formatted(Date.FormatStyle().hour().minute().locale(zh))
+                + "–" + event.end.formatted(Date.FormatStyle().hour().minute().locale(zh))
+            when = "\(dayPart) \(timePart)"
+        }
+        let local = Briefing.LocalBrief(item: item, relatedFollowUps: related, whenLine: when, whereLine: event.location)
+        briefings.open(local, id: "event:\(event.id)")
         showBriefing = true
     }
 

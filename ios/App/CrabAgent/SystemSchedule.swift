@@ -18,6 +18,21 @@ final class SystemSchedule: ReminderWriting {
         }
     }
 
+    enum Horizon: Int, CaseIterable, Identifiable {
+        case today = 1
+        case threeDays = 3
+        case sevenDays = 7
+
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .today: "今天"
+            case .threeDays: "3 天"
+            case .sevenDays: "7 天"
+            }
+        }
+    }
+
     enum CalendarState: Equatable { case unconnected, blocked, ready }
 
     struct Entry: Identifiable, Equatable {
@@ -28,6 +43,51 @@ final class SystemSchedule: ReminderWriting {
         let title: String
         let location: String?
         let attendees: [String]
+        let notes: String?
+
+        init(
+            id: String,
+            start: Date,
+            end: Date,
+            isAllDay: Bool,
+            title: String,
+            location: String?,
+            attendees: [String],
+            notes: String? = nil
+        ) {
+            self.id = id
+            self.start = start
+            self.end = end
+            self.isAllDay = isAllDay
+            self.title = title
+            self.location = location
+            self.attendees = attendees
+            self.notes = notes
+        }
+    }
+
+    struct DayBucket: Identifiable, Equatable {
+        let date: Date
+        let isToday: Bool
+        let busy: [BusyBlock]
+        let entries: [Entry]
+
+        var id: Date { date }
+        var isEmpty: Bool { busy.isEmpty && entries.isEmpty }
+    }
+
+    /// Raw event snapshot decoupled from EKEvent so multi-day grouping and
+    /// privacy filtering can be unit-tested without EventKit permissions.
+    struct RawEvent: Equatable {
+        let id: String
+        let start: Date
+        let end: Date
+        let isAllDay: Bool
+        let title: String
+        let location: String?
+        let attendees: [String]
+        let notes: String?
+        let isFree: Bool
     }
 
     enum Failure: LocalizedError {
@@ -46,9 +106,12 @@ final class SystemSchedule: ReminderWriting {
     private let store = EKEventStore()
     private let defaults: UserDefaults
     private(set) var mode: Mode
+    private(set) var horizon: Horizon
     private(set) var state: CalendarState = .unconnected
     private(set) var busy: [BusyBlock] = []
     private(set) var entries: [Entry] = []
+    /// Multi-day schedule buckets starting at today (up to 7 days).
+    private(set) var days: [DayBucket] = []
     /// Events in the next 24 h that carry a title (detailed mode only).
     private(set) var upcoming: [Entry] = []
     /// Bumped on every `refresh()` so observers recompute suggestions when
@@ -57,8 +120,17 @@ final class SystemSchedule: ReminderWriting {
     private(set) var day = Date.now
     private(set) var requestingCalendar = false
 
+    static let maxLookaheadDays = Horizon.sevenDays.rawValue
+    private static let horizonKey = "localCalendarHorizonDays"
+
+    var visibleDays: [DayBucket] {
+        Array(days.prefix(horizon.rawValue))
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        let savedHorizon = defaults.integer(forKey: Self.horizonKey)
+        self.horizon = Horizon(rawValue: savedHorizon) ?? .threeDays
         #if DEBUG
         if let forced = ProcessInfo.processInfo.environment["UITEST_CALENDAR_MODE"],
            let forcedMode = Mode(rawValue: forced) {
@@ -76,6 +148,11 @@ final class SystemSchedule: ReminderWriting {
         refresh()
     }
 
+    func setHorizon(_ horizon: Horizon) {
+        self.horizon = horizon
+        defaults.set(horizon.rawValue, forKey: Self.horizonKey)
+    }
+
     func connectCalendar() async {
         guard !requestingCalendar else { return }
         requestingCalendar = true
@@ -84,7 +161,7 @@ final class SystemSchedule: ReminderWriting {
             _ = try? await store.requestFullAccessToEvents()
         }
         if mode == .off {
-            setMode(.basic)
+            setMode(.detailed)
             return
         }
         refresh()
@@ -94,6 +171,7 @@ final class SystemSchedule: ReminderWriting {
         day = now
         busy = []
         entries = []
+        days = []
         upcoming = []
         dataRevision &+= 1
         guard mode != .off else { state = .unconnected; return }
@@ -101,33 +179,111 @@ final class SystemSchedule: ReminderWriting {
         case .denied, .restricted, .writeOnly: state = .blocked; return
         default: break
         }
-        guard Self.calendarAuthorized, let interval = calendar.dateInterval(of: .day, for: now) else {
+        guard Self.calendarAuthorized,
+              let firstDay = calendar.dateInterval(of: .day, for: now),
+              let rangeEnd = calendar.date(byAdding: .day, value: Self.maxLookaheadDays, to: firstDay.start) else {
             state = .unconnected
             return
         }
         state = .ready
-        let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: nil)
-        let events = store.events(matching: predicate).filter { $0.status != .canceled && $0.startDate < interval.end && $0.endDate > interval.start }
-        if mode == .basic {
-            busy = BusyBlock.merged(events.filter { $0.availability != .free }.compactMap {
-                BusyBlock(start: $0.startDate, end: $0.endDate)
-            }, within: interval)
-        } else {
-            let horizon = now.addingTimeInterval(24 * 3600)
-            let upcomingPredicate = store.predicateForEvents(withStart: now, end: horizon, calendars: nil)
-            upcoming = store.events(matching: upcomingPredicate)
-                .filter { $0.status != .canceled && $0.endDate > now && !$0.isAllDay }
-                .sorted { $0.startDate < $1.startDate }
-                .map { Entry(id: "\($0.calendarItemIdentifier):\($0.startDate.timeIntervalSinceReferenceDate)",
-                             start: $0.startDate, end: $0.endDate, isAllDay: false,
-                             title: $0.title ?? "未命名日程", location: $0.location, attendees: []) }
-            entries = events.sorted { $0.startDate < $1.startDate }.map { event in
-                Entry(id: "\(event.calendarItemIdentifier):\(event.startDate.timeIntervalSinceReferenceDate)",
-                      start: event.startDate, end: event.endDate, isAllDay: event.isAllDay,
-                      title: event.title ?? "未命名日程", location: event.location,
-                      attendees: event.attendees?.compactMap(\.name) ?? [])
+        let predicate = store.predicateForEvents(withStart: firstDay.start, end: rangeEnd, calendars: nil)
+        let rawEvents = store.events(matching: predicate)
+            .filter { $0.status != .canceled && $0.startDate < rangeEnd && ($0.endDate > firstDay.start || $0.startDate >= firstDay.start) }
+            .map { event in
+                RawEvent(
+                    id: "\(event.calendarItemIdentifier):\(event.startDate.timeIntervalSinceReferenceDate)",
+                    start: event.startDate,
+                    end: event.endDate,
+                    isAllDay: event.isAllDay,
+                    title: event.title ?? "未命名日程",
+                    location: event.location,
+                    attendees: event.attendees?.compactMap(\.name) ?? [],
+                    notes: event.notes,
+                    isFree: event.availability == .free
+                )
+            }
+        let buckets = Self.groupIntoDays(
+            rawEvents: rawEvents,
+            mode: mode,
+            now: now,
+            dayCount: Self.maxLookaheadDays,
+            calendar: calendar
+        )
+        days = buckets
+        busy = buckets.first?.busy ?? []
+        entries = buckets.first?.entries ?? []
+
+        if mode == .detailed {
+            let upcomingEnd = now.addingTimeInterval(24 * 3600)
+            upcoming = rawEvents
+                .filter { $0.start < upcomingEnd && $0.end > now && !$0.isAllDay }
+                .sorted { $0.start < $1.start }
+                .map {
+                    Entry(
+                        id: $0.id,
+                        start: $0.start,
+                        end: $0.end,
+                        isAllDay: false,
+                        title: $0.title,
+                        location: $0.location,
+                        attendees: $0.attendees,
+                        notes: $0.notes
+                    )
+                }
+        }
+    }
+
+    nonisolated static func groupIntoDays(
+        rawEvents: [RawEvent],
+        mode: Mode,
+        now: Date,
+        dayCount: Int,
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> [DayBucket] {
+        guard mode != .off,
+              dayCount > 0,
+              let firstDay = calendar.dateInterval(of: .day, for: now) else {
+            return []
+        }
+        var buckets: [DayBucket] = []
+        buckets.reserveCapacity(dayCount)
+        for offset in 0..<dayCount {
+            guard let date = calendar.date(byAdding: .day, value: offset, to: firstDay.start),
+                  let interval = calendar.dateInterval(of: .day, for: date) else {
+                continue
+            }
+            let dayEvents = rawEvents.filter { event in
+                event.start < interval.end && (event.end > interval.start || (event.end == event.start && event.start >= interval.start))
+            }
+            if mode == .basic {
+                let blocks = BusyBlock.merged(
+                    dayEvents.filter { !$0.isFree }.compactMap { BusyBlock(start: $0.start, end: $0.end) },
+                    within: interval
+                )
+                buckets.append(DayBucket(date: interval.start, isToday: offset == 0, busy: blocks, entries: []))
+            } else {
+                let entries = dayEvents
+                    .sorted { lhs, rhs in
+                        if lhs.isAllDay != rhs.isAllDay { return lhs.isAllDay }
+                        if lhs.start != rhs.start { return lhs.start < rhs.start }
+                        return lhs.title < rhs.title
+                    }
+                    .map { event in
+                        Entry(
+                            id: "\(event.id)@\(offset)",
+                            start: event.start,
+                            end: event.end,
+                            isAllDay: event.isAllDay,
+                            title: event.title,
+                            location: event.location,
+                            attendees: event.attendees,
+                            notes: event.notes
+                        )
+                    }
+                buckets.append(DayBucket(date: interval.start, isToday: offset == 0, busy: [], entries: entries))
             }
         }
+        return buckets
     }
 
     func addReminderFromUI(_ draft: ReminderDraft) async throws {

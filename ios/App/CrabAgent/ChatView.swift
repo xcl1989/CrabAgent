@@ -677,6 +677,14 @@ private struct TranscriptRow: View {
                 .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
         case .handoff(let summary, let choices, let decided):
             HandoffCard(summary: summary, choices: choices, decided: decided)
+        case .approval(let requestID, let toolName, let skillName, let summary, let outcome):
+            InlineApprovalCard(
+                requestID: requestID,
+                toolName: toolName,
+                skillName: skillName,
+                summary: summary,
+                outcome: outcome
+            )
         }
     }
 
@@ -1213,5 +1221,166 @@ struct HandoffCard: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+/// Unified inline confirmation card for all L2 actions (skill scripts, todos,
+/// reminders, artifacts, skills) — no blocking system alerts.
+struct InlineApprovalCard: View {
+    let requestID: String
+    let toolName: String
+    let skillName: String?
+    let summary: String
+    let outcome: AppModel.TranscriptItem.ApprovalOutcome
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label(title, systemImage: icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                if let skillName, !skillName.isEmpty {
+                    Text(skillName)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.purple)
+                }
+                Spacer(minLength: 4)
+            }
+
+            Text(summary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+
+            switch outcome {
+            case .pending:
+                actionButtons
+            case .approved:
+                Label("已允许", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+            case .approvedAlways:
+                Label(
+                    skillName.map { "已允许，后续自动运行「\($0)」脚本" } ?? "已允许并记住信任",
+                    systemImage: "checkmark.shield.fill"
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.teal)
+            case .declined:
+                Label("已取消", systemImage: "xmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.teal.opacity(outcome == .pending ? 0.28 : 0.12), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("inline-approval-\(toolName)")
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    postDecision(approved: true, trustSkillAlways: nil)
+                } label: {
+                    Text(confirmLabel)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+                .accessibilityIdentifier("approval-confirm")
+
+                Button {
+                    postDecision(approved: false, trustSkillAlways: nil)
+                } label: {
+                    Text(cancelLabel)
+                        .font(.subheadline)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("approval-cancel")
+            }
+
+            if toolName == "run_skill_script", let skillName, !skillName.isEmpty {
+                Button {
+                    postDecision(approved: true, trustSkillAlways: skillName)
+                } label: {
+                    Label("始终允许「\(skillName)」", systemImage: "checkmark.shield")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                }
+                .buttonStyle(.bordered)
+                .tint(.teal)
+                .accessibilityIdentifier("approval-trust-skill")
+            }
+        }
+    }
+
+    private func postDecision(approved: Bool, trustSkillAlways: String?) {
+        NotificationCenter.default.post(
+            name: .crabApprovalDecided,
+            object: InlineApprovalDecision(
+                requestID: requestID,
+                approved: approved,
+                trustSkillAlways: trustSkillAlways
+            )
+        )
+    }
+
+    private var icon: String {
+        switch toolName {
+        case "run_skill_script": return "terminal"
+        case "create_reminder": return "bell.badge"
+        case "create_todo": return "checklist"
+        case "complete_todo": return "checkmark.circle"
+        case "create_skill": return "wand.and.stars"
+        default: return "doc.badge.plus"
+        }
+    }
+
+    private var title: String {
+        switch toolName {
+        case "run_skill_script": return "运行技能脚本"
+        case "create_reminder": return "添加到提醒事项"
+        case "create_todo": return "添加待办"
+        case "complete_todo": return "标记待办已完成"
+        case "create_skill": return "保存技能"
+        default: return "保存成果"
+        }
+    }
+
+    private var confirmLabel: String {
+        switch toolName {
+        case "run_skill_script": return "运行一次"
+        case "create_reminder": return "添加提醒"
+        case "create_todo": return "添加待办"
+        case "complete_todo": return "标记完成"
+        case "create_skill": return "保存技能"
+        default: return "保存成果"
+        }
+    }
+
+    private var cancelLabel: String {
+        switch toolName {
+        case "create_reminder", "create_todo": return "不添加"
+        case "create_skill": return "不保存"
+        case "complete_todo", "run_skill_script": return "取消"
+        default: return "不保存"
+        }
     }
 }

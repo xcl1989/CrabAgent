@@ -1,9 +1,14 @@
 import AgentCore
 import SwiftUI
 
+enum SettingsRoute: Hashable {
+    case schedule
+}
+
 /// Main Settings screen: core connections up top with live status, secondary
 /// preferences tucked into subpages, no inline tutorials or walls of text.
 struct SettingsView: View {
+    @Binding var path: [SettingsRoute]
     @Environment(AppModel.self) private var model
     @Environment(SystemSchedule.self) private var schedule
     @Environment(AssistantIdentity.self) private var identity
@@ -12,7 +17,7 @@ struct SettingsView: View {
     private var activeLink: DesktopLink { model.desktops.activeLink ?? model.desktop }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
                 Section {
                     NavigationLink(destination: ProviderSettingsView()) {
@@ -82,6 +87,12 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .schedule:
+                    ScheduleSettingsView(schedule: schedule)
+                }
+            }
             .onAppear { openAfterShare = ShareOpenPreference.enabled }
         }
     }
