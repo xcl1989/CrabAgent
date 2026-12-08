@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.5] — Full-stack performance & anti-jank optimization (2026-12-08)
+
+### Performance
+
+- **SSE & network responsiveness.**
+  - Fixed a 0–3s stall when delivering critical cards (`tool_confirm_request`, `user_input_request`, `memory_references`) on an idle stream: `serve/api/event.py` now waits concurrently on both `critical_queue` and `stream_queue` with zero message loss instead of blocking in `wait_for(stream_queue.get(), timeout=3.0)`.
+  - Stopped broadcasting high-frequency streaming deltas (`text_delta`, `thinking_delta`, `sub_agent_text_delta`, `compress_delta`, `bash_output`, `doc_op_delta`, `doc_op_preview`) to `/api/events/global`, preventing global SSE queue saturation and cross-window churn.
+  - Deduplicated per-window global SSE connections into a shared reference-counted singleton (`connectGlobalSSE`), and moved `WorkStatusProvider` out of the desktop pet window and login page — freeing HTTP/1.1 connection pool slots in Electron.
+  - Subscribed `_sse_forward` first on `EventBus` (`prepend=True`) so streaming tokens and UI events are forwarded ahead of database persistence/recorder listeners.
+- **Frontend rendering, streaming & typing smoothness.**
+  - Restored `React.memo` effectiveness on `MessageItem`: memoized callbacks in `ChatPage`, switched `ChatPanel` tool pairing from $O(N^2)$ to $O(N)$ with `WeakMap`-stabilized tuple references, cached `citationsByMessage` by structural signature (`citationsSignature`), hoisted `ExecutionTreeToggle`, and stopped the 300ms sub-agent polling interval for completed historical sub-agent cards.
+  - Eliminated idle full-tree re-renders caused by `/health` (3s) and `/agents/monitor` (5s) polling: state updates now skip unchanged values, `/health` stops polling after startup grace once FTS is idle, and background polls pause while the tab is hidden.
+  - Skipped synchronous `rehype-highlight` tokenization during streaming (`isStreaming === true`) in `RichMarkdown` (hoisting plugin arrays and wrapping in `React.memo`), running full syntax highlighting once streaming completes.
+  - Fixed `sseEventToMessages` cloning the `messages` array on unhandled SSE events and added `compress_delta` to `createStreamEventBatcher`.
+  - Replaced $O(N^2)$ slice-based ANSI/OSC parsing in `terminalOutput` with linear sticky/indexed regexes and an $O(1)$ fast path for plain text.
+  - Eliminated per-keystroke forced synchronous layout reflow in `Textarea` (`autoGrow` now coalesces via `requestAnimationFrame` and only resets height when shrinking), coalesced `ChatPanel` auto-scroll / `ResizeObserver` into a single `rAF`, and scoped `background-attachment: fixed` strictly to `html[data-custom-bg="true"]` while removing global `text-rendering: optimizeLegibility`.
+- **Electron main process.**
+  - Replaced per-line synchronous `fs.appendFileSync` on Python stdout/stderr with batched async log writes (flushed synchronously on quit) and debounced main-window `resize`/`move` state writes (`window-state.json`).
+- **Backend SQLite, caching & event-loop offloading.**
+  - Added per-connection SQLite `connect` PRAGMAs (`synchronous=NORMAL`, `cache_size=-32000`, `temp_store=MEMORY`, `busy_timeout=30000`) and 9 composite indexes across `messages`, `conversations`, `token_usage`, `agent_runs`, `background_start_commands`, and `tasks`.
+  - Batched `PersistenceListener._flush()` into a single `commit()` per batch (`save_message(..., commit=False)`), and throttled paired mobile device `last_used_at` writes to once every 60s while preserving per-request revocation checks.
+  - Added in-memory caching for encryption key / `Fernet`, 5s mtime throttling for `i18n._load()`, single-copy `ToolRegistry.tool_defs()`, and mtime-keyed caching + `asyncio.to_thread` offloading for `discover_skills()`.
+  - Offloaded `SessionMemory._ranked()` (`jieba` tokenization, corpus DF, candidate scoring, with `_query_word_order` hoisted out of the candidate loop), memory vector cosine scoring (plus bulk `access_count` `UPDATE`), and FTS query segmentation to `asyncio.to_thread`; skipped redundant full-table `LIKE '%q%'` scans when FTS5 already fills `limit` distinct sessions.
+
+### Improved
+
+- **Chat stats bar live refresh:** Refreshes on usage and turn-completion events with debouncing instead of lagging behind until turn end.
+- **iOS (`ios/`, source only):** Multi-day schedule support, inline approvals with skill trust, and relaxed run limits.
+
+---
+
 ## [0.20.4] — On-device skill scripts on iOS, Antigravity usage accounting fix (2026-12-07)
 
 ### Added

@@ -9,6 +9,9 @@ def _default_db_url() -> str:
     return f"sqlite+aiosqlite:///{d / 'crabagent.db'}"
 
 
+_ENCRYPTION_KEY_CACHE: dict[Path, str] = {}
+
+
 class Settings(BaseSettings):
     model_config = {
         "env_prefix": "CRAB_",
@@ -109,13 +112,21 @@ class Settings(BaseSettings):
     def get_encryption_key(self) -> str:
         if self.encryption_key:
             return self.encryption_key
+        home = Path.home()
+        cached = _ENCRYPTION_KEY_CACHE.get(home)
+        if cached:
+            return cached
         key_path = self._user_config_dir() / "encryption_key"
         if key_path.exists():
-            return key_path.read_text().strip()
+            key = key_path.read_text().strip()
+            if key:
+                _ENCRYPTION_KEY_CACHE[home] = key
+            return key
         from cryptography.fernet import Fernet
 
         key = Fernet.generate_key().decode()
         key_path.write_text(key)
+        _ENCRYPTION_KEY_CACHE[home] = key
         return key
 
     def save_last_model(self, model: str) -> None:

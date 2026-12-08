@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 
 from sqlalchemy import select, text
@@ -85,7 +86,7 @@ async def search_history(
     limit = max(1, min(limit, 20))
     ws_filter = "AND c.workspace = :workspace" if workspace else ""
     current_filter = "AND c.session_id != :exclude_session_id" if exclude_session_id else ""
-    tokenized = segment(query).strip() or query
+    tokenized = (await asyncio.to_thread(segment, query)).strip() or query
     fts_query = " ".join(f"{token}*" for token in tokenized.split())
     params: dict[str, object] = {"user_id": user_id, "limit": limit, "query": fts_query, "like_query": f"%{query}%"}
     if workspace:
@@ -136,11 +137,16 @@ async def search_history(
             fts_rows = (await db.execute(fts_sql, params)).fetchall()
         except Exception:
             fts_rows = []
-        try:
-            like_rows = (await db.execute(like_sql, params)).fetchall()
-        except Exception:
-            like_rows = []
-        title_rows = (await db.execute(title_sql, params)).fetchall()
+        # Skip expensive full-table LIKE scan when FTS5 already filled `limit` distinct sessions
+        fts_sessions = {row[0] for row in fts_rows}
+        like_rows = []
+        if len(fts_sessions) < limit:
+            try:
+                like_rows = (await db.execute(like_sql, params)).fetchall()
+            except Exception:
+                like_rows = []
+        matched_sessions = fts_sessions | {row[0] for row in like_rows}
+        title_rows = (await db.execute(title_sql, params)).fetchall() if len(matched_sessions) < limit else []
 
     results: list[HistorySearchResult] = []
     seen: set[str] = set()

@@ -7,7 +7,6 @@ import App from "./App";
 import { ThemeProvider } from "./lib/theme";
 import { Toaster } from "./components/ui/Toast";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
-import { WorkStatusProvider } from "./hooks/useWorkStatus";
 import { api } from "./api/client";
 import { bootstrapPetAuth } from "./lib/pets/bootstrapPetAuth";
 
@@ -16,9 +15,7 @@ function mountApp() {
     <StrictMode>
       <ThemeProvider>
         <AppErrorBoundary>
-          <WorkStatusProvider>
-            <App />
-          </WorkStatusProvider>
+          <App />
         </AppErrorBoundary>
         <Toaster />
       </ThemeProvider>

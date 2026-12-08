@@ -29,4 +29,11 @@ describe("terminal output", () => {
   it("preserves Unicode and normal bracketed output", () => {
     expect(terminalOutput("[stderr]\n中文🙂 [91m literal")).toBe("[stderr]\n中文🙂 [91m literal");
   });
+  it("handles large ANSI-heavy output in linear time", () => {
+    const chunk = "\x1b[32mok\x1b[0m \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\n";
+    const big = chunk.repeat(4000);
+    const out = terminalOutput(big);
+    expect(out.startsWith("ok link\nok link\n")).toBe(true);
+    expect(out.split("\n")).toHaveLength(4001);
+  });
 });

@@ -98,8 +98,11 @@ class EventBus:
         self._emit_count = 0
         self._emit_warn_threshold = 0.01
 
-    def subscribe(self, callback) -> None:
-        self._listeners.append(callback)
+    def subscribe(self, callback, *, prepend: bool = False) -> None:
+        if prepend:
+            self._listeners.insert(0, callback)
+        else:
+            self._listeners.append(callback)
 
     def unsubscribe(self, callback) -> None:
         try:

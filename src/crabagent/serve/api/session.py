@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -220,10 +221,10 @@ async def search_sessions(
     seen = set()
     items = []
 
-    # Tokenize query with jieba for CJK-aware FTS5 search
+    # Tokenize query with jieba off the event loop for CJK-aware FTS5 search
     from crabagent.core.fts import segment as _segment
 
-    tokenized_q = _segment(q).strip() or q
+    tokenized_q = (await asyncio.to_thread(_segment, q)).strip() or q
     # Use prefix matching (*) so partial token search works
     # e.g. "项目" → "项目*" matches token "项目管理"
     fts_query = " ".join(t + "*" for t in tokenized_q.split()) if tokenized_q else tokenized_q
@@ -253,28 +254,31 @@ async def search_sessions(
     except Exception:
         cjk_rows = []
 
-    # 2) LIKE search (catches anything FTS5 misses)
-    like_sql = text(f"""
-        SELECT c.session_id, c.title, m.content, m.role, c.updated_at
-        FROM messages m
-        JOIN conversations c ON m.conversation_id = c.id
-        WHERE c.user_id = :user_id
-          AND c.history_searchable = 1
-          AND m.content LIKE :like_q
-          {ws_filter}
-          AND m.role IN ('user', 'assistant')
-          AND m.compressed = 0
-        ORDER BY c.updated_at DESC
-        LIMIT :lim
-    """)
-    like_params: dict = {"like_q": f"%{q}%", "user_id": user.id, "lim": limit}
-    if workspace:
-        like_params["workspace"] = workspace
-    try:
-        result = await db.execute(like_sql, like_params)
-        like_rows = result.fetchall()
-    except Exception:
-        like_rows = []
+    # 2) LIKE fallback only when FTS5 didn't already fill `limit` distinct sessions
+    cjk_distinct_sessions = len({row[0] for row in cjk_rows})
+    like_rows = []
+    if cjk_distinct_sessions < limit:
+        like_sql = text(f"""
+            SELECT c.session_id, c.title, m.content, m.role, c.updated_at
+            FROM messages m
+            JOIN conversations c ON m.conversation_id = c.id
+            WHERE c.user_id = :user_id
+              AND c.history_searchable = 1
+              AND m.content LIKE :like_q
+              {ws_filter}
+              AND m.role IN ('user', 'assistant')
+              AND m.compressed = 0
+            ORDER BY c.updated_at DESC
+            LIMIT :lim
+        """)
+        like_params: dict = {"like_q": f"%{q}%", "user_id": user.id, "lim": limit}
+        if workspace:
+            like_params["workspace"] = workspace
+        try:
+            result = await db.execute(like_sql, like_params)
+            like_rows = result.fetchall()
+        except Exception:
+            like_rows = []
 
     # 3) Merge: FTS5 first (ranked), then LIKE (deduplicated)
     for row in cjk_rows + like_rows:

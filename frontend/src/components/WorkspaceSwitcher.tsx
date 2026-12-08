@@ -48,6 +48,7 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
   useEffect(() => {
     let cancelled = false;
     const poll = async () => {
+      if (document.visibilityState === "hidden") return;
       try {
         const monitors = await getAgentMonitor();
         if (cancelled) return;
@@ -57,7 +58,14 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
             counts[monitor.workspace] = (counts[monitor.workspace] || 0) + 1;
           }
         }
-        setActiveByWorkspace(counts);
+        setActiveByWorkspace((prev) => {
+          const prevKeys = Object.keys(prev);
+          const nextKeys = Object.keys(counts);
+          if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === counts[k])) {
+            return prev;
+          }
+          return counts;
+        });
       } catch { /* Non-essential status indicator. */ }
     };
     poll();
@@ -70,12 +78,28 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
   useEffect(() => {
     let cancelled = false;
     const poll = async () => {
+      if (document.visibilityState === "hidden") return;
       try {
         const { workspaces } = await getAttentionByWorkspace();
         if (cancelled) return;
         const map: Record<string, WorkspaceAttention> = {};
         for (const item of workspaces) map[item.workspace] = item;
-        setAttentionByWorkspace(map);
+        setAttentionByWorkspace((prev) => {
+          const prevKeys = Object.keys(prev);
+          const nextKeys = Object.keys(map);
+          if (
+            prevKeys.length === nextKeys.length &&
+            nextKeys.every(
+              (k) =>
+                prev[k]?.status === map[k].status &&
+                prev[k]?.priority === map[k].priority &&
+                prev[k]?.count === map[k].count,
+            )
+          ) {
+            return prev;
+          }
+          return map;
+        });
       } catch { /* Non-essential badge. */ }
     };
     poll();

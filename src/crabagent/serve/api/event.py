@@ -132,26 +132,52 @@ async def event_stream(
         except Exception:
             logger.debug("Failed to re-emit pending confirms", exc_info=True)
 
+        deferred_stream_event = None
         try:
             while True:
                 if await request.is_disconnected():
                     break
-                # Check critical queue first (non-blocking)
+                # Check critical queue first (non-blocking), then buffered/ready stream events.
+                event = None
                 try:
                     event = critical_queue.get_nowait()
                 except asyncio.QueueEmpty:
-                    # Wait on stream queue, but periodically re-check
-                    # critical queue so urgent events (user_input_request,
-                    # tool_confirm_request) are delivered promptly.
-                    event = None
-                    while event is None:
+                    if deferred_stream_event is not None:
+                        event = deferred_stream_event
+                        deferred_stream_event = None
+                    else:
                         try:
-                            event = await asyncio.wait_for(stream_queue.get(), timeout=3.0)
-                        except TimeoutError:
-                            # Re-check critical queue on timeout
+                            event = stream_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            # Wait on BOTH queues concurrently so critical events
+                            # (tool_confirm_request, user_input_request, memory_references)
+                            # wake immediately even when the stream queue is idle.
+                            crit_task = asyncio.create_task(critical_queue.get())
+                            strm_task = asyncio.create_task(stream_queue.get())
                             try:
-                                event = critical_queue.get_nowait()
-                            except asyncio.QueueEmpty:
+                                done, pending = await asyncio.wait(
+                                    {crit_task, strm_task},
+                                    timeout=15.0,
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                            except BaseException:
+                                crit_task.cancel()
+                                strm_task.cancel()
+                                await asyncio.gather(crit_task, strm_task, return_exceptions=True)
+                                raise
+
+                            for task in pending:
+                                task.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+
+                            if crit_task in done and not crit_task.cancelled():
+                                event = crit_task.result()
+                                if strm_task in done and not strm_task.cancelled():
+                                    deferred_stream_event = strm_task.result()
+                            elif strm_task in done and not strm_task.cancelled():
+                                event = strm_task.result()
+                            else:
                                 # Refresh this queue's liveness timestamp. SSE
                                 # forwarders (prompt._sse_forward) garbage-collect
                                 # entries idle for >60s, and keepalives are emitted
@@ -169,6 +195,7 @@ async def event_stream(
                                         time.time(),
                                     )
                                 yield f"event: keepalive\ndata: {json.dumps({'ts': time.time()})}\n\n"
+                                continue
                 if isinstance(event, AgentEvent):
                     try:
                         yield event.to_sse()

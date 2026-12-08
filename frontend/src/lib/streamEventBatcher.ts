@@ -1,6 +1,6 @@
 import type { SSEEvent } from "../api/events";
 
-const DELTA_TYPES = new Set(["text_delta", "thinking_delta", "bash_output"]);
+const DELTA_TYPES = new Set(["text_delta", "thinking_delta", "bash_output", "compress_delta"]);
 
 // Coalesce consecutive text chunks, but never move them past a structural event.
 export function createStreamEventBatcher(deliver: (event: SSEEvent) => void, delay = 50) {

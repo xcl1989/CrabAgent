@@ -21,6 +21,8 @@ async def save_message(
     branch_id: str = "main",
     parent_id: int | None = None,
     agent: str = "default",
+    *,
+    commit: bool = True,
 ) -> Message:
     msg = Message(
         conversation_id=conversation_id,
@@ -36,8 +38,11 @@ async def save_message(
         agent=agent,
     )
     db.add(msg)
-    await db.commit()
-    await db.refresh(msg)
+    if commit:
+        await db.commit()
+        await db.refresh(msg)
+    else:
+        await db.flush()
     return msg
 
 

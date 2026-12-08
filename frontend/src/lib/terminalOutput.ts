@@ -1,5 +1,12 @@
+const CSI_RE = /([0-?]*)([ -/]*)([@-~])/y;
+const OSC_END_RE = /\x07|\x1b\\/g;
+const CONTROL_CHAR_RE = /[\x00-\x09\x0b-\x1f\x7f\x9b]/;
+
 /** Render terminal controls as plain text, never HTML or executable links. */
 export function terminalOutput(raw: string): string {
+  // Fast path: plain text (with optional LF newlines) needs no terminal emulation.
+  if (!CONTROL_CHAR_RE.test(raw)) return raw;
+
   const lines: string[][] = [[]];
   let row = 0;
   let column = 0;
@@ -13,7 +20,8 @@ export function terminalOutput(raw: string): string {
     // CSI includes colors, erase-line, and cursor movement used by progress UIs.
     const csiStart = raw.startsWith("\x1b[", i) ? 2 : c === "\x9b" ? 1 : 0;
     if (csiStart) {
-      const match = raw.slice(i + csiStart).match(/^([0-?]*)([ -/]*)([@-~])/);
+      CSI_RE.lastIndex = i + csiStart;
+      const match = CSI_RE.exec(raw);
       if (!match) break; // An escape sequence split across SSE chunks is not visible yet.
       const params = match[1].split(";").map((v) => Number(v) || 0);
       const amount = Math.min(params[0] || 1, 10000);
@@ -46,10 +54,10 @@ export function terminalOutput(raw: string): string {
     }
     if (raw.startsWith("\x1b]", i)) {
       // OSC titles and hyperlinks: discard metadata but retain the link label.
-      const end = raw.slice(i + 2).search(/\x07|\x1b\\/);
-      if (end < 0) break;
-      const pos = i + 2 + end;
-      i = pos + (raw[pos] === "\x07" ? 1 : 2);
+      OSC_END_RE.lastIndex = i + 2;
+      const oscMatch = OSC_END_RE.exec(raw);
+      if (!oscMatch) break;
+      i = oscMatch.index + oscMatch[0].length;
       continue;
     }
     if (c === "\x1b") {

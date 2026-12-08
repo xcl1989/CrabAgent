@@ -58,8 +58,10 @@ async def get_current_user(
         user = await get_user_by_id(db, user_id)
         if not user or not user.enabled:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or disabled")
-        row.last_used_at = datetime.datetime.now()
-        await db.commit()
+        now_dt = datetime.datetime.now()
+        if row.last_used_at is None or (now_dt - row.last_used_at).total_seconds() >= 60:
+            row.last_used_at = now_dt
+            await db.commit()
         return user
 
     now = time.time()

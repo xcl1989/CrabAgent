@@ -100,15 +100,15 @@ class ToolRegistry:
             if t.name in excluded:
                 continue
             desc = t.description
-            params = t.parameters
+            # Single deep copy per tool to avoid mutating registered defaults
+            # (previously copied twice when locale != 'en').
+            params = copy.deepcopy(t.parameters)
 
             if locale != "en":
                 translated = translate_tool(t.name, locale)
                 if translated:
                     desc = translated.get("description", desc)
                     if "params" in translated and "properties" in params:
-                        # Deep copy params to avoid mutating registered defaults
-                        params = copy.deepcopy(params)
                         for pname, ptrans in translated["params"].items():
                             if pname in params.get("properties", {}):
                                 # ptrans can be a dict with "description" key, or a plain string
@@ -119,7 +119,6 @@ class ToolRegistry:
             # Display metadata belongs to the wrapper, not the tool/MCP handler.
             # A plain "summary" key is used because models reproduce it reliably;
             # tools that declare a real "summary" parameter keep their own schema.
-            params = copy.deepcopy(params)
             properties = params.setdefault("properties", {})
             if "summary" not in properties:
                 properties["summary"] = {

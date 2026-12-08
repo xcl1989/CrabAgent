@@ -553,7 +553,7 @@ Use ordinary Markdown when a visualization is not helpful.
     from crabagent.core.agent.skill.loader import discover_skills, register_skill_tool
 
     skill_dirs = settings.skill_discovery_dirs()
-    skills = discover_skills(skill_dirs)
+    skills = await asyncio.to_thread(discover_skills, skill_dirs)
     if skills:
         register_skill_tool(context.tool_registry, skills)
 
@@ -756,7 +756,19 @@ Use ordinary Markdown when a visualization is not helpful.
     _throttle_until: dict[str, float] = {}
     _THROTTLE_INTERVAL = 0.1
     _THROTTLED_EVENTS: set[str] = set()
-    _SKIP_GLOBAL_EVENTS: set[str] = {EventType.COLLABORATION_ACTIVITY, EventType.MEMORY_REFERENCES}
+    _SKIP_GLOBAL_EVENTS: set[str] = {
+        EventType.COLLABORATION_ACTIVITY,
+        EventType.MEMORY_REFERENCES,
+        EventType.TEXT_DELTA,
+        EventType.TEXT_DONE,
+        EventType.THINKING_DELTA,
+        EventType.THINKING_DONE,
+        EventType.SUB_AGENT_TEXT_DELTA,
+        EventType.COMPRESS_DELTA,
+        EventType.BASH_OUTPUT,
+        EventType.DOC_OP_DELTA,
+        EventType.DOC_OP_PREVIEW,
+    }
     _last_stale_cleanup = time.time()
 
     _CRITICAL_EVENT_TYPES = {EventType.TOOL_CONFIRM_REQUEST, EventType.USER_INPUT_REQUEST, EventType.MEMORY_REFERENCES}
@@ -903,7 +915,9 @@ Use ordinary Markdown when a visualization is not helpful.
             _last_stale_cleanup = now
             await asyncio.sleep(0)
 
-    context.event_bus.subscribe(_sse_forward)
+    # Subscribe SSE forwarding FIRST so live streaming tokens and lifecycle
+    # cards reach UI queues before DB persistence / recorder / usage handlers.
+    context.event_bus.subscribe(_sse_forward, prepend=True)
 
     import base64 as _b64
     import re as _re

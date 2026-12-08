@@ -512,7 +512,9 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
     return updated;
   }
 
-  return updated;
+  // Unhandled events (agent_start, iteration_start/end, doc_op_*, goal_*, etc.)
+  // must return the original array reference so React skips unnecessary re-renders.
+  return messages;
 }
 
 export function dbMessagesToChat(msgs: Message[]): ChatMessage[] {

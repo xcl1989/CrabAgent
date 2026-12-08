@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RichMarkdown } from "./RichMarkdown";
-import { citationsByMessage, citationUrl } from "./webCitations";
+import { citationsByMessage, citationsSignature, citationUrl } from "./webCitations";
 import { dbMessagesToChat, sseEventToMessages } from "../../lib/messageTransforms";
 
 vi.mock("../../api/client", () => ({ api: {} }));
@@ -69,5 +69,17 @@ describe("inline web citations", () => {
       { id: 2, sequence: 2, role: "assistant", content: answer, created_at: null },
     ]);
     expect(citationsByMessage(restored).get("db-2")?.has(url)).toBe(true);
+  });
+
+  it("keeps signature stable during text streaming and preserves unchanged citation map references", () => {
+    const tool = { id: "t1", role: "tool_result", content: search, tool_name: "web_search" };
+    const firstMsgs = [tool, { id: "a1", role: "assistant", content: "partial" }];
+    const streamedMsgs = [tool, { id: "a1", role: "assistant", content: "partial + more streamed tokens" }];
+    expect(citationsSignature(streamedMsgs)).toBe(citationsSignature(firstMsgs));
+
+    const map1 = citationsByMessage(firstMsgs);
+    const nextTurnMsgs = [...streamedMsgs, { id: "u2", role: "user", content: "follow-up" }, { id: "a2", role: "assistant", content: "ok" }];
+    const map2 = citationsByMessage(nextTurnMsgs, map1);
+    expect(map2.get("a1")).toBe(map1.get("a1"));
   });
 });

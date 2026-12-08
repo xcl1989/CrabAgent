@@ -54,6 +54,8 @@ _LOCALE_DIR = _resolve_locale_dir()
 _translations: dict[str, dict] = {}
 # Track file modification times so we can auto-reload when JSON is updated
 _translation_mtimes: dict[str, float] = {}
+_translation_checked_at: dict[str, float] = {}
+_STAT_TTL_SECONDS = 5.0
 
 # Weekday names indexed by locale -> weekday number (0=Monday)
 _WEEKDAY_NAMES: dict[str, dict[int, str]] = {
@@ -75,8 +77,16 @@ def _load(locale: str) -> dict:
     """Load translation file for a locale.
 
     Automatically reloads if the JSON file has been modified on disk
-    (e.g., after a code update without server restart).
+    (e.g., after a code update without server restart), throttling stat()
+    checks so per-tool translation loops don't hit the filesystem on every call.
     """
+    import time
+
+    now = time.monotonic()
+    if locale in _translations and now - _translation_checked_at.get(locale, 0.0) < _STAT_TTL_SECONDS:
+        return _translations[locale]
+
+    _translation_checked_at[locale] = now
     path = _LOCALE_DIR / f"{locale}.json"
     if path.exists():
         try:

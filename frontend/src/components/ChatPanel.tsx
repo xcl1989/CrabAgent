@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useTranslation } from "react-i18next";
 import {
@@ -10,7 +10,18 @@ import {
 import { Modal } from "./ui";
 import ExecutionTreePanel from "./ExecutionTreePanel";
 import { MessageItem } from "./MessageItem";
-import { citationsByMessage } from "./rich-content/webCitations";
+import { citationsByMessage, citationsSignature, type WebCitations } from "./rich-content/webCitations";
+
+// Preserve [toolCall, toolResult] tuple referential identity across renders so
+// memo(MessageItem) skips unchanged historical tool pairs during streaming.
+const toolPairCache = new WeakMap<ChatMessage, [ChatMessage, ChatMessage]>();
+function stableToolPair(call: ChatMessage, result: ChatMessage): [ChatMessage, ChatMessage] {
+  const cached = toolPairCache.get(call);
+  if (cached && cached[1] === result) return cached;
+  const pair: [ChatMessage, ChatMessage] = [call, result];
+  toolPairCache.set(call, pair);
+  return pair;
+}
 
 interface ChatMessage {
   id: string;
@@ -127,7 +138,9 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
     const bottomRef = useRef<HTMLDivElement>(null);
     const isPinnedRef = useRef(true);
     const programmaticScrollRef = useRef(false);
+    const scrollGuardTimerRef = useRef<number | null>(null);
     const rafRef = useRef<number | null>(null);
+    const prevMsgCountRef = useRef(messages.length);
     const [showJumpBtn, setShowJumpBtn] = useState(false);
     const [newMsgHint, setNewMsgHint] = useState(0);
 
@@ -154,8 +167,26 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       el.scrollTo({ top: el.scrollHeight, behavior });
       // For smooth scrolls, keep the guard active until the animation settles
       const ms = behavior === "smooth" ? 300 : 32;
-      window.setTimeout(() => { programmaticScrollRef.current = false; }, ms);
+      if (scrollGuardTimerRef.current !== null) {
+        window.clearTimeout(scrollGuardTimerRef.current);
+      }
+      scrollGuardTimerRef.current = window.setTimeout(() => {
+        scrollGuardTimerRef.current = null;
+        programmaticScrollRef.current = false;
+      }, ms);
     }, []);
+
+    // Coalesce all auto-scroll requests (messages update + ResizeObserver) into
+    // a single rAF per frame to avoid duplicate scrollHeight reads & scrollTo calls.
+    const scheduleAutoScroll = useCallback(() => {
+      if (rafRef.current !== null) return;
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        if (isPinnedRef.current) {
+          scrollToBottom("auto");
+        }
+      });
+    }, [scrollToBottom]);
 
     /** onScroll: update pinning state. Ignores programmatic scrolls.
      *  During streaming, does NOT unpin — only explicit user gestures can. */
@@ -217,22 +248,20 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       }
     }, [getDistanceFromBottom]);
 
-    // Auto-scroll on messages / sending changes — runs before browser paint
-    // Uses throttle (skip if already scheduled) instead of cancel-and-reschedule.
-    // The old approach cancelled the pending rAF on every message update, which
-    // meant during rapid streaming the rAF never fired — especially problematic
-    // when content first exceeds the viewport (first conversation).
+    // Auto-scroll on messages / sending changes — runs before browser paint.
     useLayoutEffect(() => {
-      if (rafRef.current) return; // Already scheduled — will fire next frame
-      rafRef.current = requestAnimationFrame(() => {
-        rafRef.current = null;
-        if (isPinnedRef.current) {
-          scrollToBottom("auto");
-        } else {
-          setNewMsgHint((n) => n + 1);
-        }
-      });
-    }, [messages, sending, scrollToBottom]);
+      const delta = messages.length - prevMsgCountRef.current;
+      prevMsgCountRef.current = messages.length;
+      if (isPinnedRef.current) {
+        scheduleAutoScroll();
+      } else if (delta > 0) {
+        setNewMsgHint((n) => (n >= 10 ? n : Math.min(10, n + delta)));
+      } else if (sending) {
+        // Streaming delta inside an existing message: show badge once without
+        // re-rendering ChatPanel on every 50ms chunk while user reads history.
+        setNewMsgHint((n) => (n === 0 ? 1 : n));
+      }
+    }, [messages, sending, scheduleAutoScroll]);
 
     // ResizeObserver: catch async DOM height changes (image load, code
     // highlighting, markdown table reflow, <details> expand)
@@ -241,11 +270,21 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       if (!el) return;
       const observer = new ResizeObserver(() => {
         if (!isPinnedRef.current) return;
-        requestAnimationFrame(() => scrollToBottom("auto"));
+        scheduleAutoScroll();
       });
       observer.observe(el);
-      return () => observer.disconnect();
-    }, [scrollToBottom]);
+      return () => {
+        observer.disconnect();
+        if (rafRef.current !== null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
+        if (scrollGuardTimerRef.current !== null) {
+          window.clearTimeout(scrollGuardTimerRef.current);
+          scrollGuardTimerRef.current = null;
+        }
+      };
+    }, [scheduleAutoScroll]);
 
     // Reset scroll state on session change
     useLayoutEffect(() => {
@@ -278,10 +317,20 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
     const closeSubAgent = useCallback(() => onSubAgentClick(null), [onSubAgentClick]);
     const onPreviewImage = useCallback((url: string) => setPreviewImage(url), []);
 
-    // Poll the live content ref for the active sub-agent to force a re-render
-    // (the content map is a ref, so updates don't trigger React re-render).
+    // Poll the live content ref ONLY while the viewed sub-agent is still running
+    // (completed historical sub-agent cards never need periodic re-renders).
+    const isViewedSubAgentRunning = useMemo(() => {
+      if (!resolvedSubAgentId) return false;
+      const card = messages.find(
+        (m) =>
+          m.role === "sub_agent" &&
+          (m.sub_agent_id === resolvedSubAgentId || m.id === resolvedSubAgentId),
+      );
+      return Boolean(card && card.sub_agent_elapsed === undefined);
+    }, [messages, resolvedSubAgentId]);
+
     useEffect(() => {
-      if (!resolvedSubAgentId || !getSubAgentContent) return;
+      if (!resolvedSubAgentId || !getSubAgentContent || !isViewedSubAgentRunning) return;
       modalTimerRef.current = setInterval(() => {
         setLiveTick((t) => t + 1);
       }, 300);
@@ -291,32 +340,66 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
           modalTimerRef.current = null;
         }
       };
-    }, [resolvedSubAgentId, getSubAgentContent]);
+    }, [resolvedSubAgentId, getSubAgentContent, isViewedSubAgentRunning]);
 
     // Reference liveTick so the linter doesn't complain; the interval
     // bumps this counter to trigger re-renders during streaming.
     void liveTick;
 
-    const citations = useMemo(() => citationsByMessage(messages), [messages]);
+    // Cache citations by structural signature so 50ms streaming text deltas do
+    // not re-run regexes or replace WebCitations Map references on older messages.
+    const citationCacheRef = useRef<{ sig: string; map: Map<string, WebCitations> }>({
+      sig: "",
+      map: new Map(),
+    });
+    const citations = useMemo(() => {
+      const sig = citationsSignature(messages);
+      if (sig === citationCacheRef.current.sig) {
+        return citationCacheRef.current.map;
+      }
+      const next = citationsByMessage(messages, citationCacheRef.current.map);
+      citationCacheRef.current = { sig, map: next };
+      return next;
+    }, [messages]);
+
+    // O(N) tool_call / tool_result pairing with stable tuple identities.
     const grouped = useMemo(() => {
+      const resultsByCallId = new Map<string, { msg: ChatMessage; idx: number }[]>();
+      for (let i = 0; i < messages.length; i += 1) {
+        const m = messages[i];
+        if (m.role === "tool_result" && m.tool_call_id) {
+          let list = resultsByCallId.get(m.tool_call_id);
+          if (!list) {
+            list = [];
+            resultsByCallId.set(m.tool_call_id, list);
+          }
+          list.push({ msg: m, idx: i });
+        }
+      }
+
       const result: (ChatMessage | ChatMessage[])[] = [];
       const consumedToolResults = new Set<string>();
+      const callIdCursor = new Map<string, number>();
+
       for (let i = 0; i < messages.length; i += 1) {
         const msg = messages[i];
-        if (msg.role === "tool_call") {
-          const matchIdx = messages.findIndex(
-            (candidate, idx) =>
-              idx > i &&
-              candidate.role === "tool_result" &&
-              !consumedToolResults.has(candidate.id) &&
-              !!candidate.tool_call_id &&
-              candidate.tool_call_id === msg.tool_call_id,
-          );
-          if (matchIdx >= 0) {
-            const resultMsg = messages[matchIdx];
-            consumedToolResults.add(resultMsg.id);
-            result.push([msg, resultMsg]);
-            continue;
+        if (msg.role === "tool_call" && msg.tool_call_id) {
+          const candidates = resultsByCallId.get(msg.tool_call_id);
+          if (candidates) {
+            let cursor = callIdCursor.get(msg.tool_call_id) ?? 0;
+            while (
+              cursor < candidates.length &&
+              (candidates[cursor].idx <= i || consumedToolResults.has(candidates[cursor].msg.id))
+            ) {
+              cursor += 1;
+            }
+            if (cursor < candidates.length) {
+              const resultMsg = candidates[cursor].msg;
+              callIdCursor.set(msg.tool_call_id, cursor + 1);
+              consumedToolResults.add(resultMsg.id);
+              result.push(stableToolPair(msg, resultMsg));
+              continue;
+            }
           }
         }
         if (msg.role === "tool_result" && consumedToolResults.has(msg.id)) {
@@ -344,6 +427,11 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       return ordered;
     }, [messages]);
 
+    const executionTreeToggle = useMemo(
+      () => (sessionId ? <ExecutionTreeToggle sessionId={sessionId} /> : undefined),
+      [sessionId],
+    );
+
     return (
       <div
         ref={scrollRef}
@@ -362,16 +450,18 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
         )}
 
         {grouped.map((item) => {
-          const key = Array.isArray(item) ? item[0].id : item.id;
+          const isPair = Array.isArray(item);
+          const key = isPair ? item[0].id : item.id;
+          const isSubAgent = !isPair && item.role === "sub_agent";
           return (
             <VisibleMessage key={key} item={item} sessionId={sessionId} onVisibleImage={onVisibleImage}>
             <MessageItem
               item={item}
-              citations={Array.isArray(item) ? undefined : citations.get(item.id)}
+              citations={isPair ? undefined : citations.get(item.id)}
               sessionId={sessionId}
               replaying={replaying}
-              activeSubAgentId={resolvedSubAgentId}
-              getSubAgentContent={getSubAgentContent}
+              activeSubAgentId={isSubAgent ? resolvedSubAgentId : undefined}
+              getSubAgentContent={isSubAgent ? getSubAgentContent : undefined}
               onSubAgentClick={onSubAgentClick}
               onPreviewImage={onPreviewImage}
               onToolConfirm={onToolConfirm}
@@ -379,9 +469,7 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
               onBranch={onBranch}
               onToggle={maybeScrollOnToggle}
               executionTreeToggle={
-                sessionId && !Array.isArray(item) && item.role === "stats"
-                  ? <ExecutionTreeToggle sessionId={sessionId} />
-                  : undefined
+                !isPair && item.role === "stats" ? executionTreeToggle : undefined
               }
             />
             </VisibleMessage>
@@ -491,13 +579,14 @@ function ExecutionTreeToggle({ sessionId }: { sessionId: string }) {
 }
 export default ChatPanel;
 
-function VisibleMessage({ item, sessionId, onVisibleImage, children }: {
+const VisibleMessage = memo(function VisibleMessage({ item, sessionId, onVisibleImage, children }: {
   item: ChatMessage | ChatMessage[]; sessionId?: string | null;
   onVisibleImage?: (id: number, sessionId: string) => void; children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const entries = Array.isArray(item) ? item : [item];
-  const ids = entries.filter((m) => m.lazy_images && m.db_message_id).map((m) => m.db_message_id!).join(",");
+  const ids = Array.isArray(item)
+    ? item.filter((m) => m.lazy_images && m.db_message_id).map((m) => m.db_message_id!).join(",")
+    : item.lazy_images && item.db_message_id ? String(item.db_message_id) : "";
   useEffect(() => {
     const element = ref.current;
     if (!element || !ids || !sessionId || !onVisibleImage) return;
@@ -510,4 +599,4 @@ function VisibleMessage({ item, sessionId, onVisibleImage, children }: {
     return () => observer.disconnect();
   }, [ids, sessionId, onVisibleImage]);
   return <div ref={ref}>{children}</div>;
-}
+});

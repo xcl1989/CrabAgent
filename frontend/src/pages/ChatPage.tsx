@@ -1014,33 +1014,37 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     }
   };
 
-  const handleToolConfirm = async (confirmId: string, approved: boolean) => {
-    if (!activeSession) return;
+  const handleToolConfirm = useCallback(async (confirmId: string, approved: boolean) => {
+    const sid = activeSession?.session_id;
+    if (!sid) return;
     setMessages((prev) =>
       prev.map((m) =>
         m.confirm_id === confirmId ? { ...m, confirmed: approved } : m,
       ),
     );
     try {
-      await sessionsApi.confirmTool(activeSession.session_id, confirmId, approved);
+      await sessionsApi.confirmTool(sid, confirmId, approved);
     } catch {
       // ignore
     }
-  };
+  }, [activeSession?.session_id, setMessages]);
 
-  const handleUserInput = async (inputId: string, answer: string) => {
-    if (!activeSession) return;
+  const handleUserInput = useCallback(async (inputId: string, answer: string) => {
+    const sid = activeSession?.session_id;
+    if (!sid) return;
     setMessages((prev) =>
       prev.map((m) =>
         m.confirm_id === inputId ? { ...m, confirmed: true, input_answer: answer } : m,
       ),
     );
     try {
-      await sessionsApi.submitInput(activeSession.session_id, inputId, answer);
+      await sessionsApi.submitInput(sid, inputId, answer);
     } catch {
       // ignore
     }
-  };
+  }, [activeSession?.session_id, setMessages]);
+
+  const handleSubAgentModalClose = useCallback(() => setViewingSubAgent(null), []);
 
   const handleDelegateFromModal = async (
     tasks: { agent_name: string; task: string }[],
@@ -1295,7 +1299,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     onBranch={handleBranch}
                     replaying={replaying}
                     externalSubAgentId={viewingSubAgent}
-                    onSubAgentModalClose={() => setViewingSubAgent(null)}
+                    onSubAgentModalClose={handleSubAgentModalClose}
                     getSubAgentContent={getSubAgentContent}
                   />
                   <McpStatusBar status={mcpStatus} />
@@ -1831,7 +1835,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
               onBranch={handleBranch}
               replaying={replaying}
               externalSubAgentId={viewingSubAgent}
-              onSubAgentModalClose={() => setViewingSubAgent(null)}
+              onSubAgentModalClose={handleSubAgentModalClose}
               getSubAgentContent={getSubAgentContent}
             />
 

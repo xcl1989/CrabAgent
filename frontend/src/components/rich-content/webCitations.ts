@@ -54,24 +54,62 @@ interface CitationMessage {
   source?: string;
 }
 
-export function citationsByMessage(messages: CitationMessage[]): Map<string, WebCitations> {
+function citationsEqual(a: WebCitations | undefined, b: WebCitations): boolean {
+  if (!a || a.size !== b.size) return false;
+  for (const [url, item] of b) {
+    const prev = a.get(url);
+    if (!prev || prev.title !== item.title || prev.snippet !== item.snippet) return false;
+  }
+  return true;
+}
+
+/**
+ * Lightweight structural signature for messages that can affect citation maps.
+ * Streaming text/thinking deltas leave this signature unchanged so callers can
+ * skip re-running regexes and keep per-message WebCitations identities stable.
+ */
+export function citationsSignature(messages: CitationMessage[]): string {
+  const parts: string[] = [];
+  for (const m of messages) {
+    if (m.role === "user") {
+      parts.push("u");
+    } else if (m.role === "assistant") {
+      parts.push(`a:${m.id}`);
+    } else if (
+      m.role === "tool_result" &&
+      m.source !== "mcp" &&
+      (m.tool_name === "web_search" || m.tool_name === "web_scrape")
+    ) {
+      parts.push(`t:${m.id}:${m.tool_name}:${m.content.length}`);
+    }
+  }
+  return parts.join("|");
+}
+
+export function citationsByMessage(
+  messages: CitationMessage[],
+  previous?: Map<string, WebCitations>,
+): Map<string, WebCitations> {
   const byMessage = new Map<string, WebCitations>();
   let current: WebCitations = new Map();
   for (const message of messages) {
     if (message.role === "user") current = new Map();
-    if (message.role === "assistant" && current.size) byMessage.set(message.id, current);
+    if (message.role === "assistant" && current.size) {
+      const prev = previous?.get(message.id);
+      byMessage.set(message.id, citationsEqual(prev, current) ? prev! : current);
+    }
     if (message.role !== "tool_result" || message.source === "mcp") continue;
     const sources = collectSources(message.tool_name, message.content);
     if (!sources.length) continue;
     const updated = new Map(current);
     for (const citation of sources) {
-      const previous = updated.get(citation.url);
+      const prevCitation = updated.get(citation.url);
       // Prefer the search snippet over the start of a scraped page.
       updated.set(citation.url, {
         ...citation,
-        title: citation.title || previous?.title || citation.hostname,
-        snippet: message.tool_name === "web_scrape" && previous?.snippet
-          ? previous.snippet : citation.snippet || previous?.snippet || "",
+        title: citation.title || prevCitation?.title || citation.hostname,
+        snippet: message.tool_name === "web_scrape" && prevCitation?.snippet
+          ? prevCitation.snippet : citation.snippet || prevCitation?.snippet || "",
       });
     }
     current = updated;

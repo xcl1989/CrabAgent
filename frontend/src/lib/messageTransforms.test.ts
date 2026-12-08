@@ -280,4 +280,12 @@ describe("ACP bridge rows reload into tool cards", () => {
     expect(out.find((m) => m.role === "tool_result" && m.tool_call_id === "c2")!.content).toBe("3 images / hour");
     expect(out.filter((m) => m.role === "assistant").every((m) => m.content)).toBe(true);
   });
+
+  it("returns the original messages reference for unhandled SSE events", () => {
+    const initial: ChatMessage[] = [{ id: "u-1", role: "user", content: "hi" }];
+    for (const type of ["agent_start", "iteration_start", "iteration_end", "doc_op_delta", "goal_updated"]) {
+      const next = sseEventToMessages({ type, data: {}, timestamp: 1 }, initial);
+      expect(next).toBe(initial);
+    }
+  });
 });

@@ -269,10 +269,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       if (colors) root.style.setProperty(`--${key}`, `color-mix(in srgb, var(--${base}) ${opacity}%, transparent)`); else root.style.removeProperty(`--${key}`);
     }
     if (imageUrl) {
+      root.setAttribute("data-custom-bg", "true");
       root.style.setProperty("--custom-background-image", `url(${JSON.stringify(imageUrl)})`);
       const opacity = active?.backgroundOverlay ?? 0;
       root.style.setProperty("--custom-background-overlay", `linear-gradient(color-mix(in srgb, var(--bg-primary) ${opacity}%, transparent), color-mix(in srgb, var(--bg-primary) ${opacity}%, transparent))`);
     } else {
+      root.removeAttribute("data-custom-bg");
       root.style.removeProperty("--custom-background-image");
       root.style.removeProperty("--custom-background-overlay");
     }

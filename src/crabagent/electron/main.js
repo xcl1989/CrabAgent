@@ -1266,13 +1266,31 @@ function loadWindowState() {
   catch { return {}; }
 }
 
-function saveWindowState() {
-  if (!win) return;
+let windowStateSaveTimer = null;
+
+function saveWindowState({ sync = false } = {}) {
+  if (windowStateSaveTimer) {
+    clearTimeout(windowStateSaveTimer);
+    windowStateSaveTimer = null;
+  }
+  if (!win || win.isDestroyed()) return;
   try {
     const bounds = win.getBounds();
-    const state = { ...bounds, maximized: win.isMaximized() };
-    fs.writeFileSync(STATE_PATH, JSON.stringify(state));
+    const payload = JSON.stringify({ ...bounds, maximized: win.isMaximized() });
+    if (sync) {
+      fs.writeFileSync(STATE_PATH, payload);
+    } else {
+      fs.promises.writeFile(STATE_PATH, payload).catch(() => {});
+    }
   } catch {}
+}
+
+function scheduleWindowStateSave() {
+  if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
+  windowStateSaveTimer = setTimeout(() => {
+    windowStateSaveTimer = null;
+    saveWindowState();
+  }, 250);
 }
 
 function loadPetState() {
@@ -1307,6 +1325,9 @@ function schedulePetStateSave() {
 const LOG_PATH = require('path').join(require('os').homedir(), '.crabagent', 'electron.log');
 const LOG_MAX_BYTES = 50 * 1024 * 1024;
 let logWriteCount = 0;
+let logBuffer = [];
+let logFlushTimer = null;
+let logFlushing = false;
 
 function rotateLogIfNeeded() {
   try {
@@ -1317,15 +1338,65 @@ function rotateLogIfNeeded() {
   } catch {}
 }
 
+async function rotateLogIfNeededAsync() {
+  try {
+    const stat = await fs.promises.stat(LOG_PATH);
+    if (stat.size > LOG_MAX_BYTES) {
+      await fs.promises.rm(LOG_PATH + '.1', { force: true });
+      await fs.promises.rename(LOG_PATH, LOG_PATH + '.1');
+    }
+  } catch {}
+}
+
+async function flushLogBuffer() {
+  if (logFlushTimer) {
+    clearTimeout(logFlushTimer);
+    logFlushTimer = null;
+  }
+  if (logFlushing || logBuffer.length === 0) return;
+  logFlushing = true;
+  try {
+    while (logBuffer.length > 0) {
+      const batch = logBuffer.splice(0, logBuffer.length);
+      const prevCount = logWriteCount;
+      logWriteCount += batch.length;
+      if (Math.floor(logWriteCount / 2000) > Math.floor(prevCount / 2000)) {
+        await rotateLogIfNeededAsync();
+      }
+      await fs.promises.appendFile(LOG_PATH, batch.join(''));
+    }
+  } catch {
+    // Ignore transient disk/directory errors
+  } finally {
+    logFlushing = false;
+  }
+}
+
+function flushLogBufferSync() {
+  if (logFlushTimer) {
+    clearTimeout(logFlushTimer);
+    logFlushTimer = null;
+  }
+  if (logBuffer.length === 0) return;
+  try {
+    const chunk = logBuffer.splice(0, logBuffer.length).join('');
+    fs.appendFileSync(LOG_PATH, chunk);
+  } catch {}
+}
+
 function log(msg) {
   console.log(`[CrabAgent] ${msg}`);
-  try {
-    // Rotated at launch and every 2000 lines; a runaway debug loop can no longer
-    // grow the log without bound (it reached 8 GB once).
-    if (++logWriteCount % 2000 === 0) rotateLogIfNeeded();
-    const line = new Date().toISOString() + ' ' + msg + '\n';
-    fs.appendFileSync(LOG_PATH, line);
-  } catch {}
+  // Batched async disk logging prevents per-line fs.appendFileSync from
+  // stalling Electron's main thread during active Python stdout/stderr output.
+  logBuffer.push(new Date().toISOString() + ' ' + msg + '\n');
+  if (logBuffer.length >= 64) {
+    void flushLogBuffer();
+  } else if (!logFlushTimer) {
+    logFlushTimer = setTimeout(() => {
+      logFlushTimer = null;
+      void flushLogBuffer();
+    }, 100);
+  }
 }
 
 // ── Loading screen (shown while backend starts up) ──
@@ -1776,9 +1847,9 @@ function createWindow() {
     if (!url.includes('#/browser')) setCollaborationViewBounds(null, false);
   });
 
-  // Save window state on resize/move
-  win.on('resize', saveWindowState);
-  win.on('move', saveWindowState);
+  // Save window state on resize/move (debounced so dragging doesn't spam disk I/O)
+  win.on('resize', scheduleWindowStateSave);
+  win.on('move', scheduleWindowStateSave);
 
   // Minimize to tray instead of closing
   win.on('close', (event) => {
@@ -1788,7 +1859,7 @@ function createWindow() {
       return;
     }
     // Clean up
-    saveWindowState();
+    saveWindowState({ sync: true });
   });
 
   win.on('closed', () => {
@@ -2201,6 +2272,8 @@ app.on('window-all-closed', () => {
 let backendStopped = false;
 app.on('before-quit', (event) => {
   cancelMacosGameHold();
+  saveWindowState({ sync: true });
+  flushLogBufferSync();
   forceQuit = true;
   if (backendStopped || !python) return;
   event.preventDefault();
@@ -2208,6 +2281,7 @@ app.on('before-quit', (event) => {
   collaborationBridge?.close();
   collaborationNetworkProxy?.close();
   killBackend().finally(() => {
+    flushLogBufferSync();
     backendStopped = true;
     app.quit();
   });

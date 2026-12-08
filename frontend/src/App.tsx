@@ -11,6 +11,7 @@ import CollaborationPage from "./pages/CollaborationPage";
 import { NavBar } from "./components/NavBar";
 import { cn } from "./lib/cn";
 import { connectGlobalSSE } from "./api/monitor";
+import { WorkStatusProvider } from "./hooks/useWorkStatus";
 import { toast } from "./components/ui/Toast";
 import { FtsStatusBar } from "./components/FtsStatusBar";
 import { DesktopPet } from "./components/DesktopPet";
@@ -40,26 +41,68 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
   const [enterBrowser, setEnterBrowser] = useState(0);
   const [ftsStatus, setFtsStatus] = useState<FtsRebuild | null>(null);
 
-  // Lightweight health poll — only for FTS progress, never blocks the UI
-  const checkHealth = useCallback(async () => {
-    try {
-      const res = await fetch("/health");
-      if (res.ok) {
-        const data = await res.json();
-        const fts = data.fts_rebuild as FtsRebuild | undefined;
-        setFtsStatus(fts ?? null);
-      }
-    } catch {
-      // ignore — backend might still be starting
-    }
-  }, []);
-
-  // Initial check + periodic poll while FTS is running
+  // Lightweight health poll — only for FTS progress, never blocks the UI.
+  // Stops polling once startup grace window has elapsed and FTS is idle so we
+  // don't keep polling or re-rendering the entire app tree every 3 seconds.
   useEffect(() => {
-    checkHealth();
-    const timer = setInterval(checkHealth, 3000);
-    return () => clearInterval(timer);
-  }, [checkHealth]);
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const startedAt = Date.now();
+    // Backend delays initial FTS sync by 10s on startup; keep checking for 30s
+    // before assuming no rebuild is pending.
+    const STARTUP_GRACE_MS = 30_000;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!active) return;
+      timer = setTimeout(() => {
+        void poll();
+      }, delayMs);
+    };
+
+    const poll = async () => {
+      if (!active) return;
+      if (document.visibilityState === "hidden") {
+        scheduleNext(5000);
+        return;
+      }
+      let inProgress = false;
+      let gotResponse = false;
+      try {
+        const res = await fetch("/health");
+        if (res.ok && active) {
+          gotResponse = true;
+          const data = await res.json();
+          const next = (data.fts_rebuild as FtsRebuild | undefined) ?? null;
+          inProgress = Boolean(next?.in_progress);
+          setFtsStatus((prev) => {
+            if (prev === next) return prev;
+            if (
+              prev &&
+              next &&
+              prev.in_progress === next.in_progress &&
+              prev.total === next.total &&
+              prev.done === next.done
+            ) {
+              return prev;
+            }
+            return next;
+          });
+        }
+      } catch {
+        // ignore — backend might still be starting
+      }
+      if (!active) return;
+      if (inProgress || !gotResponse || Date.now() - startedAt < STARTUP_GRACE_MS) {
+        scheduleNext(3000);
+      }
+    };
+
+    void poll();
+    return () => {
+      active = false;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, []);
 
   const handleNavigate = useCallback((target: PageId) => {
     if (target === "browser") {
@@ -134,6 +177,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
   }, []);
 
   return (
+    <WorkStatusProvider>
     <div className="flex flex-col h-dvh overflow-hidden">
       <NavBar currentPage={page} onNavigate={handleNavigate} onLogout={onLogout} sessionId={activeSessionId} />
       {page === "chat" && activeSessionId && <BackgroundTasks key={`${activeSessionId}:${activeBranch}`} sessionId={activeSessionId} activeBranch={activeBranch} />}
@@ -163,6 +207,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
         <FtsStatusBar done={ftsStatus.done} total={ftsStatus.total} />
       )}
     </div>
+    </WorkStatusProvider>
   );
 }
 

@@ -69,7 +69,31 @@ def parse_skill_md(path: Path) -> SkillInfo | None:
     )
 
 
+_SKILL_CACHE_TTL_SECONDS = 5.0
+_skill_cache: dict[tuple[tuple[str, float | None], ...], tuple[float, dict[str, SkillInfo]]] = {}
+
+
+def _dir_cache_key(directories: list[Path]) -> tuple[tuple[str, float | None], ...]:
+    key: list[tuple[str, float | None]] = []
+    for directory in directories:
+        try:
+            st = directory.stat()
+            mtime: float | None = st.st_mtime
+        except OSError:
+            mtime = None
+        key.append((str(directory), mtime))
+    return tuple(key)
+
+
 def discover_skills(directories: list[Path]) -> dict[str, SkillInfo]:
+    import time
+
+    cache_key = _dir_cache_key(directories)
+    now = time.monotonic()
+    cached = _skill_cache.get(cache_key)
+    if cached is not None and now - cached[0] < _SKILL_CACHE_TTL_SECONDS:
+        return dict(cached[1])
+
     skills: dict[str, SkillInfo] = {}
     for directory in directories:
         if not directory.exists() or not directory.is_dir():
@@ -81,7 +105,12 @@ def discover_skills(directories: list[Path]) -> dict[str, SkillInfo]:
                     skills[info.name] = info
         except Exception:
             continue
-    return skills
+
+    # Keep cache bounded
+    if len(_skill_cache) > 32:
+        _skill_cache.clear()
+    _skill_cache[cache_key] = (now, skills)
+    return dict(skills)
 
 
 def format_skill_content(skill: SkillInfo) -> str:

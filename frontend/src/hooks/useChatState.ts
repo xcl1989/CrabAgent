@@ -18,6 +18,8 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
   const [replayProgress, setReplayProgress] = useState({ current: 0, total: 0 });
   const [todoRefreshKey, setTodoRefreshKey] = useState(0);
   const [activeMonitors, setActiveMonitors] = useState<AgentMonitorInfo[]>([]);
+  const activeMonitorsRef = useRef<AgentMonitorInfo[]>(activeMonitors);
+  activeMonitorsRef.current = activeMonitors;
   const activeSessionRef = useRef<Session | null>(null);
   // Monotonic token for the most recent message-load request. A response whose
   // token is stale must be discarded. This replaces the previous identity check
@@ -388,7 +390,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       setMessages([]);
 
       // History and model selection must not wait for a best-effort monitor request.
-      setSending(activeMonitors.some(
+      setSending(activeMonitorsRef.current.some(
         (m) => m.session_id === session.session_id && m.status === "running",
       ));
       void loadSessionMessages(session.session_id, seq);
@@ -396,7 +398,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
 
       return session.model || (models.length > 0 ? models[0].id : selectedModel);
     },
-    [loadSessionMessages, resetViewRequests, activeMonitors, onAutoLoadSession]
+    [loadSessionMessages, resetViewRequests, onAutoLoadSession]
   );
 
   const newSession = useCallback(async (selectedModel: string, _models: { id: string }[]) => {
@@ -426,10 +428,27 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
     };
 
     const interval = setInterval(async () => {
+      if (document.visibilityState === "hidden") return;
       try {
         const { getAgentMonitor } = await getMonitor();
         const monitors = await getAgentMonitor();
-        setActiveMonitors(monitors);
+        activeMonitorsRef.current = monitors;
+        setActiveMonitors((prev) => {
+          if (
+            prev.length === monitors.length &&
+            prev.every(
+              (m, i) =>
+                m.session_id === monitors[i].session_id &&
+                m.status === monitors[i].status &&
+                m.workspace === monitors[i].workspace &&
+                m.model === monitors[i].model &&
+                m.title === monitors[i].title,
+            )
+          ) {
+            return prev;
+          }
+          return monitors;
+        });
         const nowRunning = new Set(monitors.filter((m) => m.status === "running").map((m) => m.session_id));
         const prevRunning = prevRunningRef.current;
 

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { AttentionSummary } from "../api/work";
 import { getAttentionSummary } from "../api/work";
 import { connectGlobalSSE } from "../api/monitor";
@@ -34,25 +34,36 @@ export function WorkStatusProvider({ children }: { children: React.ReactNode }) 
   const [summary, setSummary] = useState<AttentionSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const busy = useRef(false);
+  const hasLoadedRef = useRef(false);
+  const lastSummaryJsonRef = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     if (busy.current) return;
     if (!api.getToken()) return; // Not authenticated — skip polling to avoid 401 reload loops
     busy.current = true;
-    setLoading(true);
+    const isInitial = !hasLoadedRef.current;
+    if (isInitial) setLoading(true);
     try {
-      setSummary(await getAttentionSummary());
+      const next = await getAttentionSummary();
+      const serialized = JSON.stringify(next);
+      if (serialized !== lastSummaryJsonRef.current) {
+        lastSummaryJsonRef.current = serialized;
+        setSummary(next);
+      }
+      hasLoadedRef.current = true;
     } catch {
       // keep last known state; SSE/next tick will reconcile
     } finally {
       busy.current = false;
-      setLoading(false);
+      if (isInitial) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     refresh();
-    const interval = setInterval(refresh, RECONCILE_INTERVAL_MS);
+    const interval = setInterval(() => {
+      if (document.visibilityState !== "hidden") void refresh();
+    }, RECONCILE_INTERVAL_MS);
     const onFocus = () => refresh();
     window.addEventListener("focus", onFocus);
 
@@ -75,15 +86,18 @@ export function WorkStatusProvider({ children }: { children: React.ReactNode }) 
     };
   }, [refresh]);
 
-  const groups = summary?.groups ?? {};
-  const waitingCount = (groups["pending_requests"] ?? []).length;
-  const unreadCount =
-    (groups["unread_results"] ?? []).length +
-    (groups["failed_tasks"] ?? []).length +
-    (groups["partial_tasks"] ?? []).length;
+  const value = useMemo<WorkStatusValue>(() => {
+    const groups = summary?.groups ?? {};
+    const waitingCount = (groups["pending_requests"] ?? []).length;
+    const unreadCount =
+      (groups["unread_results"] ?? []).length +
+      (groups["failed_tasks"] ?? []).length +
+      (groups["partial_tasks"] ?? []).length;
+    return { summary, loading, refresh, unreadCount, waitingCount };
+  }, [summary, loading, refresh]);
 
   return (
-    <WorkStatusContext.Provider value={{ summary, loading, refresh, unreadCount, waitingCount }}>
+    <WorkStatusContext.Provider value={value}>
       {children}
     </WorkStatusContext.Provider>
   );

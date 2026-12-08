@@ -8,6 +8,37 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.5] — 全栈性能优化与卡顿治理（2026-12-08）
+
+### 性能优化
+
+- **SSE 链路与网络响应提速。**
+  - 修复工具确认卡 / 提问卡 / 记忆引用卡在空闲流上最长延迟 3 秒弹出的问题：`serve/api/event.py` 改为并发等待 `critical_queue` 与 `stream_queue`（无丢包），关键事件立即唤醒。
+  - 停止向 `/api/events/global` 广播高频流式增量事件（`text_delta`、`thinking_delta`、`sub_agent_text_delta`、`compress_delta`、`bash_output`、`doc_op_delta`、`doc_op_preview`），避免全局队列打满与跨窗口抖动。
+  - 前端 `connectGlobalSSE` 合并为单窗口共享单例，并将 `WorkStatusProvider` 移出桌宠窗口与登录页，释放 Electron 下紧张的 HTTP/1.1 连接池槽位。
+  - `EventBus.subscribe(..., prepend=True)` 将 `_sse_forward` 提前到最前，实时流与状态事件不再排在数据库持久化监听器之后发送。
+- **前端渲染、流式输出与打字流畅度。**
+  - 恢复 `MessageItem` 的 `React.memo` 生效：`ChatPage` 回调补齐 `useCallback`，`ChatPanel` 工具配对从 $O(N^2)$ 改为 $O(N)$ 并用 `WeakMap` 稳定元组引用，`citationsByMessage` 按结构签名（`citationsSignature`）缓存并复用历史引用 `Map`，提升 `ExecutionTreeToggle`，历史已完成子 agent 卡片不再空转 300ms 定时器。
+  - 消除空闲期每 3 秒（`/health`）与每 5 秒（`/agents/monitor`）轮询引起的整页重渲染：无变化跳过 `setState`，启动宽限期后若无 FTS 重建自动停止 `/health` 轮询，页面隐藏时暂停后台轮询。
+  - `RichMarkdown` 在 `isStreaming === true` 时跳过同步 `rehype-highlight` 高亮（流式结束时一次性完整高亮），并提升插件数组与增加 `React.memo`。
+  - 修复 `sseEventToMessages` 对未处理 SSE 事件无条件克隆数组的问题，并将 `compress_delta` 纳入 50ms 批处理。
+  - `terminalOutput` 将 $O(N^2)$ 切片正则替换为线性粘性/偏移正则，纯文本走 $O(1)$ 直通路径。
+  - 消除 `Textarea` 每次按键的强制同步重排（`autoGrow` 改为 `requestAnimationFrame` 合批，仅在内容缩短时重置高度）；合并 `ChatPanel` 自动滚动与 `ResizeObserver` 到同一帧 rAF；仅在设置自定义背景图时启用 `background-attachment: fixed`，并移除全局 `text-rendering: optimizeLegibility`，恢复 GPU 合成滚动。
+- **Electron 主进程无阻塞写盘。**
+  - 将 Python stdout/stderr 的逐行同步 `fs.appendFileSync` 改为内存缓冲 + 批量异步追加（退出时同步刷盘）；主窗口 `resize`/`move` 改为 250ms 防抖异步保存 `window-state.json`。
+- **后端 SQLite、热路径缓存与事件循环卸载。**
+  - 为 SQLite 添加连接级 PRAGMA（`synchronous=NORMAL`、`cache_size=-32000`、`temp_store=MEMORY`、`busy_timeout=30000`）并在 `init_db()` 幂等补齐 9 组核心复合索引。
+  - `PersistenceListener._flush()` 改为整批一次 `commit()`（`save_message(..., commit=False)`）；移动端设备 JWT 的 `last_used_at` 写库节流至每 60 秒最多一次（仍每次校验吊销状态）。
+  - 缓存加密密钥与 `Fernet` 实例，为 `i18n._load()` 加 5 秒 `stat` 节流，消除 `ToolRegistry.tool_defs()` 重复二次 `deepcopy`，为 `discover_skills()` 增加基于目录 mtime 的缓存并移入 `asyncio.to_thread`。
+  - 将记忆召回 `SessionMemory._ranked()`（`jieba` 分词、语料 DF、候选打分，且 `_query_word_order` 提到循环外只算一次）、向量余弦打分（并改为批量 `UPDATE` 更新 `access_count`）及历史搜索分词全部移入 `asyncio.to_thread`；FTS5 已命满 `limit` 个会话时跳过全表 `LIKE '%q%'` 扫描。
+
+### 改进
+
+- **聊天统计条实时刷新：** 随用量与轮次完成事件防抖刷新，不再等到整轮结束才更新。
+- **iOS（`ios/`，仅源码）：** 支持多日日程、带技能信任的内联审批并放宽运行限制。
+
+---
+
 ## [0.20.4] — iOS 本机运行技能脚本，Antigravity 用量统计修正（2026-12-07）
 
 ### 新增

@@ -40,12 +40,22 @@ def opencode_extra_headers(session_id: str | None = None) -> dict[str, str]:
     }
 
 
+_FERNET_CACHE: tuple[str, Any] | None = None
+
+
 def _get_fernet():
+    global _FERNET_CACHE
     from cryptography.fernet import Fernet
 
     from crabagent.core.config import settings
 
-    return Fernet(settings.get_encryption_key().encode())
+    key = settings.get_encryption_key()
+    cached = _FERNET_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    fernet = Fernet(key.encode())
+    _FERNET_CACHE = (key, fernet)
+    return fernet
 
 
 def encrypt_api_key(api_key: str) -> str:

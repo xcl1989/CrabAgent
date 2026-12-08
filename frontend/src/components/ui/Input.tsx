@@ -1,5 +1,7 @@
 import {
   forwardRef,
+  useEffect,
+  useRef,
   useState,
   type InputHTMLAttributes,
   type ReactNode,
@@ -125,6 +127,19 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
     ref,
   ) {
     const inputId = id || rest.name || undefined;
+    const resizeRafRef = useRef<number | null>(null);
+    const lastLenRef = useRef<number>(typeof rest.value === "string" ? rest.value.length : 0);
+    const pendingShrinkRef = useRef(false);
+
+    useEffect(() => {
+      return () => {
+        if (resizeRafRef.current !== null) {
+          cancelAnimationFrame(resizeRafRef.current);
+          resizeRafRef.current = null;
+        }
+      };
+    }, []);
+
     return (
       <div className={cn("flex flex-col gap-1.5 w-full min-w-0", wrapperClassName)}>
         {label && (
@@ -141,10 +156,23 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
           onInput={(e) => {
             if (autoGrow) {
               const el = e.currentTarget;
-              el.style.height = "auto";
-              const lineHeight = 20;
-              const maxH = lineHeight * maxRows;
-              el.style.height = Math.min(el.scrollHeight, maxH) + "px";
+              const nextLen = el.value.length;
+              if (nextLen < lastLenRef.current) pendingShrinkRef.current = true;
+              lastLenRef.current = nextLen;
+              if (resizeRafRef.current === null) {
+                resizeRafRef.current = requestAnimationFrame(() => {
+                  resizeRafRef.current = null;
+                  const shrunk = pendingShrinkRef.current;
+                  pendingShrinkRef.current = false;
+                  const maxH = 20 * maxRows;
+                  if (shrunk) {
+                    el.style.height = "auto";
+                    el.style.height = Math.min(el.scrollHeight, maxH) + "px";
+                  } else if (el.scrollHeight > el.clientHeight) {
+                    el.style.height = Math.min(el.scrollHeight, maxH) + "px";
+                  }
+                });
+              }
             }
             onInput?.(e);
           }}

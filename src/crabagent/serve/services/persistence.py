@@ -34,11 +34,12 @@ class PersistenceListener:
         try:
             async with async_session_factory() as db:
                 for kwargs in batch:
-                    msg = await save_message(db, **kwargs)
+                    msg = await save_message(db, commit=False, **kwargs)
                     content = kwargs.get("content", "")
                     role = kwargs.get("role", "")
                     if content and role in ("assistant", "user"):
                         saved_ids.append((msg.id, content))
+                await db.commit()
         except Exception:
             logger.exception("Failed to flush %d messages (conv=%s)", len(batch), self.conversation_id)
 

@@ -98,3 +98,21 @@ def test_agent_event_to_dict_has_timestamp():
     assert d["type"] == "agent_start"
     assert "timestamp" in d
     assert d["data"] == {}
+
+
+@pytest.mark.asyncio
+async def test_subscribe_prepend_runs_listener_first():
+    bus = EventBus(name="test")
+    order = []
+
+    async def db_listener(_event):
+        order.append("db")
+
+    async def sse_listener(_event):
+        order.append("sse")
+
+    bus.subscribe(db_listener)
+    bus.subscribe(sse_listener, prepend=True)
+
+    await bus.emit(AgentEvent(type=EventType.TEXT_DELTA, data={"text": "x"}))
+    assert order == ["sse", "db"]

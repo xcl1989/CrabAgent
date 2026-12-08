@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import re
+import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
@@ -157,6 +158,7 @@ def _candidate_rank(
     corpus_size_hint: int = 0,
     workspace_hint: str = "",
     doc_terms: AbstractSet[str] | None = None,
+    query_order: list[str] | None = None,
 ):
     """Rank *source* against *query*.
 
@@ -198,7 +200,7 @@ def _candidate_rank(
     # alone counted as a full hit; with df=6 it is now rejected as too common.
     if len(topical) == 1 and len(query_terms or ()) >= 2 and not exact:
         hit = next(iter(topical))
-        order = [t for t in _query_word_order(query) if t in query_terms]
+        order = query_order if query_order is not None else [t for t in _query_word_order(query) if t in query_terms]
         pos = order.index(hit) if hit in order else len(order)
         # First word → 1.0, second → 0.59, third → 0.43, …
         total = sum(1.0 / (1.0 + 0.7 * i) for i in range(len(order))) or 1.0
@@ -293,6 +295,7 @@ def _terms(value: str) -> set[str]:
 
 _TERMS_CACHE_MAX = 4096
 _TERMS_CACHE: OrderedDict[tuple[str, int], frozenset[str]] = OrderedDict()
+_TERMS_CACHE_LOCK = threading.Lock()
 
 
 def _source_terms(source) -> frozenset[str]:
@@ -305,16 +308,59 @@ def _source_terms(source) -> frozenset[str]:
     rev = getattr(source, "content_revision", None)
     if uid and isinstance(rev, int):
         cache_key = (uid, rev)
-        cached = _TERMS_CACHE.get(cache_key)
-        if cached is not None:
-            _TERMS_CACHE.move_to_end(cache_key)
-            return cached
+        with _TERMS_CACHE_LOCK:
+            cached = _TERMS_CACHE.get(cache_key)
+            if cached is not None:
+                _TERMS_CACHE.move_to_end(cache_key)
+                return cached
         tokens = frozenset(_terms(f"{source.key or ''} {source.content or ''}"[:4096]))
-        _TERMS_CACHE[cache_key] = tokens
-        if len(_TERMS_CACHE) > _TERMS_CACHE_MAX:
-            _TERMS_CACHE.popitem(last=False)
+        with _TERMS_CACHE_LOCK:
+            _TERMS_CACHE[cache_key] = tokens
+            if len(_TERMS_CACHE) > _TERMS_CACHE_MAX:
+                _TERMS_CACHE.popitem(last=False)
         return tokens
     return frozenset(_terms(f"{source.key or ''} {source.content or ''}"[:4096]))
+
+
+def _rank_keyword_candidates(
+    pool: dict[str, Source],
+    query: str,
+    excluded: set[str],
+    workspace: str,
+    limit: int,
+) -> tuple[set[str], list[tuple[tuple, Source]]]:
+    """CPU-bound keyword tokenization and ranking (executed off the event loop)."""
+    terms = _terms(query)
+    term_sets: dict[str, frozenset[str]] = {uid: _source_terms(source) for uid, source in pool.items()}
+    # Corpus-level document frequency: bigrams present in many memories
+    # ("可能", "文件") are generic by construction and cannot carry a hit on
+    # their own.  Too small a corpus makes counts meaningless, so the
+    # static stop list plus the two-bigram minimum is used instead.
+    corpus = _bigram_df(list(term_sets.values())) if len(term_sets) >= _MIN_CORPUS_FOR_IDF else None
+    # Content words only: a turn made purely of acknowledgements ("不用。")
+    # has no topic to match on.
+    query_terms = terms - _STOP_BIGRAMS
+    # Hoist jieba query word ordering outside the per-memory loop.
+    query_order = [t for t in _query_word_order(query) if t in query_terms] if len(query_terms) >= 2 else []
+    ranked = []
+    for uid, source in pool.items():
+        if uid in excluded:
+            continue
+        rank = _candidate_rank(
+            source,
+            query,
+            terms,
+            corpus,
+            query_terms,
+            len(pool),
+            workspace,
+            doc_terms=term_sets[uid],
+            query_order=query_order,
+        )
+        if rank is None:
+            continue
+        ranked.append((rank, source))
+    return query_terms, nsmallest(limit * 2, ranked, key=lambda i: i[0])
 
 
 def _encoded(data: dict) -> str:
@@ -376,45 +422,26 @@ class SessionMemory:
         if not limit:
             return []
         query = query[:2048].casefold()
-        terms = _terms(query)
         stmt = select(Source).where(*self._visible(agent), Source.memory_uid.is_not(None))
         candidates = await db.stream_scalars(stmt.execution_options(yield_per=64))
         pool: dict[str, Source] = {}
-        term_sets: dict[str, frozenset[str]] = {}
         try:
             async for source in candidates:
                 if not source.memory_uid:
                     continue
                 pool[source.memory_uid] = source
-                term_sets[source.memory_uid] = _source_terms(source)
         finally:
             await candidates.close()
-        # Corpus-level document frequency: bigrams present in many memories
-        # ("可能", "文件") are generic by construction and cannot carry a hit on
-        # their own.  Too small a corpus makes counts meaningless, so the
-        # static stop list plus the two-bigram minimum is used instead.
-        corpus = _bigram_df(list(term_sets.values())) if len(term_sets) >= _MIN_CORPUS_FOR_IDF else None
-        # Content words only: a turn made purely of acknowledgements ("不用。")
-        # has no topic to match on.
-        query_terms = terms - _STOP_BIGRAMS
-        ranked = []
-        for uid, source in pool.items():
-            if uid in excluded:
-                continue
-            rank = _candidate_rank(
-                source,
-                query,
-                terms,
-                corpus,
-                query_terms,
-                len(pool),
-                self.workspace,
-                doc_terms=term_sets[uid],
-            )
-            if rank is None:
-                continue
-            ranked.append((rank, source))
-        ranked = nsmallest(limit * 2, ranked, key=lambda i: i[0])
+        # Run jieba tokenization, corpus DF, and per-candidate ranking off the
+        # asyncio event loop so cold jieba dictionary loads never stall HTTP/SSE.
+        query_terms, ranked = await asyncio.to_thread(
+            _rank_keyword_candidates,
+            pool,
+            query,
+            excluded,
+            self.workspace,
+            limit,
+        )
         # Fuse keyword hits with semantic hits (Reciprocal Rank Fusion) so a
         # memory surfaces when *either* signal is strong.  Keyword-only recall
         # misses paraphrases; vector-only recall misses exact identifiers.

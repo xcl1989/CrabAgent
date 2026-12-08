@@ -6,7 +6,7 @@ import time as _time
 from collections.abc import AsyncGenerator
 from uuid import uuid4
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint, event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -952,6 +952,23 @@ engine = create_async_engine(
     echo=False,
     connect_args={"check_same_thread": False, "timeout": 30},  # timeout=busy_timeout seconds
 )
+
+if settings.db_url.startswith("sqlite"):
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _configure_sqlite_connection(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            # With WAL enabled, synchronous=NORMAL avoids per-commit fsync stalls
+            # while remaining crash-safe; negative cache_size is KiB (~32 MiB).
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA cache_size=-32000")
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            cursor.execute("PRAGMA busy_timeout=30000")
+        finally:
+            cursor.close()
+
+
 async_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
@@ -1304,6 +1321,29 @@ async def init_db() -> None:
         await conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_task_events_task_created ON task_events(task_id, created_at)")
         )
+
+        # ── Performance composite indexes (idempotent, post-migration) ──
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS ix_messages_conv_branch_comp_seq "
+            "ON messages(conversation_id, branch_id, compressed, sequence)",
+            "CREATE INDEX IF NOT EXISTS ix_conversations_user_arch_pin_upd "
+            "ON conversations(user_id, archived, pinned, updated_at)",
+            "CREATE INDEX IF NOT EXISTS ix_conversations_user_workspace "
+            "ON conversations(user_id, workspace)",
+            "CREATE INDEX IF NOT EXISTS ix_token_usage_user_session "
+            "ON token_usage(user_id, session_id)",
+            "CREATE INDEX IF NOT EXISTS ix_token_usage_user_created "
+            "ON token_usage(user_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_agent_runs_user_status "
+            "ON agent_runs(user_id, status)",
+            "CREATE INDEX IF NOT EXISTS ix_agent_runs_parent_run_id "
+            "ON agent_runs(parent_run_id)",
+            "CREATE INDEX IF NOT EXISTS ix_bg_start_cmds_status_created "
+            "ON background_start_commands(status, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_tasks_user_session_status "
+            "ON tasks(user_id, source_session, status)",
+        ):
+            await conn.execute(text(idx_sql))
 
         # ── Trusted work system: notifications 导航信封列 ──
         await ensure_column(conn, "notifications", "category", "VARCHAR(50) DEFAULT ''")
@@ -2125,60 +2165,69 @@ async def agent_memory_search_vector(
             )
         return []
 
-    # Score each memory: similarity * 0.7 + importance * 0.3
+    # Score each memory: similarity * 0.7 + importance * 0.3 (offloaded from event loop)
+    import asyncio as _asyncio
+
     current_model = get_model_name()
-    scored: list[tuple[float, float, AgentMemory]] = []
-    for emb_row, mem_row in rows:
-        if emb_row.model_name and emb_row.model_name not in (current_model, "test"):
-            continue
-        try:
-            vec_bytes = base64.b64decode(emb_row.embedding)
-            vec = decode_embedding(vec_bytes)
-            if len(vec) != len(query_vec):
+
+    def _score_search_rows():
+        scored_items: list[tuple[float, float, AgentMemory]] = []
+        for emb_row, mem_row in rows:
+            if emb_row.model_name and emb_row.model_name not in (current_model, "test"):
                 continue
-            sim = cosine_similarity(query_vec, vec)
-        except Exception:
-            continue
-        if min_similarity is not None and sim < min_similarity:
-            continue
-        score = sim * 0.7 + mem_row.importance * 0.3
-        scored.append((score, sim, mem_row))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-
-    # Increment access_count for top results and build output
-    output: list[dict] = []
-    async with async_session_factory() as db:
-        for _score, sim, mem in scored[:limit]:
-            # Access-count increment (best-effort)
             try:
-                result = await db.execute(select(AgentMemory).where(AgentMemory.id == mem.id))
-                fresh = result.scalar_one_or_none()
-                if fresh:
-                    fresh.access_count += 1
+                vec_bytes = base64.b64decode(emb_row.embedding)
+                vec = decode_embedding(vec_bytes)
+                if len(vec) != len(query_vec):
+                    continue
+                sim = cosine_similarity(query_vec, vec)
             except Exception:
-                pass
-            output.append(
-                {
-                    "id": mem.id,
-                    "memory_type": mem.memory_type,
-                    "agent_name": mem.agent_name,
-                    "category": mem.category,
-                    "key": mem.key,
-                    "content": mem.content,
-                    "importance": mem.importance,
-                    "confidence": mem.confidence,
-                    "access_count": mem.access_count,
-                    "scope": mem.scope or "",
-                    "workspace_path": mem.workspace_path or "",
-                    "recall_policy": mem.recall_policy or "",
-                    "_similarity": round(sim, 4),
-                }
-            )
+                continue
+            if min_similarity is not None and sim < min_similarity:
+                continue
+            score = sim * 0.7 + mem_row.importance * 0.3
+            scored_items.append((score, sim, mem_row))
+        scored_items.sort(key=lambda x: x[0], reverse=True)
+        return scored_items
+
+    scored = await _asyncio.to_thread(_score_search_rows)
+
+    # Increment access_count for top results in one bulk UPDATE and build output
+    top_scored = scored[:limit]
+    top_ids = [mem.id for _score, _sim, mem in top_scored]
+    if top_ids:
         try:
-            await db.commit()
+            from sqlalchemy import update as _sa_update
+
+            async with async_session_factory() as db:
+                await db.execute(
+                    _sa_update(AgentMemory)
+                    .where(AgentMemory.id.in_(top_ids))
+                    .values(access_count=AgentMemory.access_count + 1)
+                )
+                await db.commit()
         except Exception:
             pass
+
+    output: list[dict] = []
+    for _score, sim, mem in top_scored:
+        output.append(
+            {
+                "id": mem.id,
+                "memory_type": mem.memory_type,
+                "agent_name": mem.agent_name,
+                "category": mem.category,
+                "key": mem.key,
+                "content": mem.content,
+                "importance": mem.importance,
+                "confidence": mem.confidence,
+                "access_count": mem.access_count,
+                "scope": mem.scope or "",
+                "workspace_path": mem.workspace_path or "",
+                "recall_policy": mem.recall_policy or "",
+                "_similarity": round(sim, 4),
+            }
+        )
 
     # Include keyword matches without an embedding (or filling remaining slots)
     # without displacing high-similarity vector hits.
@@ -2236,19 +2285,25 @@ async def agent_memory_vector_candidates(
         if visible is not None:
             stmt = stmt.where(*visible)
         rows = (await db.execute(stmt)).all()
-    scored: list[tuple[float, AgentMemory]] = []
-    for emb_row, mem in rows:
-        if emb_row.model_name and emb_row.model_name not in (current_model, "test"):
-            continue
-        try:
-            vec = decode_embedding(base64.b64decode(emb_row.embedding))
-            if len(vec) != len(query_vec):
+    import asyncio as _asyncio
+
+    def _score_candidate_rows():
+        scored_items: list[tuple[float, AgentMemory]] = []
+        for emb_row, mem in rows:
+            if emb_row.model_name and emb_row.model_name not in (current_model, "test"):
                 continue
-            sim = cosine_similarity(query_vec, vec)
-        except Exception:
-            continue
-        scored.append((sim, mem))
-    scored.sort(key=lambda item: item[0], reverse=True)
+            try:
+                vec = decode_embedding(base64.b64decode(emb_row.embedding))
+                if len(vec) != len(query_vec):
+                    continue
+                sim = cosine_similarity(query_vec, vec)
+            except Exception:
+                continue
+            scored_items.append((sim, mem))
+        scored_items.sort(key=lambda item: item[0], reverse=True)
+        return scored_items
+
+    scored = await _asyncio.to_thread(_score_candidate_rows)
     return [
         {"memory_uid": mem.memory_uid, "key": mem.key, "similarity": round(sim, 4)}
         for sim, mem in scored[: max(0, limit)]

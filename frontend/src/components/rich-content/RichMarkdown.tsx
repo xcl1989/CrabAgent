@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, memo, useContext, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { markdownImageUrl } from "./markdownImageUrl";
 import remarkGfm from "remark-gfm";
@@ -58,8 +58,30 @@ const streamingComponents = {
   pre: StreamingMarkdownPre,
 };
 
-export function RichMarkdown({ children, isStreaming = false, citations }: { children: string; isStreaming?: boolean; citations?: WebCitations }) {
-  // Keep component identities stable while text deltas arrive. Recreating the
-  // renderer remounts Recharts repeatedly and can trigger React 19 update loops.
-  return <CitationContext.Provider value={citations}><ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} urlTransform={(url, key) => key === "src" ? markdownImageUrl(url) : defaultUrlTransform(url)} components={isStreaming ? streamingComponents : components}>{children}</ReactMarkdown></CitationContext.Provider>;
+const REMARK_PLUGINS = [remarkGfm];
+const REHYPE_PLUGINS = [rehypeHighlight];
+const STREAMING_REHYPE_PLUGINS: never[] = [];
+
+function transformMarkdownUrl(url: string, key: string) {
+  return key === "src" ? markdownImageUrl(url) : defaultUrlTransform(url);
 }
+
+function RichMarkdownBase({ children, isStreaming = false, citations }: { children: string; isStreaming?: boolean; citations?: WebCitations }) {
+  // Keep component identities and plugin arrays stable while text deltas arrive.
+  // Skip synchronous highlight.js tokenization during streaming; full highlighting
+  // runs once streaming finishes (isStreaming -> false).
+  return (
+    <CitationContext.Provider value={citations}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
+        urlTransform={transformMarkdownUrl}
+        components={isStreaming ? streamingComponents : components}
+      >
+        {children}
+      </ReactMarkdown>
+    </CitationContext.Provider>
+  );
+}
+
+export const RichMarkdown = memo(RichMarkdownBase);
