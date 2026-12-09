@@ -7,6 +7,7 @@ import Foundation
 /// scoped URL stays valid for the process lifetime once received; the
 /// importer re-acquires access when it copies the file.
 enum OpenInInbox: Sendable {
+    static let didReceive = Notification.Name("com.crabagent.ios.openInInbox.didReceive")
     nonisolated(unsafe) static var pending: [URL] = []
     nonisolated(unsafe) static var revision = 0
 
@@ -16,6 +17,7 @@ enum OpenInInbox: Sendable {
         guard url.isFileURL, url.scheme?.lowercased() == "file" else { return false }
         revision &+= 1
         pending.append(url)
+        NotificationCenter.default.post(name: didReceive, object: nil)
         return true
     }
 

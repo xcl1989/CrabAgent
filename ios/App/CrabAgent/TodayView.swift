@@ -26,6 +26,11 @@ struct TodayView: View {
     @State private var pending = 0
     @State private var notice: String?
     @State private var workError = false
+    @State private var showingNewTodo = false
+    @State private var editingTodo: Todo?
+    @State private var showCompletedTodos = false
+    @State private var undoCompletedTodo: Todo?
+    @State private var undoDismissTask: _Concurrency.Task<Void, Never>?
     /// Set by the owner (e.g. from a briefing "加提醒"); consumed once.
     var prefillReminder: ReminderDraft? = nil
     /// Bumped by `crabagent://voice` from Control Center / Widget.
@@ -118,6 +123,42 @@ struct TodayView: View {
                     addReminder = false
                 }
             }
+            .sheet(isPresented: $showingNewTodo) {
+                TodoEditorSheet(todo: nil)
+            }
+            .sheet(item: $editingTodo) { todo in
+                TodoEditorSheet(todo: todo)
+            }
+            .overlay(alignment: .bottom) {
+                if let undoTodo = undoCompletedTodo {
+                    HStack(spacing: 12) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.teal)
+                        Text("已完成「\(undoTodo.title)」")
+                            .font(.footnote.weight(.medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("撤销") {
+                            undoDismissTask?.cancel()
+                            undoCompletedTodo = nil
+                            _Concurrency.Task {
+                                if !(await model.completeTodo(undoTodo.id, false)) { workError = true }
+                            }
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.teal)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: undoCompletedTodo?.id)
         }
     }
 
@@ -144,10 +185,23 @@ struct TodayView: View {
     }
 
     private var workSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("继续处理").themeSectionTitle()
+        let completed = model.recentCompletedTodos
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("继续处理").themeSectionTitle()
+                Spacer()
+                Button {
+                    showingNewTodo = true
+                } label: {
+                    Label("记待办", systemImage: "plus.circle")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.teal)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("today-add-todo")
+            }
             if !hasWork {
-                Text("用语音速记说一段话，或在对话里标记跟进，要做的事会出现在这里。")
+                Text("点右上角「记待办」、用语音速记，或在对话里标记跟进，要做的事会出现在这里。")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .themeCard()
@@ -168,6 +222,72 @@ struct TodayView: View {
                 .themeCard(inset: 0)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
             }
+
+            if !completed.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { showCompletedTodos.toggle() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("已完成（\(completed.count)）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Image(systemName: showCompletedTodos ? "chevron.up" : "chevron.down")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if showCompletedTodos {
+                        VStack(spacing: 0) {
+                            ForEach(Array(completed.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 { Divider().padding(.leading, 48) }
+                                HStack(spacing: 12) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.teal.opacity(0.7))
+                                        .frame(width: 22)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.subheadline)
+                                            .strikethrough()
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                        if let doneAt = item.completedAt {
+                                            Text(doneAt, style: .relative)
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Button("恢复") {
+                                        _Concurrency.Task { _ = await model.completeTodo(item.id, false) }
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.teal)
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .contextMenu {
+                                    Button {
+                                        _Concurrency.Task { _ = await model.completeTodo(item.id, false) }
+                                    } label: { Label("重新打开", systemImage: "arrow.uturn.backward") }
+                                    Button(role: .destructive) {
+                                        _Concurrency.Task { _ = await model.deleteTodo(item.id) }
+                                    } label: { Label("删除", systemImage: "trash") }
+                                }
+                            }
+                        }
+                        .themeCard(inset: 0)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                    }
+                }
+            }
         }
     }
 
@@ -180,17 +300,50 @@ struct TodayView: View {
                     }
                     .buttonStyle(.plain)
                 } else {
-                    todoLabel(todo, icon: todo.source == .voice ? "waveform" : "circle", tint: .teal)
+                    Button { editingTodo = todo } label: {
+                        todoLabel(todo, icon: todo.source == .voice ? "waveform" : "circle", tint: .teal)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .disabled(model.isRunning && todo.conversationID == model.activeConversationID)
+            .disabled(model.isRunning && todo.conversationID != model.activeConversationID)
             Button {
-                _Concurrency.Task { if !(await model.completeTodo(todo.id, true)) { workError = true } }
+                completeTodoWithUndo(todo)
             } label: {
                 Image(systemName: "checkmark.circle").font(.title3).frame(width: 44, height: 44)
             }
             .accessibilityLabel("完成待办：\(todo.title)")
             .padding(.trailing, 8)
+        }
+        .contextMenu {
+            Button { editingTodo = todo } label: { Label("编辑待办", systemImage: "pencil") }
+            if let cid = todo.conversationID {
+                Button { onContinue(cid) } label: { Label("打开关联对话", systemImage: "bubble.left") }
+            }
+            Button { completeTodoWithUndo(todo) } label: { Label("标记完成", systemImage: "checkmark.circle") }
+            Divider()
+            Button(role: .destructive) {
+                _Concurrency.Task { _ = await model.deleteTodo(todo.id) }
+            } label: { Label("删除待办", systemImage: "trash") }
+        }
+    }
+
+    private func completeTodoWithUndo(_ todo: Todo) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        _Concurrency.Task {
+            if await model.completeTodo(todo.id, true) {
+                undoDismissTask?.cancel()
+                undoCompletedTodo = todo
+                undoDismissTask = _Concurrency.Task {
+                    try? await _Concurrency.Task.sleep(for: .seconds(5))
+                    guard !_Concurrency.Task.isCancelled else { return }
+                    if undoCompletedTodo?.id == todo.id {
+                        undoCompletedTodo = nil
+                    }
+                }
+            } else {
+                workError = true
+            }
         }
     }
 
@@ -819,4 +972,96 @@ struct ScheduleDetailSheet: View {
 @MainActor func openAppSettings() {
     guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
     UIApplication.shared.open(url)
+}
+
+private struct TodoEditorSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let todo: Todo?
+
+    @State private var title: String
+    @State private var notes: String
+    @State private var hasDue: Bool
+    @State private var dueAt: Date
+    @State private var saving = false
+
+    init(todo: Todo?) {
+        self.todo = todo
+        _title = State(initialValue: todo?.title ?? "")
+        _notes = State(initialValue: todo?.notes ?? "")
+        _hasDue = State(initialValue: todo?.dueAt != nil)
+        _dueAt = State(initialValue: todo?.dueAt ?? Date().addingTimeInterval(3600))
+    }
+
+    private var canSave: Bool {
+        !saving && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("事项") {
+                    TextField("要做什么", text: $title)
+                        .accessibilityIdentifier("todo-editor-title")
+                    TextField("备注（可选）", text: $notes, axis: .vertical)
+                        .lineLimit(2...5)
+                }
+                Section("截止时间") {
+                    Toggle("设置截止时间", isOn: $hasDue)
+                        .tint(.teal)
+                    if hasDue {
+                        DatePicker("时间", selection: $dueAt, displayedComponents: [.date, .hourAndMinute])
+                    }
+                }
+                if let todo {
+                    Section {
+                        Button("删除待办", role: .destructive) {
+                            _Concurrency.Task {
+                                _ = await model.deleteTodo(todo.id)
+                                dismiss()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(todo == nil ? "新建待办" : "编辑待办")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        _Concurrency.Task { await save() }
+                    }
+                    .disabled(!canSave)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func save() async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        saving = true
+        defer { saving = false }
+        let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let todo {
+            _ = await model.updateTodo(
+                id: todo.id,
+                title: trimmed,
+                notes: trimmedNotes,
+                dueAt: hasDue ? dueAt : nil,
+                clearDue: !hasDue
+            )
+        } else {
+            let item = Todo(
+                title: trimmed,
+                notes: trimmedNotes,
+                dueAt: hasDue ? dueAt : nil,
+                source: .manual
+            )
+            _ = await model.addTodo(item)
+        }
+        dismiss()
+    }
 }

@@ -48,6 +48,9 @@ final class SuggestionCenter {
     /// Installed by the app so a tapped notification opens the briefing.
     /// Receives the suggestion id as stored in `userInfo["suggestionID"]`.
     var onOpenSuggestion: ((String) -> Void)?
+    /// Buffered cold-start notification tap received before `onOpenSuggestion`
+    /// was installed by `RootView`.
+    private(set) var pendingTapSuggestionID: String?
     /// Kept so a tap can be resolved back to the full suggestion (the
     /// notification only carries the id).
     private(set) var lastComputed: [Suggestion] = []
@@ -91,9 +94,20 @@ final class SuggestionCenter {
     }
 
     /// Called by the notification delegate for both `didReceive` (foreground
-    /// tap) and the launch-time `willPresent` path. Resolves the id against
-    /// the last computed list so the briefing gets full data, not a string.
-    func handleTap(suggestionID: String) { onOpenSuggestion?(suggestionID) }
+    /// tap) and the launch-time `willPresent` path. Buffers the id if the UI
+    /// has not yet attached `onOpenSuggestion`.
+    func handleTap(suggestionID: String) {
+        if let onOpenSuggestion {
+            onOpenSuggestion(suggestionID)
+        } else {
+            pendingTapSuggestionID = suggestionID
+        }
+    }
+
+    func consumePendingTap() -> String? {
+        defer { pendingTapSuggestionID = nil }
+        return pendingTapSuggestionID
+    }
 
     func suggestion(forID id: String) -> Suggestion? {
         lastComputed.first { $0.id == id } ?? current.first { $0.id == id }
@@ -126,9 +140,16 @@ final class SuggestionCenter {
             if !scheduledIDs.isEmpty { await removeAllScheduled() }
             return
         }
-        let wanted = SuggestionEngine.notifications(from: current, preferences: preferences,
-                                                    now: now, alreadyScheduled: scheduledIDs)
-        for item in wanted {
+        let allWanted = SuggestionEngine.notifications(from: current, preferences: preferences,
+                                                       now: now, alreadyScheduled: [])
+        let validIDs = Set(allWanted.map(\.notificationID))
+        let staleIDs = scheduledIDs.subtracting(validIDs)
+        if !staleIDs.isEmpty {
+            await center.remove(ids: Array(staleIDs))
+            scheduledIDs.subtract(staleIDs)
+        }
+        let toSchedule = allWanted.filter { !scheduledIDs.contains($0.notificationID) }
+        for item in toSchedule {
             let content = UNMutableNotificationContent()
             if case .event(_, let title, _, let location) = item.suggestion {
                 content.title = title

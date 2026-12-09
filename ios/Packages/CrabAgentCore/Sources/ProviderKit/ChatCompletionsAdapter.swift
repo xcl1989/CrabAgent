@@ -77,21 +77,43 @@ public struct ChatCompletionsAdapter: Sendable {
         // it as billing so the UI does not suggest "retry later".
         if status == 429, let code, code.contains("1113") || code.lowercased().contains("insufficient") {
             error = ProviderError(category: .billing, status: status, requestID: requestID, retryAfter: retryAfter, hint: hint)
+        } else if (status == 400 || status == 422), Self.isContextLengthSignal(code: code, message: hint) {
+            error = ProviderError(category: .contextLength, status: status, requestID: requestID, retryAfter: retryAfter, hint: hint)
         }
         return error
     }
 
     static func mapErrorBody(_ error: [String: Any]) -> ProviderError {
         let code = (error["code"] as? String) ?? (error["type"] as? String) ?? ""
+        let message = (error["message"] as? String) ?? ""
         let category: ProviderError.Category
-        switch code.lowercased() {
-        case let c where c.contains("rate") || c.contains("429"): category = .rateLimit
-        case let c where c.contains("insufficient") || c.contains("billing") || c.contains("quota"): category = .billing
-        case let c where c.contains("auth") || c.contains("api_key") || c.contains("401"): category = .authentication
-        case let c where c.contains("context") || c.contains("length") || c.contains("413"): category = .contextLength
-        default: category = .malformed
+        if Self.isContextLengthSignal(code: code, message: message) {
+            category = .contextLength
+        } else {
+            switch code.lowercased() {
+            case let c where c.contains("rate") || c.contains("429"): category = .rateLimit
+            case let c where c.contains("insufficient") || c.contains("billing") || c.contains("quota"): category = .billing
+            case let c where c.contains("auth") || c.contains("api_key") || c.contains("401"): category = .authentication
+            default: category = .malformed
+            }
         }
-        return ProviderError(category: category, status: error["status"] as? Int, hint: String(((error["message"] as? String) ?? "").prefix(200)))
+        return ProviderError(category: category, status: error["status"] as? Int, hint: String(message.prefix(200)))
+    }
+
+    private static func isContextLengthSignal(code: String?, message: String) -> Bool {
+        let c = (code ?? "").lowercased()
+        if c.contains("context_length") || c.contains("context") || c.contains("413") || c == "1261" {
+            return true
+        }
+        let m = message.lowercased()
+        return m.contains("context_length")
+            || m.contains("context length")
+            || m.contains("maximum context")
+            || m.contains("prompt is too long")
+            || m.contains("too many tokens")
+            || m.contains("token limit")
+            || m.contains("exceeds the context")
+            || m.contains("input is too long")
     }
 
     /// Build the request body. `reasoningEffort` is forwarded only when the
@@ -101,7 +123,13 @@ public struct ChatCompletionsAdapter: Sendable {
         model: String, messages: [[String: Any]], tools: [[String: Any]]?,
         stream: Bool = true, reasoningEffort: String? = nil, maxTokens: Int? = nil
     ) -> [String: Any] {
-        var body: [String: Any] = ["model": model, "messages": messages, "stream": stream]
+        let sanitizedMessages: [[String: Any]] = messages.map { msg in
+            guard msg["_anthropic_thinking_blocks"] != nil else { return msg }
+            var copy = msg
+            copy.removeValue(forKey: "_anthropic_thinking_blocks")
+            return copy
+        }
+        var body: [String: Any] = ["model": model, "messages": sanitizedMessages, "stream": stream]
         if let tools, !tools.isEmpty { body["tools"] = tools; body["tool_choice"] = "auto" }
         if let reasoningEffort { body["reasoning_effort"] = reasoningEffort }
         if let maxTokens { body["max_tokens"] = maxTokens }

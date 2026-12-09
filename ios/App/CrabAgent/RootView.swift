@@ -16,17 +16,19 @@ struct RootView: View {
     @State private var showingConversations = false
     @State private var personalPath: [PersonalPage] = []
     @State private var settingsPath: [SettingsRoute] = []
-    private enum PersonalPage: Hashable { case memories, artifacts, notes(String?) }
+    private enum PersonalPage: Hashable { case memories, artifacts, skills, notes(String?) }
     @State private var ready = false
     @State private var voiceTrigger = 0
     @State private var showBriefing = false
     @State private var prefillDraft: String?
     @State private var autoSend: AssistantAutoSend?
     @State private var drainingShares = false
+    @State private var drainingOpenIn = false
     @State private var failedShares: [UUID] = []
     @State private var shareError: String?
     @State private var showingSearch = false
     @State private var pendingDesktopNav: DesktopLinkInbox.Pending?
+    @State private var pendingDesktopPair: DesktopLinkInbox.Pair?
 
     enum Tab: Hashable { case today, desktop, chat, personal, settings }
 
@@ -46,7 +48,7 @@ struct RootView: View {
                 openVoiceRequest: voiceTrigger
             )
             .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
-            DesktopView(pendingNavigation: $pendingDesktopNav)
+            DesktopView(pendingNavigation: $pendingDesktopNav, pendingPair: $pendingDesktopPair)
                 .tabItem { Label("桌面", systemImage: "desktopcomputer") }.tag(Tab.desktop)
             ChatView(tab: $tab, ready: ready, autoSend: $autoSend) { showingConversations = true }
                 .sheet(isPresented: $showingConversations) { ConversationListView() }
@@ -68,7 +70,8 @@ struct RootView: View {
                 tab: $tab,
                 onOpenConversation: { id in continueChat(id) },
                 onOpenMemories: { personalPath = [.memories] },
-                onOpenNotes: { personalPath = [.notes(nil)] }
+                onOpenNotes: { noteID in personalPath = [.notes(noteID)] },
+                onOpenSkills: { personalPath = [.skills] }
             )
         }
         .sheet(isPresented: $showBriefing, onDismiss: { briefings.close() }) {
@@ -93,39 +96,54 @@ struct RootView: View {
             isActive: scenePhase == .active
         ))
         .task(id: "lifecycle") { await bootstrapIfNeeded() }
-        .task(id: "pending-tap") { await openPendingTap() }
         .onChange(of: scenePhase) { _, phase in handleScene(phase) }
+        .onChange(of: model.todoRevision) { _, _ in
+            guard ready else { return }
+            _Concurrency.Task { await refreshSuggestions() }
+        }
         .onChange(of: prefillDraft) { _, text in if let text { model.draft = text; prefillDraft = nil } }
         .onAppear { suggestions.onOpenSuggestion = { id in openBriefing(id: id) } }
         .onOpenURL { url in
             if OpenInInbox.handle(url: url) {
                 // "用其他应用打开" (WeChat → CrabAgent). Cold start: drained
-                // once bootstrapped; warm: import right away.
-                OpenInInbox.revision &+= 1
-                _Concurrency.Task { await drainOpenIn() }
+                // once bootstrapped; warm: triggered reactively via didReceive.
             } else if url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "voice" {
                 tab = .today
                 voiceTrigger &+= 1
             } else if DesktopLinkInbox.handle(url: url) {
-                tab = .desktop
-                if let pending = DesktopLinkInbox.take() {
-                    pendingDesktopNav = pending
-                }
+                drainDesktopLinkIfReady()
             } else if AssistantInbox.handle(url: url) {
-                // Cold start: the box is consumed by the drain loop once ready.
-                // Warm: wake the loop immediately so it does not wait a tick.
-                AssistantInbox.revision &+= 1
+                // Triggered reactively via AssistantInbox.didReceive / ready.
             }
         }
-        .task(id: "open-in") {
-            // Poll so a URL that arrived during cold start is not lost.
-            while true {
-                if ready { await drainOpenIn() }
-                do { try await _Concurrency.Task.sleep(for: .milliseconds(300)) } catch { return }
+        .onReceive(NotificationCenter.default.publisher(for: OpenInInbox.didReceive).receive(on: RunLoop.main)) { _ in
+            _Concurrency.Task { await drainOpenIn() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AssistantInbox.didReceive).receive(on: RunLoop.main)) { _ in
+            _Concurrency.Task { await drainAssistantInboxIfReady() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: DesktopLinkInbox.didReceive).receive(on: RunLoop.main)) { _ in
+            drainDesktopLinkIfReady()
+        }
+        .onChange(of: ready) { _, isReady in
+            guard isReady else { return }
+            drainDesktopLinkIfReady()
+            _Concurrency.Task {
+                await drainOpenIn()
+                await drainAssistantInboxIfReady()
             }
         }
-        .task(id: "siri-inbox") { await drainAssistantInbox() }
-        .task(id: "desktop-inbox") { await openPendingDesktopLink() }
+        .onChange(of: model.isRunning) { _, running in
+            guard !running, ready else { return }
+            _Concurrency.Task {
+                await drainOpenIn()
+                await drainAssistantInboxIfReady()
+            }
+        }
+        .onChange(of: drainingShares) { _, draining in
+            guard !draining, ready else { return }
+            _Concurrency.Task { await drainAssistantInboxIfReady() }
+        }
         .onContinueUserActivity(CSSearchableItemActionType) { activity in
             guard let target = SpotlightIndexer.parse(activity: activity) else { return }
             switch target {
@@ -138,18 +156,10 @@ struct RootView: View {
         }
     }
 
-    /// Consume whatever Siri delivered. Cold start: the intent ran before
-    /// the UI existed, so the box is already populated. Foreground: the
-    /// revision bump below wakes this loop.
-    private func drainAssistantInbox() async {
-        while true {
-            // Only take once the model/store are usable, so a cold-start
-            // request is never dropped on the floor before we can act on it.
-            if ready, !drainingShares, !model.isRunning, let pending = AssistantInbox.take() {
-                await routeAssistantRequest(pending)
-            }
-            do { try await _Concurrency.Task.sleep(for: .milliseconds(200)) } catch { return }
-        }
+    /// Consume whatever Siri delivered once the model/store are usable.
+    private func drainAssistantInboxIfReady() async {
+        guard ready, !drainingShares, !model.isRunning, let pending = AssistantInbox.take() else { return }
+        await routeAssistantRequest(pending)
     }
 
     private func routeAssistantRequest(_ pending: AssistantInbox.Pending) async {
@@ -201,24 +211,25 @@ struct RootView: View {
     }
 
     /// Import files the system handed us ("Open in CrabAgent") into the
-    /// active conversation — or a fresh one when none is usable. Mirrors
-    /// the share drain: one at a time, surface the reason, never block.
+    /// active conversation — or a fresh one when none is usable. Serialised
+    /// with `drainingOpenIn` so slow OCR imports never re-enter and duplicate.
     private func drainOpenIn() async {
-        guard ready, !model.isRunning, !model.isImportingShare, !OpenInInbox.pending.isEmpty else { return }
-        guard let url = OpenInInbox.pending.first else { return }
-        do {
-            // An untouched empty conversation is the natural home; otherwise
-            // start a fresh one so the file never lands in an unrelated chat.
-            if !(model.activeConversation?.lastMessageSeq == 0 && model.documents.isEmpty) {
-                _ = try await model.newConversation()
+        guard ready, !drainingOpenIn, !model.isRunning, !model.isImportingShare else { return }
+        drainingOpenIn = true
+        defer { drainingOpenIn = false }
+        while !model.isRunning, !model.isImportingShare, let url = OpenInInbox.takeFirst() {
+            do {
+                // An untouched empty conversation is the natural home; otherwise
+                // start a fresh one so the file never lands in an unrelated chat.
+                if !(model.activeConversation?.lastMessageSeq == 0 && model.documents.isEmpty) {
+                    _ = try await model.newConversation()
+                }
+                let doc = try await model.importDocument(from: url)
+                tab = .chat
+                _Concurrency.Task { await model.digestDocument(doc) }
+            } catch {
+                model.lastError = "无法打开这份文件：\(Self.describe(error))"
             }
-            let doc = try await model.importDocument(from: url)
-            _ = OpenInInbox.takeFirst()
-            tab = .chat
-            _Concurrency.Task { await model.digestDocument(doc) }
-        } catch {
-            _ = OpenInInbox.takeFirst()
-            model.lastError = "无法打开这份文件：\(Self.describe(error))"
         }
     }
 
@@ -252,12 +263,13 @@ struct RootView: View {
         await suggestions.syncScheduledIDs()
         await suggestions.refreshAuthorization()
         await refreshSuggestions()
+        openPendingTapIfNeeded()
     }
 
-    private func openPendingTap() async {
-        guard let pending = NotificationRouter.pendingSuggestionID else { return }
+    private func openPendingTapIfNeeded() {
+        let pending = NotificationRouter.pendingSuggestionID ?? suggestions.consumePendingTap()
         NotificationRouter.pendingSuggestionID = nil
-        try? await _Concurrency.Task.sleep(for: .seconds(1))
+        guard let pending else { return }
         openBriefing(id: pending)
     }
 
@@ -291,7 +303,7 @@ struct RootView: View {
     private func refreshSuggestions() async {
         await suggestions.refreshAuthorization()
         let pending = await model.memories.all().filter { $0.confidence == .pending && !$0.archived }.count
-        let followUps = model.activeConversations.filter { $0.followUp == true }.map {
+        let followUps = model.activeConversations.filter { model.isFollowUp($0.id) }.map {
             SuggestionEngine.Input.FollowUp(conversationID: $0.id, title: $0.title, lastActive: $0.lastActiveAt)
         }
         let events = schedule.upcoming.map {
@@ -309,7 +321,7 @@ struct RootView: View {
         guard let suggestion = suggestions.suggestion(forID: id) else { return }
         let item = briefingItem(for: suggestion)
         let related = model.activeConversations
-            .filter { $0.followUp == true }
+            .filter { model.isFollowUp($0.id) }
             .map { Briefing.FollowUpRef(conversationID: $0.id, title: $0.title) }
         let when = whenLine(for: suggestion)
         let whereLine = whereLine(for: suggestion)
@@ -328,7 +340,7 @@ struct RootView: View {
             hasDetail: schedule.mode == .detailed
         )
         let related = model.activeConversations
-            .filter { $0.followUp == true }
+            .filter { model.isFollowUp($0.id) }
             .map { Briefing.FollowUpRef(conversationID: $0.id, title: $0.title) }
         let zh = Locale(identifier: "zh_CN")
         let when: String
@@ -374,14 +386,16 @@ struct RootView: View {
         return nil
     }
 
-    /// A notification tapped while the app was cold: route once the UI exists.
-    private func openPendingDesktopLink() async {
-        while true {
-            if ready, let pending = DesktopLinkInbox.take() {
-                tab = .desktop
-                pendingDesktopNav = pending
-            }
-            do { try await _Concurrency.Task.sleep(for: .milliseconds(300)) } catch { return }
+    /// Route a pending desktop deep-link or pairing QR once the UI exists.
+    private func drainDesktopLinkIfReady() {
+        guard ready else { return }
+        if let pair = DesktopLinkInbox.takePair() {
+            tab = .desktop
+            pendingDesktopPair = pair
+        }
+        if let pending = DesktopLinkInbox.take() {
+            tab = .desktop
+            pendingDesktopNav = pending
         }
     }
 
@@ -397,12 +411,31 @@ struct RootView: View {
 
     private var personalView: some View {
         NavigationStack(path: $personalPath) {
-            ProfileView(addRequest: profileAddingRequested, onSearch: { showingSearch = true })
+            ProfileView(
+                addRequest: profileAddingRequested,
+                onSearch: { showingSearch = true },
+                onUseSkill: { skill in
+                    tab = .chat
+                    prefillDraft = "请使用「\(skill.name)」技能帮我："
+                },
+                onAskWithDraft: { draft in
+                    tab = .chat
+                    prefillDraft = draft
+                },
+                onOpenConversation: continueChat
+            )
                 .navigationDestination(for: PersonalPage.self) { page in
                     switch page {
-                    case .memories: MemoryPanelView()
+                    case .memories: MemoryPanelView(onOpenConversation: continueChat)
                     case .artifacts: ArtifactPanelView()
-                    case .notes(let id): NotesPanelView(initialNoteID: id)
+                    case .skills: SkillsPanelView(onUseSkill: { skill in
+                        tab = .chat
+                        prefillDraft = "请使用「\(skill.name)」技能帮我："
+                    })
+                    case .notes(let id): NotesPanelView(initialNoteID: id, onAskAssistant: { draft in
+                        tab = .chat
+                        prefillDraft = draft
+                    })
                     }
                 }
         }

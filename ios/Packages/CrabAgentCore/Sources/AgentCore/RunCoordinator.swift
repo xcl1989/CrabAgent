@@ -116,10 +116,12 @@ public actor RunCoordinator {
         public let toolCalls: [ToolCallAssembler.AssembledCall]
         public let toolCallID: String?
         public let name: String?
+        public let thinkingBlocks: [ThinkingBlock]
 
         public init(
             role: Role, content: String, parts: [ContentPart]? = nil,
-            toolCalls: [ToolCallAssembler.AssembledCall] = [], toolCallID: String? = nil, name: String? = nil
+            toolCalls: [ToolCallAssembler.AssembledCall] = [], toolCallID: String? = nil, name: String? = nil,
+            thinkingBlocks: [ThinkingBlock] = []
         ) {
             self.role = role
             self.content = content
@@ -127,6 +129,7 @@ public actor RunCoordinator {
             self.toolCalls = toolCalls
             self.toolCallID = toolCallID
             self.name = name
+            self.thinkingBlocks = thinkingBlocks
         }
 
         public static func system(_ text: String) -> Message { Message(role: .system, content: text) }
@@ -137,8 +140,10 @@ public actor RunCoordinator {
             for img in images { parts.append(.imageBase64(mimeType: img.mimeType, base64: img.base64)) }
             return Message(role: .user, content: text, parts: parts.isEmpty ? nil : parts)
         }
-        public static func assistant(_ text: String, calls: [ToolCallAssembler.AssembledCall] = []) -> Message {
-            Message(role: .assistant, content: text, toolCalls: calls)
+        public static func assistant(
+            _ text: String, calls: [ToolCallAssembler.AssembledCall] = [], thinkingBlocks: [ThinkingBlock] = []
+        ) -> Message {
+            Message(role: .assistant, content: text, toolCalls: calls, thinkingBlocks: thinkingBlocks)
         }
         public static func tool(id: String, name: String, content: String) -> Message {
             Message(role: .tool, content: content, toolCallID: id, name: name)
@@ -185,6 +190,7 @@ public actor RunCoordinator {
 
             var assembler = ToolCallAssembler()
             var text = ""
+            var thinkingBlocks: [ThinkingBlock] = []
             var finishReason: String?
             var failure: ProviderError?
 
@@ -196,6 +202,8 @@ public actor RunCoordinator {
                         onStep(.textDelta(s))
                     case .reasoningDelta(let s):
                         onStep(.reasoningDelta(s))
+                    case .thinkingBlock(let block):
+                        thinkingBlocks.append(block)
                     case .toolCallDelta(let fragment):
                         assembler.add(fragment)
                     case .usage(let u):
@@ -278,7 +286,7 @@ public actor RunCoordinator {
                 return .interrupted(reason: "could not persist tool calls")
             }
 
-            messages.append(.assistant(text, calls: assembled.calls))
+            messages.append(.assistant(text, calls: assembled.calls, thinkingBlocks: thinkingBlocks))
 
             for call in assembled.calls {
                 guard !_Concurrency.Task.isCancelled else { return .interrupted(reason: "cancelled") }
@@ -460,6 +468,15 @@ public actor RunCoordinator {
         }
         if let name = m.name {
             dict["name"] = .string(name)
+        }
+        if !m.thinkingBlocks.isEmpty {
+            dict["_anthropic_thinking_blocks"] = .array(m.thinkingBlocks.map { block in
+                var obj: [String: JSONValue] = ["type": .string(block.kind.rawValue)]
+                if let t = block.thinking { obj["thinking"] = .string(t) }
+                if let sig = block.signature { obj["signature"] = .string(sig) }
+                if let data = block.data { obj["data"] = .string(data) }
+                return .object(obj)
+            })
         }
         return .object(dict)
     }

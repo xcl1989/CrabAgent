@@ -53,7 +53,10 @@ public final class AppModel {
     public var isRunning = false
     public private(set) var isImportingShare = false
     public var lastError: String?
-    public var canChat: Bool { configuredProvider() != nil && !providerNeedsKey }
+    public var canChat: Bool {
+        _ = providerRevision
+        return configuredProvider() != nil && !providerNeedsKey
+    }
     public var reminderWriter: (any ReminderWriting)?
     private var drafts: [String: String] = [:]
     private var activationRevision = 0
@@ -377,15 +380,17 @@ public final class AppModel {
         transcriptRevision &+= 1
     }
 
-    /// Persisted messages → transcript rows. Includes saved reasoning, tool
-    /// traces, and multimodal image attachments so reopening a conversation
-    /// preserves the full visual timeline.
+    /// Persisted messages → transcript rows. Uses deterministic IDs keyed by
+    /// `(conversationID, seq, role)` so `reloadActive()` never recreates rows
+    /// or resets expanded thinking/tool UI state.
     static func project(_ messages: [ConversationMessage]) -> [TranscriptItem] {
         messages.compactMap { m in
+            let stableID = stableMessageID(conversationID: m.conversationID, seq: m.seq, role: m.role.rawValue)
             switch m.role {
             case .user:
                 // Strip any legacy P2 context block. New messages are stored verbatim.
                 return .init(
+                    id: stableID,
                     kind: .user(ContextRenderer.stripContextBlock(m.content)),
                     attachments: m.attachments
                 )
@@ -402,6 +407,7 @@ public final class AppModel {
                     resolvedSteps = fallback
                 }
                 return .init(
+                    id: stableID,
                     kind: .assistant(text: m.content, reasoning: m.reasoning ?? ""),
                     toolTraces: m.toolTraces,
                     steps: resolvedSteps
@@ -410,6 +416,24 @@ public final class AppModel {
                 return nil
             }
         }
+    }
+
+    private static func stableMessageID(conversationID: String, seq: UInt64, role: String) -> UUID {
+        let hex = Digest.sha256Hex("msg|\(conversationID)|\(seq)|\(role)")
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(16)
+        var idx = hex.startIndex
+        for _ in 0..<16 {
+            let next = hex.index(idx, offsetBy: 2)
+            bytes.append(UInt8(hex[idx..<next], radix: 16) ?? 0)
+            idx = next
+        }
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
     }
 
     // MARK: - Memory extraction (roadmap §2.1)
@@ -539,11 +563,18 @@ public final class AppModel {
     /// Bumped after any todo mutation so Today / lists re-read `openTodos`.
     public private(set) var todoRevision = 0
     private var todosCached: [Todo] = []
+    private var completedTodosCached: [Todo] = []
     /// Open todos, follow-ups first. Served from a cache that every
     /// mutation below refreshes, so the view never awaits per row.
     public var openTodos: [Todo] {
         _ = todoRevision
         return todosCached
+    }
+
+    /// Recently completed todos (newest first, up to 10) for history/re-open.
+    public var recentCompletedTodos: [Todo] {
+        _ = todoRevision
+        return completedTodosCached
     }
 
     /// Load todos and run the one-off follow-up migration. Idempotent.
@@ -553,7 +584,15 @@ public final class AppModel {
     }
 
     public func reloadTodos() async {
-        todosCached = (try? await work.read { (state: WorkState) in state.openTodos() }) ?? []
+        let snapshot = (try? await work.read { (state: WorkState) -> ([Todo], [Todo]) in
+            let open = state.openTodos()
+            let done = state.todos.values
+                .filter { $0.done }
+                .sorted { ($0.completedAt ?? $0.createdAt) > ($1.completedAt ?? $1.createdAt) }
+            return (open, Array(done.prefix(10)))
+        }) ?? ([], [])
+        todosCached = snapshot.0
+        completedTodosCached = snapshot.1
         todoRevision &+= 1
     }
 
@@ -572,8 +611,14 @@ public final class AppModel {
     }
 
     @discardableResult
-    public func updateTodo(id: String, title: String? = nil, dueAt: Date? = nil, clearDue: Bool = false) async -> Bool {
-        guard (try? await work.commit(TodoMutations.update(id: id, title: title, dueAt: dueAt, clearDue: clearDue))) != nil else { return false }
+    public func updateTodo(
+        id: String,
+        title: String? = nil,
+        notes: String? = nil,
+        dueAt: Date? = nil,
+        clearDue: Bool = false
+    ) async -> Bool {
+        guard (try? await work.commit(TodoMutations.update(id: id, title: title, notes: notes, dueAt: dueAt, clearDue: clearDue))) != nil else { return false }
         await reloadTodos()
         return true
     }
@@ -669,8 +714,28 @@ public final class AppModel {
 
     /// Runnable entry points across installed skill packages, for the tool
     /// description and the skills page.
-    public func runnableScripts() -> [SkillScript] {
-        skillPackages.installedSkills().flatMap { skillPackages.entryPoints(skill: $0) }
+    public func runnableScripts(enabledOnly: Bool = true) -> [SkillScript] {
+        let disabled = enabledOnly ? skillStore.disabledSkillNames() : []
+        return skillPackages.installedSkills()
+            .filter { !disabled.contains($0) }
+            .flatMap { skillPackages.entryPoints(skill: $0) }
+    }
+
+    /// Runs a single installed skill script directly (used by the skills detail
+    /// inspector's "test run" sheet).
+    public func runSkillScript(_ script: SkillScript, arguments: [String]) async throws -> ScriptRunResult {
+        guard let runner = scriptRunner else { throw ScriptRunnerError.runtimeUnavailable }
+        guard let url = skillPackages.scriptURL(skill: script.skillName, relativePath: script.relativePath),
+              FileManager.default.fileExists(atPath: url.path) else {
+            throw ScriptRunnerError.launchFailed("脚本文件不存在，请先同步技能包")
+        }
+        return try await runner.run(
+            scriptPath: url.path,
+            arguments: arguments,
+            workingDirectory: skillPackages.directory(for: script.skillName).path,
+            environment: [:],
+            timeout: 120
+        )
     }
 
     /// Downloads whole skill packages from the desktop so their scripts can
@@ -711,13 +776,34 @@ public final class AppModel {
 
     public private(set) var skillsRevision = 0
     private var skillsCached: [Skill] = []
+    private var disabledSkillsCached: Set<String> = []
     public var skills: [Skill] {
         _ = skillsRevision
         return skillsCached
     }
 
+    public var disabledSkills: Set<String> {
+        _ = skillsRevision
+        return disabledSkillsCached
+    }
+
+    public var enabledSkills: [Skill] {
+        let disabled = disabledSkills
+        return skills.filter { !disabled.contains($0.name) }
+    }
+
+    public func isSkillEnabled(_ name: String) -> Bool {
+        !disabledSkills.contains(name)
+    }
+
+    public func setSkillEnabled(_ enabled: Bool, name: String) throws {
+        try skillStore.setEnabled(enabled, name: name)
+        reloadSkills()
+    }
+
     public func reloadSkills() {
         skillsCached = skillStore.listAll()
+        disabledSkillsCached = skillStore.disabledSkillNames()
         skillsRevision &+= 1
     }
 
@@ -729,6 +815,21 @@ public final class AppModel {
         source: Skill.Source = .local
     ) throws -> Skill {
         let saved = try skillStore.save(name: name, description: description, content: content, source: source)
+        reloadSkills()
+        return saved
+    }
+
+    @discardableResult
+    public func duplicateSkill(from sourceName: String, to newName: String) throws -> Skill {
+        guard let original = skillStore.load(name: sourceName) else {
+            throw SkillStore.Failure.invalidName(sourceName)
+        }
+        let saved = try skillStore.save(
+            name: newName,
+            description: original.description,
+            content: original.content,
+            source: .local
+        )
         reloadSkills()
         return saved
     }
@@ -770,15 +871,24 @@ public final class AppModel {
         }
     }
 
+    /// Fetches the current skill catalog from the active paired desktop for
+    /// selective sync UI.
+    public func listDesktopSkills(from explicitLink: DesktopLink? = nil) async throws -> [DesktopSkillSummary] {
+        let link = explicitLink ?? desktops.activeLink ?? desktop
+        return try await link.listSkills()
+    }
+
     /// Pulls skills from the active paired desktop (`GET /api/settings/skills` + detail)
     /// and saves them into the local `SkillStore` as `.desktop`-sourced `SKILL.md`.
+    /// When `names` is provided, only those skills are synced.
     /// When a desktop skill ships auxiliary files (such as `scripts/`), also
     /// best-effort downloads its tar bundle into `skillPackages` so `run_skill_script`
     /// can execute its entry points on-device. Existing `.local` skills with the
-    /// same name are preserved so user edits on iPhone are never overwritten silently.
+    /// same name are preserved unless `overwriteLocal` is true.
     public func syncSkillsFromDesktop(
         from explicitLink: DesktopLink? = nil,
-        overwriteLocal: Bool = false
+        overwriteLocal: Bool = false,
+        names: Set<String>? = nil
     ) async throws -> SkillSyncReport {
         let link = explicitLink ?? desktops.activeLink ?? desktop
         let summaries = try await link.listSkills()
@@ -789,6 +899,9 @@ public final class AppModel {
         let packageStore = skillPackages
         for summary in summaries {
             guard let normalized = SkillStore.normalizeName(summary.name) else { continue }
+            if let names, !names.contains(summary.name) && !names.contains(normalized) {
+                continue
+            }
             if !overwriteLocal, let existing = skillStore.load(name: normalized), existing.source == .local {
                 skippedLocal += 1
                 continue
@@ -818,7 +931,7 @@ public final class AppModel {
             }
         }
         reloadSkills()
-        let scriptCount = runnableScripts().count
+        let scriptCount = runnableScripts(enabledOnly: false).count
         return SkillSyncReport(
             synced: syncedNames.count,
             skippedLocal: skippedLocal,
@@ -827,6 +940,15 @@ public final class AppModel {
             runnableScriptCount: scriptCount,
             bundleError: firstBundleError
         )
+    }
+
+    /// Re-syncs a single skill by name from the active paired desktop.
+    public func syncSingleSkillFromDesktop(
+        name: String,
+        overwriteLocal: Bool = true,
+        from explicitLink: DesktopLink? = nil
+    ) async throws -> SkillSyncReport {
+        try await syncSkillsFromDesktop(from: explicitLink, overwriteLocal: overwriteLocal, names: [name])
     }
 
     public func markCaptureOffered(_ conversationID: String) async {
@@ -864,12 +986,33 @@ public final class AppModel {
         return await WeeklyReviewService(transport: makeTextTransport()).generate(from: state)
     }
 
+    /// Drop the trailing assistant message in the active conversation so the
+    /// caller can regenerate a fresh reply for the last user turn without
+    /// duplicating the user message.
+    @discardableResult
+    public func removeLastAssistantMessage() async -> Bool {
+        guard let conversationID = activeConversationID else { return false }
+        let removed = (try? await work.commit(ConversationMutations.removeLastAssistant(conversationID: conversationID))) ?? false
+        if removed { await reloadActive() }
+        return removed
+    }
+
     @discardableResult
     public func saveWeeklyReviewArtifact(filename: String, markdown: String) async -> Artifact? {
         guard let convID = activeConversationID ?? activeConversations.first?.id else { return nil }
         let taskID = "\(convID):weekly-\(UUID().uuidString.lowercased())"
         let store = ArtifactStore(root: container.supportDirectory)
-        return try? store.write(conversationID: convID, taskID: taskID, executionID: "weekly", filename: filename, format: "md", content: markdown)
+        guard let artifact = try? store.write(
+            conversationID: convID, taskID: taskID, executionID: "weekly",
+            filename: filename, format: "md", content: markdown
+        ) else {
+            return nil
+        }
+        _ = try? await work.commit(ConversationMutations.recordArtifact(
+            artifact, taskTitle: "周报：\(filename)", conversationID: convID, now: .now
+        ))
+        conversationsRevision &+= 1
+        return artifact
     }
 
     // MARK: - Auto-archive & digest (tools roadmap §2.1 / §2.3)
@@ -936,13 +1079,14 @@ public final class AppModel {
 
     // MARK: - Global search (tools roadmap §2.3)
 
-    /// Pure read across conversations, notes, documents, artifacts and memories.
+    /// Pure read across conversations, todos, notes, skills, documents, artifacts and memories.
     /// Uses SQLite FTS5 when backed by `SQLiteWorkStore`, falling back to
     /// in-memory `GlobalSearch` for tests.
     public func search(_ query: String) async -> [GlobalSearch.Hit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let memories = await self.memories.all()
+        let allSkills = skillStore.listAll()
         if let sqlite = work as? SQLiteWorkStore,
            let ftsRows = try? await sqlite.searchFTS(trimmed, limit: 30) {
             var hits: [GlobalSearch.Hit] = ftsRows.compactMap { row in
@@ -952,13 +1096,19 @@ public final class AppModel {
                     title: row.title, snippet: row.snippet, date: row.date, tags: row.tags
                 )
             }
-            // Append matching local memories (never indexed in SQLite work.sqlite).
-            let memHits = GlobalSearch().search(trimmed, in: WorkState(), memories: memories, limit: 10)
-            hits.append(contentsOf: memHits)
+            // Append matching memories, skills, and todos (not indexed in FTS5).
+            var extraState = WorkState()
+            if let allTodos = try? await work.read({ $0.todos }) {
+                extraState.todos = allTodos
+            }
+            let extraHits = GlobalSearch().search(
+                trimmed, in: extraState, memories: memories, skills: allSkills, limit: 20
+            )
+            hits.append(contentsOf: extraHits)
             return Array(hits.sorted { $0.date > $1.date }.prefix(30))
         }
         guard let state = try? await work.read({ $0 }) else { return [] }
-        return GlobalSearch().search(trimmed, in: state, memories: memories)
+        return GlobalSearch().search(trimmed, in: state, memories: memories, skills: allSkills)
     }
 
     public func storageStats() async -> WorkStorageStats? {
@@ -1152,6 +1302,18 @@ public final class AppModel {
     }
 
     // MARK: - Provider helpers
+
+    /// Revision-tracked list of all configured providers for SwiftUI views.
+    public var allProviders: [ProviderInstance] {
+        _ = providerRevision
+        return providers.all
+    }
+
+    /// Revision-tracked default provider for SwiftUI views.
+    public var defaultProvider: ProviderInstance? {
+        _ = providerRevision
+        return providers.defaultInstance
+    }
 
     public func configuredProvider() -> (instance: ProviderInstance, entry: ProviderCatalog.Entry)? {
         guard let instance = providers.defaultInstance, let entry = catalog.entry(instance.catalogType) else { return nil }

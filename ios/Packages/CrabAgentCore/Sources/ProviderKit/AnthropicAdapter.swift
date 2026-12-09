@@ -10,9 +10,15 @@ public struct AnthropicAdapter: Sendable {
     /// Stateful per-stream block tracker (Anthropic sends tool_use `id` and
     /// `name` in `content_block_start`, then arguments in `input_json_delta`).
     public struct StreamState: Sendable {
+        private struct ActiveThinking: Sendable {
+            var thinking = ""
+            var signature = ""
+        }
+
         private var inputTokens: Int?
         private var outputTokens: Int?
         private var toolIndices: [Int: Int] = [:] // anthropic block index → tool call index
+        private var thinkingBlocks: [Int: ActiveThinking] = [:]
         private var nextToolIndex = 0
 
         public init() {}
@@ -34,16 +40,30 @@ public struct AnthropicAdapter: Sendable {
             case "content_block_start":
                 let blockIndex = (json["index"] as? Int) ?? 0
                 if let block = json["content_block"] as? [String: Any],
-                   (block["type"] as? String) == "tool_use" {
-                    let toolIndex = nextToolIndex
-                    nextToolIndex += 1
-                    toolIndices[blockIndex] = toolIndex
-                    return [.toolCallDelta(ToolCallFragment(
-                        index: toolIndex,
-                        id: block["id"] as? String,
-                        name: block["name"] as? String,
-                        argumentsDelta: ""
-                    ))]
+                   let blockType = block["type"] as? String {
+                    switch blockType {
+                    case "tool_use":
+                        let toolIndex = nextToolIndex
+                        nextToolIndex += 1
+                        toolIndices[blockIndex] = toolIndex
+                        return [.toolCallDelta(ToolCallFragment(
+                            index: toolIndex,
+                            id: block["id"] as? String,
+                            name: block["name"] as? String,
+                            argumentsDelta: ""
+                        ))]
+                    case "thinking":
+                        let initialThinking = (block["thinking"] as? String) ?? ""
+                        let initialSignature = (block["signature"] as? String) ?? ""
+                        thinkingBlocks[blockIndex] = ActiveThinking(thinking: initialThinking, signature: initialSignature)
+                        return initialThinking.isEmpty ? [] : [.reasoningDelta(initialThinking)]
+                    case "redacted_thinking":
+                        if let opaque = block["data"] as? String, !opaque.isEmpty {
+                            return [.thinkingBlock(ThinkingBlock(kind: .redactedThinking, data: opaque))]
+                        }
+                    default:
+                        break
+                    }
                 }
                 return []
 
@@ -58,7 +78,12 @@ public struct AnthropicAdapter: Sendable {
                     }
                 case "thinking_delta":
                     if let thinking = delta["thinking"] as? String, !thinking.isEmpty {
+                        thinkingBlocks[blockIndex, default: ActiveThinking()].thinking += thinking
                         return [.reasoningDelta(thinking)]
+                    }
+                case "signature_delta":
+                    if let sig = delta["signature"] as? String, !sig.isEmpty {
+                        thinkingBlocks[blockIndex, default: ActiveThinking()].signature += sig
                     }
                 case "input_json_delta":
                     if let partial = delta["partial_json"] as? String,
@@ -69,6 +94,18 @@ public struct AnthropicAdapter: Sendable {
                     }
                 default:
                     break
+                }
+                return []
+
+            case "content_block_stop":
+                let blockIndex = (json["index"] as? Int) ?? 0
+                if let finished = thinkingBlocks.removeValue(forKey: blockIndex),
+                   !finished.signature.isEmpty || !finished.thinking.isEmpty {
+                    return [.thinkingBlock(ThinkingBlock(
+                        kind: .thinking,
+                        thinking: finished.thinking,
+                        signature: finished.signature.isEmpty ? nil : finished.signature
+                    ))]
                 }
                 return []
 
@@ -144,6 +181,23 @@ public struct AnthropicAdapter: Sendable {
 
             if role == "assistant" {
                 var blocks: [[String: Any]] = []
+                if let thinkingBlocks = msg["_anthropic_thinking_blocks"] as? [[String: Any]] {
+                    for tb in thinkingBlocks {
+                        guard let kind = tb["type"] as? String else { continue }
+                        if kind == "thinking", let sig = tb["signature"] as? String, !sig.isEmpty {
+                            blocks.append([
+                                "type": "thinking",
+                                "thinking": (tb["thinking"] as? String) ?? "",
+                                "signature": sig,
+                            ])
+                        } else if kind == "redacted_thinking", let opaque = tb["data"] as? String, !opaque.isEmpty {
+                            blocks.append([
+                                "type": "redacted_thinking",
+                                "data": opaque,
+                            ])
+                        }
+                    }
+                }
                 if let text = msg["content"] as? String, !text.isEmpty {
                     blocks.append(["type": "text", "text": text])
                 }
@@ -244,17 +298,7 @@ public struct AnthropicHTTPTransport: RunCoordinatorTransport, @unchecked Sendab
 
     public init(config: HTTPTransport.Config, session: URLSession? = nil) {
         self.config = config
-        if let session {
-            self.session = session
-        } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.httpCookieStorage = nil
-            configuration.urlCache = nil
-            configuration.httpShouldSetCookies = false
-            configuration.timeoutIntervalForRequest = config.timeout
-            configuration.waitsForConnectivity = false
-            self.session = URLSession(configuration: configuration)
-        }
+        self.session = session ?? ProviderSessionPool.shared
     }
 
     public func stream(request: RunCoordinatorTurnRequest) -> AsyncThrowingStream<ProviderEvent, any Error> {
@@ -278,16 +322,12 @@ public struct AnthropicHTTPTransport: RunCoordinatorTransport, @unchecked Sendab
                         continuation.finish()
                         return
                     }
-                    var parser = SSEParser()
                     var adapter = AnthropicAdapter.StreamState()
-                    for try await byte in bytes {
-                        for event in parser.feed(Data([byte])) {
-                            for providerEvent in adapter.parse(event: event) {
-                                continuation.yield(providerEvent)
-                            }
+                    try await SSEParser.streamEvents(from: bytes) { event in
+                        for providerEvent in adapter.parse(event: event) {
+                            continuation.yield(providerEvent)
                         }
                     }
-                    _ = parser.finish()
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -302,6 +342,7 @@ public struct AnthropicHTTPTransport: RunCoordinatorTransport, @unchecked Sendab
         if !url.path.hasSuffix("/messages") { url.append(path: "messages") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = config.timeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue(config.apiKey, forHTTPHeaderField: "x-api-key")
@@ -325,17 +366,7 @@ public struct AnthropicTextTransport: TextCompletionTransport, @unchecked Sendab
 
     public init(config: HTTPTextTransport.Config, session: URLSession? = nil) {
         self.config = config
-        if let session {
-            self.session = session
-        } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.httpCookieStorage = nil
-            configuration.urlCache = nil
-            configuration.httpShouldSetCookies = false
-            configuration.timeoutIntervalForRequest = config.timeout
-            configuration.waitsForConnectivity = false
-            self.session = URLSession(configuration: configuration)
-        }
+        self.session = session ?? ProviderSessionPool.shared
     }
 
     public func complete(_ request: TextCompletionRequest) async throws -> String {
@@ -343,6 +374,7 @@ public struct AnthropicTextTransport: TextCompletionTransport, @unchecked Sendab
         if !url.path.hasSuffix("/messages") { url.append(path: "messages") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = config.timeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(config.apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue(AnthropicAdapter.apiVersion, forHTTPHeaderField: "anthropic-version")

@@ -223,4 +223,98 @@ struct SkillStoreTests {
         #expect(syncedPy.source == .desktop)
         #expect(syncedPy.content == "Inspect tracebacks first.")
     }
+
+    @Test("Skill enable/disable persists across reloads, filters listEnabled, and cleans up on delete")
+    func skillEnableDisableLifecycle() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SkillStore(root: dir)
+
+        _ = try store.save(name: "alpha", description: "A", content: "Body A")
+        _ = try store.save(name: "beta", description: "B", content: "Body B")
+
+        #expect(store.isEnabled(name: "alpha"))
+        #expect(store.listEnabled().map(\.name) == ["alpha", "beta"])
+
+        try store.setEnabled(false, name: "alpha")
+        #expect(!store.isEnabled(name: "alpha"))
+        #expect(store.disabledSkillNames() == ["alpha"])
+        #expect(store.listAll().map(\.name) == ["alpha", "beta"])
+        #expect(store.listEnabled().map(\.name) == ["beta"])
+
+        // Deleting a disabled skill cleans up its disabled entry
+        try store.delete(name: "alpha")
+        #expect(store.disabledSkillNames().isEmpty)
+        #expect(store.isEnabled(name: "alpha"))
+    }
+
+    @Test("Selective sync syncs only requested skills and supports single-skill overwrite")
+    @MainActor
+    func selectiveAndSingleSkillSync() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let transport = SkillStubTransport()
+        transport.routes = [
+            (
+                match: "/api/settings/skills",
+                status: 200,
+                body: """
+                [
+                  {"name":"skill-a","description":"A","location":"/skills/skill-a","auxiliary_files":[]},
+                  {"name":"skill-b","description":"B","location":"/skills/skill-b","auxiliary_files":[]}
+                ]
+                """
+            ),
+            (
+                match: "/api/settings/skills/skill-a",
+                status: 200,
+                body: """
+                {"name":"skill-a","description":"A desktop","content":"Desktop A","location":"/skills/skill-a","auxiliary_files":[]}
+                """
+            ),
+            (
+                match: "/api/settings/skills/skill-b",
+                status: 200,
+                body: """
+                {"name":"skill-b","description":"B desktop","content":"Desktop B","location":"/skills/skill-b","auxiliary_files":[]}
+                """
+            ),
+        ]
+
+        let cfg = DesktopLinkConfig(
+            serverURL: URL(string: "https://mac.example.ts.net")!,
+            token: "tok",
+            deviceID: 1,
+            deviceName: "测试 iPhone",
+            defaultWorkspace: "/Users/me/proj"
+        )
+        let link = DesktopLink(transport: transport, store: SkillMemoryLinkStore(cfg), deviceName: "测试 iPhone")
+        let catalog = try JSONDecoder().decode(ProviderCatalog.self, from: Data(#"{"version":1,"providers":[]}"#.utf8))
+        let providers = ProviderStore(directory: dir, keychain: KeychainCredentials(service: "test.\(UUID().uuidString)"))
+        let model = AppModel(
+            work: InMemoryWorkStore(),
+            providers: providers,
+            catalog: catalog,
+            container: AppContainer(root: dir),
+            desktop: link
+        )
+
+        // Sync only skill-a
+        let partial = try await model.syncSkillsFromDesktop(from: link, overwriteLocal: false, names: ["skill-a"])
+        #expect(partial.synced == 1)
+        #expect(partial.names == ["skill-a"])
+        #expect(model.skills.map(\.name) == ["skill-a"])
+
+        // Disable skill-a, edit locally, then overwrite via single-skill resync:
+        // disabled state must survive re-sync!
+        try model.setSkillEnabled(false, name: "skill-a")
+        _ = try model.saveSkill(name: "skill-a", description: "Local A", content: "Local edit", source: .local)
+        let restored = try await model.syncSingleSkillFromDesktop(name: "skill-a", overwriteLocal: true, from: link)
+        #expect(restored.synced == 1)
+        let loaded = try #require(model.skillStore.load(name: "skill-a"))
+        #expect(loaded.source == .desktop)
+        #expect(loaded.content == "Desktop A")
+        #expect(!model.isSkillEnabled("skill-a"))
+    }
 }

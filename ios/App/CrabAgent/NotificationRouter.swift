@@ -27,7 +27,7 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate, @unc
         let target = self.center
         completionHandler()
         guard let id else { return }
-        MainActor.assumeIsolated {
+        _Concurrency.Task { @MainActor in
             if let target { target.handleTap(suggestionID: id) }
             else { Self.pendingSuggestionID = id }
         }

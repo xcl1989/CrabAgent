@@ -47,19 +47,22 @@ public struct ToolCallAssembler: Sendable {
         var posByIndex: Int? = idx.flatMap { byIndex[$0] }
 
         if let p = posByID, let q = posByIndex, p != q {
-            // Link fragments seen under separate keys.
+            // Link fragments seen under separate keys: `a` was keyed by `id`
+            // (so it must not already hold a different index) and `b` was
+            // keyed only by `index` (so it must not already hold a different id).
             let a = calls[p], b = calls[q]
-            if b.id.isEmpty || a.index != nil || (!a.name.isEmpty && !b.name.isEmpty && a.name != b.name) {
+            if !b.id.isEmpty || a.index != nil || (!a.name.isEmpty && !b.name.isEmpty && a.name != b.name) {
                 conflict = true
                 return
             }
             var merged = a
             if merged.name.isEmpty { merged.name = b.name }
+            merged.index = b.index
             merged.fragments.append(contentsOf: b.fragments)
+            calls[p] = merged
             calls.remove(at: q)
             // Rebuild indexes after removal.
             rebuildIndex()
-            if let i = idx { byIndex[i] = byID[cid ?? ""] }
             posByID = cid.flatMap { byID[$0] }
             posByIndex = posByID
         }

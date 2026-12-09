@@ -44,17 +44,7 @@ public struct HTTPTextTransport: TextCompletionTransport, @unchecked Sendable {
 
     public init(config: Config, session: URLSession? = nil) {
         self.config = config
-        if let session {
-            self.session = session
-        } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.httpCookieStorage = nil
-            configuration.urlCache = nil
-            configuration.httpShouldSetCookies = false
-            configuration.timeoutIntervalForRequest = config.timeout
-            configuration.waitsForConnectivity = false
-            self.session = URLSession(configuration: configuration)
-        }
+        self.session = session ?? ProviderSessionPool.shared
     }
 
     public func complete(_ request: TextCompletionRequest) async throws -> String {
@@ -62,6 +52,7 @@ public struct HTTPTextTransport: TextCompletionTransport, @unchecked Sendable {
         if !url.path.hasSuffix("/chat/completions") { url.append(path: "chat/completions") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = config.timeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
         for (k, v) in config.extraHeaders { req.setValue(v, forHTTPHeaderField: k) }

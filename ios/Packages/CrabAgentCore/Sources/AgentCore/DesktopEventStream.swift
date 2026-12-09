@@ -100,15 +100,7 @@ public struct DesktopEventStream: @unchecked Sendable {
     private let session: URLSession
 
     public init(session: URLSession? = nil) {
-        if let session {
-            self.session = session
-        } else {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.httpCookieStorage = nil
-            cfg.urlCache = nil
-            cfg.timeoutIntervalForRequest = 65
-            self.session = URLSession(configuration: cfg)
-        }
+        self.session = session ?? ProviderSessionPool.shared
     }
 
     public func subscribe(
@@ -120,6 +112,7 @@ public struct DesktopEventStream: @unchecked Sendable {
             return AsyncThrowingStream { $0.finish(throwing: DesktopLinkError.invalidResponse) }
         }
         var request = URLRequest(url: url)
+        request.timeoutInterval = 65
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let session = self.session
         let req = request
@@ -137,13 +130,9 @@ public struct DesktopEventStream: @unchecked Sendable {
                     guard (200...299).contains(http.statusCode) else {
                         throw DesktopLinkError.http(http.statusCode, "SSE 连接失败")
                     }
-                    var parser = SSEParser()
-                    for try await byte in bytes {
-                        if _Concurrency.Task.isCancelled { break }
-                        for raw in parser.feed(Data([byte])) {
-                            if let parsed = DesktopEventParser.parse(raw) {
-                                continuation.yield(parsed)
-                            }
+                    try await SSEParser.streamEvents(from: bytes) { raw in
+                        if let parsed = DesktopEventParser.parse(raw) {
+                            continuation.yield(parsed)
                         }
                     }
                     continuation.finish()

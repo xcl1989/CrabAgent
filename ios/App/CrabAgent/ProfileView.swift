@@ -18,6 +18,9 @@ struct ProfileView: View {
     /// Bumped by the owner (Today's "告诉助手一件事") to open the add sheet.
     var addRequest = 0
     let onSearch: () -> Void
+    var onUseSkill: ((Skill) -> Void)? = nil
+    var onAskWithDraft: ((String) -> Void)? = nil
+    var onOpenConversation: ((String) -> Void)? = nil
 
     private let layerTitles: [MemoryLayer: String] = [.profile: "关于我", .preference: "我的偏好", .state: "正在进行"]
 
@@ -58,7 +61,7 @@ struct ProfileView: View {
                     }
                 }
                 .accessibilityIdentifier("profile-search")
-                NavigationLink(destination: NotesPanelView()) {
+                NavigationLink(destination: NotesPanelView(onAskAssistant: onAskWithDraft)) {
                     HStack {
                         Label("我的笔记", systemImage: "note.text")
                         Spacer()
@@ -67,16 +70,20 @@ struct ProfileView: View {
                         }
                     }
                 }
-                NavigationLink(destination: SkillsPanelView()) {
+                NavigationLink(destination: SkillsPanelView(onUseSkill: onUseSkill)) {
                     HStack {
                         Label("我的技能", systemImage: "wand.and.stars")
                         Spacer()
                         if !model.skills.isEmpty {
-                            Text("\(model.skills.count)").font(.caption).foregroundStyle(.secondary)
+                            let enabled = model.enabledSkills.count
+                            let total = model.skills.count
+                            Text(enabled == total ? "\(total)" : "\(enabled)/\(total)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
-                NavigationLink(destination: MemoryPanelView()) {
+                NavigationLink(destination: MemoryPanelView(onOpenConversation: onOpenConversation)) {
                     HStack {
                         Label("助手记住的事", systemImage: "checkmark.bubble")
                         Spacer()

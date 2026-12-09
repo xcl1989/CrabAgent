@@ -654,9 +654,13 @@ extension ToolRegistry {
     /// JSON array straight to `sys.argv`, with no shell involved.
     public static func runSkillScriptTool(
         packages: SkillPackageStore,
-        runner: (any ScriptRunner)?
+        runner: (any ScriptRunner)?,
+        allowedSkills: Set<String>? = nil
     ) -> Definition {
-        let catalog = packages.installedSkills().flatMap { packages.entryPoints(skill: $0) }
+        let installed = packages.installedSkills().filter { name in
+            allowedSkills == nil || allowedSkills!.contains(name)
+        }
+        let catalog = installed.flatMap { packages.entryPoints(skill: $0) }
         let listing = catalog.isEmpty
             ? "（还没有可运行的脚本。请先在「技能」页从 Mac 同步技能包。）"
             : catalog.map { "  - \($0.id)：\($0.summary)\($0.arguments.isEmpty ? "" : "  参数：\($0.arguments)")" }

@@ -10,6 +10,7 @@ import Foundation
 /// writer (the intent), one reader (RootView), both on the main actor
 /// in practice; the box is only ever a single pending value.
 enum AssistantInbox: Sendable {
+    static let didReceive = Notification.Name("com.crabagent.ios.assistantInbox.didReceive")
     nonisolated(unsafe) static var pending: Pending?
     nonisolated(unsafe) static var revision = 0
 
@@ -22,6 +23,7 @@ enum AssistantInbox: Sendable {
     static func submit(_ request: String?) {
         revision &+= 1
         pending = .init(request: request, token: revision)
+        NotificationCenter.default.post(name: didReceive, object: nil)
     }
 
     /// `crabagent://assistant` or `crabagent://assistant?text=…`. Called
@@ -52,9 +54,18 @@ struct AssistantIntent: AppIntent {
     static let description = IntentDescription("把一句话交给 CrabAgent 助理直接处理：查文件、定提醒、分析数据、整理工作。写入类操作仍会向你确认。")
     static let openAppWhenRun = true
 
-    /// Spoken request; everything the user said after the app name.
-    @Parameter(title: "请求", description: "你想让助理做的事，用你自己的话说。")
+    /// Spoken request; everything the user said after the app name, or prompted
+    /// interactively by Siri when invoked from a custom-named personal shortcut.
+    @Parameter(
+        title: "请求",
+        description: "你想让助理做的事，用你自己的话说。",
+        requestValueDialog: IntentDialog("你想让我做什么？")
+    )
     var request: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("让助理处理 \(\.$request)")
+    }
 
     func perform() async throws -> some IntentResult {
         let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -107,6 +118,7 @@ struct CrabShortcuts: AppShortcutsProvider {
 /// `crabagent://task/<id>?request=…&desktop=…` / `crabagent://task?id=…&request=…`
 /// and `crabagent://request/<key>?desktop=…` (notification taps).
 enum DesktopLinkInbox: Sendable {
+    static let didReceive = Notification.Name("com.crabagent.ios.desktopLinkInbox.didReceive")
     nonisolated(unsafe) static var pending: Pending?
     nonisolated(unsafe) static var pendingPair: Pair?
 
@@ -128,6 +140,7 @@ enum DesktopLinkInbox: Sendable {
             if let parsed = try? PairingQR.parse(url) {
                 pendingPair = .init(code: parsed.code, servers: parsed.servers)
                 revision &+= 1
+                NotificationCenter.default.post(name: didReceive, object: nil)
             }
             return true
         case "task":
@@ -140,6 +153,7 @@ enum DesktopLinkInbox: Sendable {
                 desktopHost: items.first(where: { $0.name == "desktop" })?.value,
                 token: revision
             )
+            NotificationCenter.default.post(name: didReceive, object: nil)
             return true
         case "request":
             let key = pathParts.first ?? items.first(where: { $0.name == "key" || $0.name == "request" })?.value
@@ -150,6 +164,7 @@ enum DesktopLinkInbox: Sendable {
                 desktopHost: items.first(where: { $0.name == "desktop" })?.value,
                 token: revision
             )
+            NotificationCenter.default.post(name: didReceive, object: nil)
             return true
         case "desktop":
             revision &+= 1
@@ -159,6 +174,7 @@ enum DesktopLinkInbox: Sendable {
                 desktopHost: items.first(where: { $0.name == "desktop" })?.value,
                 token: revision
             )
+            NotificationCenter.default.post(name: didReceive, object: nil)
             return true
         default:
             return false

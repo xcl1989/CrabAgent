@@ -104,4 +104,20 @@ final class SuggestionCenterTests: XCTestCase {
         XCTAssertEqual(center.authorization, .authorized)
         XCTAssertGreaterThan(center.revision, before, "owner recomputes after the permission answer")
     }
+
+    func testRefreshRemovesStaleEventNotificationsWhenEventsDisappearOrDowngrade() async {
+        fake.status = .authorized
+        await center.refreshAuthorization()
+        await center.refresh(events: [event("a", minutesFromNow: 40)], followUps: [], pendingMemories: 0)
+        XCTAssertEqual(fake.added.count, 1)
+        let scheduledID = fake.added[0].identifier
+        XCTAssertEqual(center.scheduledIDs, [scheduledID])
+
+        // Simulate calendar privacy downgrade to basic/off or event deletion.
+        await center.refresh(events: [], followUps: [], pendingMemories: 0)
+        XCTAssertTrue(center.scheduledIDs.isEmpty)
+        XCTAssertEqual(fake.removed, [scheduledID])
+        let pending = await fake.pendingIDs()
+        XCTAssertEqual(pending, [])
+    }
 }

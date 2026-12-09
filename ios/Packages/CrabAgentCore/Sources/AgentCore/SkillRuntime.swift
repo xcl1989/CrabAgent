@@ -61,6 +61,29 @@ public struct SkillScript: Sendable, Equatable, Identifiable {
     }
 }
 
+/// A file bundled alongside `SKILL.md` inside an installed skill package.
+public struct SkillPackageFile: Sendable, Equatable, Identifiable {
+    public enum Kind: String, Sendable, Equatable {
+        case script
+        case reference
+        case config
+        case other
+    }
+
+    public var id: String { relativePath }
+    public let relativePath: String
+    public let byteCount: Int
+    public let kind: Kind
+    public let isSensitive: Bool
+
+    public init(relativePath: String, byteCount: Int, kind: Kind, isSensitive: Bool) {
+        self.relativePath = relativePath
+        self.byteCount = byteCount
+        self.kind = kind
+        self.isSensitive = isSensitive
+    }
+}
+
 /// On-device store for complete skill packages (`SKILL.md` + `scripts/` +
 /// `references/`). The regular `SkillStore` only keeps the Markdown body,
 /// which is enough for instructions but not for running anything.
@@ -155,6 +178,126 @@ public struct SkillPackageStore: Sendable {
                     arguments: Self.argumentHint(text)
                 )
             }
+    }
+
+    /// Lists auxiliary files inside an installed skill package (excluding `SKILL.md`,
+    /// `__pycache__`, `.DS_Store`, and compiled `.pyc` artifacts).
+    public func listAuxiliaryFiles(skill: String) -> [SkillPackageFile] {
+        guard Self.isSafeSkillName(skill) else { return [] }
+        let rootDir = directory(for: skill)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootDir.path),
+              let enumerator = fm.enumerator(
+                at: rootDir,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: []
+              ) else {
+            return []
+        }
+        let baseComponents = rootDir.standardizedFileURL.pathComponents
+        var results: [SkillPackageFile] = []
+        while let item = enumerator.nextObject() as? URL {
+            let name = item.lastPathComponent
+            if name == "__pycache__" || name == ".DS_Store" || item.pathExtension == "pyc" {
+                if name == "__pycache__" { enumerator.skipDescendants() }
+                continue
+            }
+            guard let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else {
+                continue
+            }
+            let itemComponents = item.standardizedFileURL.pathComponents
+            guard itemComponents.count > baseComponents.count else { continue }
+            let rel = itemComponents.dropFirst(baseComponents.count).joined(separator: "/")
+            if rel == "SKILL.md" || !Self.isSafeRelativePath(rel) { continue }
+            let lowerName = name.lowercased()
+            let isSensitive = lowerName == ".env"
+                || lowerName.hasPrefix(".env.")
+                || lowerName == "api_config.json"
+                || lowerName.contains("secret")
+                || lowerName.contains("token")
+                || lowerName.contains("credential")
+            let kind: SkillPackageFile.Kind
+            if rel.hasPrefix("scripts/") && item.pathExtension.lowercased() == "py" {
+                kind = .script
+            } else if rel.hasPrefix("references/") || item.pathExtension.lowercased() == "md" {
+                kind = .reference
+            } else if isSensitive || ["json", "yaml", "yml", "toml", "ini", "cfg"].contains(item.pathExtension.lowercased()) {
+                kind = .config
+            } else {
+                kind = .other
+            }
+            results.append(SkillPackageFile(
+                relativePath: rel,
+                byteCount: vals.fileSize ?? 0,
+                kind: kind,
+                isSensitive: isSensitive
+            ))
+        }
+        return results.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    /// Reads a UTF-8 text file inside an installed skill package (for read-only inspection).
+    public func readTextFile(skill: String, relativePath: String, maxBytes: Int = 128 * 1024) -> String? {
+        guard let url = scriptURL(skill: skill, relativePath: relativePath),
+              let data = try? Data(contentsOf: url),
+              data.count <= maxBytes else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Splits a command-line argument string into argv tokens respecting single and double quotes.
+    public static func parseCommandArguments(_ raw: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var inToken = false
+        var activeQuote: Character?
+        var escaped = false
+
+        for ch in raw {
+            if escaped {
+                current.append(ch)
+                inToken = true
+                escaped = false
+                continue
+            }
+            if ch == "\\", activeQuote != "'" {
+                escaped = true
+                inToken = true
+                continue
+            }
+            if let q = activeQuote {
+                if ch == q {
+                    activeQuote = nil
+                } else {
+                    current.append(ch)
+                }
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                activeQuote = ch
+                inToken = true
+                continue
+            }
+            if ch.isWhitespace {
+                if inToken {
+                    tokens.append(current)
+                    current = ""
+                    inToken = false
+                }
+            } else {
+                current.append(ch)
+                inToken = true
+            }
+        }
+        if escaped {
+            current.append("\\")
+        }
+        if inToken {
+            tokens.append(current)
+        }
+        return tokens
     }
 
     public enum Failure: Error, Equatable, LocalizedError {

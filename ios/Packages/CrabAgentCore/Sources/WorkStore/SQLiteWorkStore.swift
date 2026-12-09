@@ -40,6 +40,9 @@ public struct WorkStorageStats: Sendable, Equatable {
 public final class SQLiteWorkStore: WorkStoreProtocol, @unchecked Sendable {
     private let queue: DatabaseQueue
     private let events: WorkEventLog
+    private let writeQueue = DispatchQueue(label: "com.crabagent.workstore.write", qos: .userInitiated)
+    private let cacheLock = NSLock()
+    private var cachedState: WorkState
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.outputFormatting = [.sortedKeys]
@@ -66,7 +69,12 @@ public final class SQLiteWorkStore: WorkStoreProtocol, @unchecked Sendable {
             queue = try DatabaseQueue(path: path, configuration: config)
         }
         events = WorkEventLog()
+        cachedState = WorkState()
         try migrator.migrate(queue)
+        let decoder = self.decoder
+        cachedState = try queue.read { db in
+            try SQLiteWorkStore.loadNormalized(db, decoder: decoder)
+        }
     }
 
     private var migrator: DatabaseMigrator {
@@ -141,35 +149,41 @@ public final class SQLiteWorkStore: WorkStoreProtocol, @unchecked Sendable {
         "checks", "conversations", "imported_documents", "todos", "notes", "usage_records",
     ]
 
+    private func snapshotCachedState() -> WorkState {
+        cacheLock.lock()
+        let copy = cachedState
+        cacheLock.unlock()
+        return copy
+    }
+
     public func read<T: Sendable>(_ body: @escaping @Sendable (WorkState) throws -> T) async throws -> T {
-        let queue = self.queue
-        let decoder = self.decoder
-        return try await _Concurrency.Task.detached(priority: .userInitiated) {
-            try await queue.read { db in
-                let state = try SQLiteWorkStore.loadNormalized(db, decoder: decoder)
-                return try body(state)
-            }
-        }.value
+        let state = snapshotCachedState()
+        return try body(state)
     }
 
     public func commit<T: Sendable>(_ mutation: WorkMutation<T>) async throws -> T {
-        let queue = self.queue
-        let encoder = self.encoder
-        let decoder = self.decoder
-        let events = self.events
-        return try await _Concurrency.Task.detached(priority: .userInitiated) {
-            let (result, seq) = try await queue.write { db -> (T, UInt64) in
-                let before = try SQLiteWorkStore.loadNormalized(db, decoder: decoder)
-                var after = before
-                let result = try mutation.apply(&after)
-                after.eventSeq &+= 1
-                try SQLiteWorkStore.writeDiff(from: before, to: after, in: db, encoder: encoder)
-                try SQLiteWorkStore.syncFTSDiff(from: before, to: after, in: db)
-                return (result, after.eventSeq)
+        let (result, seq) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(T, UInt64), Error>) in
+            writeQueue.async { [self] in
+                do {
+                    let before = snapshotCachedState()
+                    var after = before
+                    let result = try mutation.apply(&after)
+                    after.eventSeq &+= 1
+                    try queue.write { db in
+                        try SQLiteWorkStore.writeDiff(from: before, to: after, in: db, encoder: encoder)
+                        try SQLiteWorkStore.syncFTSDiff(from: before, to: after, in: db)
+                    }
+                    cacheLock.lock()
+                    cachedState = after
+                    cacheLock.unlock()
+                    continuation.resume(returning: (result, after.eventSeq))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
-            await events.append(WorkEvent(seq: seq, type: mutation.type))
-            return result
-        }.value
+        }
+        await events.append(WorkEvent(seq: seq, type: mutation.type))
+        return result
     }
 
     /// Exposed for the UI timeline, mirroring `InMemoryWorkStore.events`.
@@ -210,14 +224,19 @@ public final class SQLiteWorkStore: WorkStoreProtocol, @unchecked Sendable {
 
     /// Rebuild the entire FTS5 index from normalized tables (for Diagnostics).
     public func rebuildFTS() async throws {
-        let queue = self.queue
-        let decoder = self.decoder
-        try await _Concurrency.Task.detached(priority: .userInitiated) {
-            try await queue.write { db in
-                let state = try SQLiteWorkStore.loadNormalized(db, decoder: decoder)
-                try SQLiteWorkStore.rebuildFTSSync(state: state, in: db)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            writeQueue.async { [self] in
+                do {
+                    let state = snapshotCachedState()
+                    try queue.write { db in
+                        try SQLiteWorkStore.rebuildFTSSync(state: state, in: db)
+                    }
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
-        }.value
+        }
     }
 
     public func storageStats() async throws -> WorkStorageStats {

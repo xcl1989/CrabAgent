@@ -59,6 +59,7 @@ struct CrabAgentWidgetBundle: WidgetBundle {
         DesktopStatusWidget()
         DesktopTaskLiveActivity()
         if #available(iOS 18.0, *) {
+            AssistantControlWidget()
             VoiceNoteControlWidget()
         }
     }

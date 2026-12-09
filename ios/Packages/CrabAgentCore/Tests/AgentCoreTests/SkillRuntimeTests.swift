@@ -302,3 +302,45 @@ private func installedStore() throws -> (SkillPackageStore, URL) {
     #expect(tool.description.contains("analytics:scripts/information_get.py：获取数据模型  参数：--tenant --list-tenants"))
     #expect(tool.description.contains("不要自行猜测未列出的标志"))
 }
+
+@Test func listAuxiliaryFilesClassifiesSensitiveAndReadsText() throws {
+    let root = temporaryRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SkillPackageStore(root: root)
+    try store.install(skill: "biz", archive: makeTar([
+        ("SKILL.md", "---\nname: biz\ndescription: d\n---\nbody"),
+        ("scripts/query.py", "if __name__ == '__main__':\n    print('hi')\n"),
+        ("references/schema.md", "# Schema\n"),
+        ("api_config.json", "{\"token\":\"secret\"}"),
+        (".env", "API_KEY=123"),
+    ]))
+
+    let files = store.listAuxiliaryFiles(skill: "biz")
+    #expect(files.map(\.relativePath) == [".env", "api_config.json", "references/schema.md", "scripts/query.py"])
+    let envFile = try #require(files.first { $0.relativePath == ".env" })
+    let cfgFile = try #require(files.first { $0.relativePath == "api_config.json" })
+    let refFile = try #require(files.first { $0.relativePath == "references/schema.md" })
+    #expect(envFile.isSensitive)
+    #expect(cfgFile.isSensitive)
+    #expect(!refFile.isSensitive)
+    #expect(refFile.kind == .reference)
+    #expect(store.readTextFile(skill: "biz", relativePath: "references/schema.md") == "# Schema\n")
+}
+
+@Test func parseCommandArgumentsRespectsQuotesAndEscapes() {
+    #expect(SkillPackageStore.parseCommandArguments("") == [])
+    #expect(SkillPackageStore.parseCommandArguments("--month 2026-12 --limit 10") == ["--month", "2026-12", "--limit", "10"])
+    #expect(SkillPackageStore.parseCommandArguments("--title \"hello world\" --tag 'a b'") == ["--title", "hello world", "--tag", "a b"])
+    #expect(SkillPackageStore.parseCommandArguments("--expr a\\ b") == ["--expr", "a b"])
+}
+
+@Test func runToolRespectsAllowedSkillsFilter() async throws {
+    let (store, root) = try installedStore()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let runner = FakeRunner()
+    let tool = ToolRegistry.runSkillScriptTool(packages: store, runner: runner, allowedSkills: ["other-skill"])
+    #expect(!tool.description.contains("demo:scripts/calc.py"))
+    let receipt = await tool.handler(["script": .string("demo:scripts/calc.py")])
+    #expect(!receipt.ok)
+    #expect(runner.calls.isEmpty)
+}

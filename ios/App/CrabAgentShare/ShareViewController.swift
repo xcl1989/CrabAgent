@@ -33,7 +33,7 @@ private struct ShareSheet: View {
                     .font(.system(size: 40)).foregroundStyle(.teal)
                 Text(saved ? "已保存到 CrabAgent" : "保存到 CrabAgent").font(.title2.bold())
                 Text(saved ? "下次打开 CrabAgent 时，会为这份内容创建新对话。"
-                     : "支持一份文本、PDF 或图片（最大 20 MB）。保存到本机，不会自动发给模型。")
+                     : "支持一份文本、PDF、Office 文档（docx/xlsx）或图片（最大 20 MB）。保存到本机，不会自动发给模型。")
                     .foregroundStyle(.secondary)
                 if let error { Text(error).foregroundStyle(.red) }
                 if saving { ProgressView("正在保存…") }
@@ -83,7 +83,7 @@ private struct ShareSheet: View {
         } catch ShareInbox.Failure.tooLarge {
             error = "内容超过 20 MB，无法保存。"
         } catch ShareInbox.Failure.invalid {
-            error = "没有可保存的内容。一次只能分享一份文本、PDF 或图片。"
+            error = "没有可保存的内容。一次只能分享一份文本、PDF、Office 文档或图片。"
         } catch {
             self.error = "无法保存这份内容，请重试或从「文件」App 分享。"
         }
@@ -91,7 +91,7 @@ private struct ShareSheet: View {
 
     private static func save(_ provider: NSItemProvider, to inbox: ShareInbox) async throws {
         let types = provider.registeredTypeIdentifiers.compactMap(UTType.init)
-        for kind: ShareInbox.Kind in [.pdf, .image, .text] {
+        for kind: ShareInbox.Kind in [.pdf, .docx, .xlsx, .image, .text] {
             guard let type = types.first(where: { ShareInbox.Kind(type: $0) == kind }) else { continue }
             let name = provider.suggestedName
             if kind == .text && provider.canLoadObject(ofClass: NSString.self) {

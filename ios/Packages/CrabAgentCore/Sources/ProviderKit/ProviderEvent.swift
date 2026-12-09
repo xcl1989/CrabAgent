@@ -1,10 +1,33 @@
 import Foundation
 
+/// Opaque thinking block (e.g. Anthropic `thinking` with `signature`, or
+/// `redacted_thinking` with `data`) that must be echoed back verbatim before
+/// `tool_use` blocks on subsequent turns in the same tool loop.
+public struct ThinkingBlock: Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable {
+        case thinking
+        case redactedThinking = "redacted_thinking"
+    }
+
+    public let kind: Kind
+    public let thinking: String?
+    public let signature: String?
+    public let data: String?
+
+    public init(kind: Kind, thinking: String? = nil, signature: String? = nil, data: String? = nil) {
+        self.kind = kind
+        self.thinking = thinking
+        self.signature = signature
+        self.data = data
+    }
+}
+
 /// Normalized provider events. Every adapter, regardless of wire protocol,
 /// emits these; the run coordinator never sees raw SSE or Responses JSON.
 public enum ProviderEvent: Sendable, Equatable {
     case textDelta(String)
     case reasoningDelta(String)
+    case thinkingBlock(ThinkingBlock)
     /// Fragment of a tool call. `index` and `id` may be nil depending on the
     /// protocol; the assembler reconciles them (see `ToolCallAssembler`).
     case toolCallDelta(ToolCallFragment)

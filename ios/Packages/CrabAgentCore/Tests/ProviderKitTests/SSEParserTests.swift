@@ -75,6 +75,20 @@ func errorMapping() {
     let auth = ChatCompletionsAdapter.mapHTTPError(status: 401, body: Data("{}".utf8), headers: [:])
     #expect(auth.category == .authentication)
     #expect(!auth.isAutoRetryable)
+
+    let ctx400 = ChatCompletionsAdapter.mapHTTPError(
+        status: 400,
+        body: Data(#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 32768 tokens."}}"#.utf8),
+        headers: [:]
+    )
+    #expect(ctx400.category == .contextLength)
+
+    let anthropic400 = ChatCompletionsAdapter.mapHTTPError(
+        status: 400,
+        body: Data(#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#.utf8),
+        headers: [:]
+    )
+    #expect(anthropic400.category == .contextLength)
 }
 
 @Test("request body forwards reasoning_effort only when given (zhipu rule)")
@@ -83,4 +97,32 @@ func requestBody() {
     #expect(withEffort["reasoning_effort"] as? String == "high")
     let without = ChatCompletionsAdapter.requestBody(model: "m", messages: [], tools: nil, reasoningEffort: nil)
     #expect(without["reasoning_effort"] == nil)
+}
+
+@Test("SSE: invalid UTF-8 byte in one line does not wedge subsequent events")
+func sseInvalidUTF8DoesNotWedge() {
+    var parser = SSEParser()
+    var raw = Data("data: bad".utf8)
+    raw.append(0xFF) // invalid UTF-8 byte
+    raw.append(Data("\n\ndata: good\n\n".utf8))
+    let events = parser.feed(raw)
+    #expect(events.count == 2)
+    #expect(events[1].data == "good")
+}
+
+@Test("ToolCallAssembler merges fragments seen separately under id and index")
+func toolCallAssemblerMergesSeparateKeys() {
+    var asm = ToolCallAssembler()
+    // First fragment has id only (no index)
+    asm.add(ToolCallFragment(index: nil, id: "call_1", name: "read_document", argumentsDelta: "{\"document_id\":"))
+    // Second fragment has index only (no id)
+    asm.add(ToolCallFragment(index: 0, id: nil, name: nil, argumentsDelta: "\"doc1\"}"))
+    // Linking fragment supplies both id and index
+    asm.add(ToolCallFragment(index: 0, id: "call_1", name: nil, argumentsDelta: ""))
+    let result = asm.finish()
+    #expect(!result.ambiguous)
+    #expect(result.calls.count == 1)
+    #expect(result.calls[0].id == "call_1")
+    #expect(result.calls[0].name == "read_document")
+    #expect(result.calls[0].argumentsJSON == "{\"document_id\":\"doc1\"}")
 }

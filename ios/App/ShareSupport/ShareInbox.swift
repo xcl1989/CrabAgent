@@ -8,10 +8,15 @@ struct ShareInbox: Sendable {
     static let byteLimit = 20 * 1024 * 1024
 
     enum Kind: String, Codable, Sendable {
-        case pdf, image, text
+        case pdf, image, text, docx, xlsx
+
+        private static let docxType = UTType(filenameExtension: "docx") ?? UTType("org.openxmlformats.wordprocessingml.document")
+        private static let xlsxType = UTType(filenameExtension: "xlsx") ?? UTType("org.openxmlformats.spreadsheetml.sheet")
 
         init?(type: UTType) {
             if type.conforms(to: .pdf) { self = .pdf }
+            else if let docxType = Self.docxType, type.conforms(to: docxType) { self = .docx }
+            else if let xlsxType = Self.xlsxType, type.conforms(to: xlsxType) { self = .xlsx }
             else if type.conforms(to: .image) { self = .image }
             else if type.conforms(to: .plainText) { self = .text }
             else { return nil }
@@ -22,6 +27,8 @@ struct ShareInbox: Sendable {
             case .pdf: "pdf"
             case .image: "image" // ImageIO detects the format from contents.
             case .text: "txt"
+            case .docx: "docx"
+            case .xlsx: "xlsx"
             }
         }
     }

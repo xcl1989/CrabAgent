@@ -7,7 +7,9 @@ import UniformTypeIdentifiers
 struct DesktopView: View {
     @Environment(AppModel.self) private var model
     @Binding var pendingNavigation: DesktopLinkInbox.Pending?
+    @Binding var pendingPair: DesktopLinkInbox.Pair?
     @State private var showPairing = false
+    @State private var activePairSeed: DesktopLinkInbox.Pair?
     @State private var showNewHandoff = false
     @State private var detailTarget: DetailTarget?
     @State private var confirmTarget: ConfirmTarget?
@@ -93,9 +95,18 @@ struct DesktopView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showPairing) {
-                PairingView()
-                    .onDisappear { _Concurrency.Task { await link.probe(); await link.refresh() } }
+            .sheet(isPresented: $showPairing, onDismiss: { activePairSeed = nil }) {
+                PairingView(
+                    initialCode: activePairSeed?.code,
+                    initialServers: activePairSeed?.servers ?? []
+                )
+                .onDisappear { _Concurrency.Task { await link.probe(); await link.refresh() } }
+            }
+            .onChange(of: pendingPair, initial: true) { _, pair in
+                guard let pair else { return }
+                pendingPair = nil
+                activePairSeed = pair
+                showPairing = true
             }
             .sheet(isPresented: $showNewHandoff) {
                 DesktopHandoffSheet(desktopID: activeDesktopID) { _ in

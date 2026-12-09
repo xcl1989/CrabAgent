@@ -33,6 +33,8 @@ public final class ChatViewModel {
     private var turnUsageInput = 0
     private var turnUsageOutput = 0
     private var turnUsageReasoning = 0
+    private var lastStreamFlush: ContinuousClock.Instant = .now
+    private var pendingDeltaFlush: _Concurrency.Task<Void, Never>?
     /// Messages produced by the current turn that have not been persisted
     /// yet (assistant text, tool call/result pairs). Flushed at the end.
     private var pendingTurn: [ConversationMessage] = []
@@ -61,7 +63,7 @@ public final class ChatViewModel {
     /// Sends a user message (with optional staged image attachments) and runs
     /// the loop to completion. Memory is selected per turn and injected inside
     /// the user turn (design §5.2).
-    public func send(_ text: String, attachments: [MessageAttachment] = []) async {
+    public func send(_ text: String, attachments: [MessageAttachment] = [], skipUserPersist: Bool = false) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!trimmed.isEmpty || !attachments.isEmpty), !model.isRunning, !model.isImportingShare, !_Concurrency.Task.isCancelled else { return }
         guard let conversationID = model.activeConversationID else { return }
@@ -95,21 +97,24 @@ public final class ChatViewModel {
         var userContent = effectiveText
         if !contextBlock.isEmpty { userContent = contextBlock + "\n\n" + effectiveText }
 
-        // Store the user's text & attachments before calling the model. Injected
-        // memory is ephemeral, so removing or revoking it also applies to later turns.
-        let isFirstMessage = model.activeConversation?.lastMessageSeq == 0 && model.activeConversation?.title == "新对话"
-        guard await model.persist([ConversationMessage(
-            conversationID: conversationID, seq: 0, role: .user, content: effectiveText, attachments: attachments
-        )]) else {
-            if model.draft.isEmpty { model.draft = text }
-            model.lastError = "没有保存这条消息，请再试一次。"
-            return
+        // Store the user's text & attachments before calling the model (unless
+        // regenerating an existing trailing user turn). Injected memory is
+        // ephemeral, so removing or revoking it also applies to later turns.
+        if !skipUserPersist {
+            let isFirstMessage = model.activeConversation?.lastMessageSeq == 0 && model.activeConversation?.title == "新对话"
+            guard await model.persist([ConversationMessage(
+                conversationID: conversationID, seq: 0, role: .user, content: effectiveText, attachments: attachments
+            )]) else {
+                if model.draft.isEmpty { model.draft = text }
+                model.lastError = "没有保存这条消息，请再试一次。"
+                return
+            }
+            if isFirstMessage { await model.rename(conversationID, to: effectiveText) }
         }
-        if isFirstMessage { await model.rename(conversationID, to: effectiveText) }
         guard !_Concurrency.Task.isCancelled else { return }
 
-        let availableSkills = model.skillStore.listAll()
-        let runnableScripts = model.runnableScripts()
+        let availableSkills = model.skillStore.listEnabled()
+        let runnableScripts = model.runnableScripts(enabledOnly: true)
         let systemPrompt = Self.systemPrompt(
             documentNames: model.documents.map(\.displayName),
             canCreateReminder: model.reminderWriter != nil,
@@ -142,23 +147,7 @@ public final class ChatViewModel {
                 conversationID: conversationID, summary: updated.text, upToSeq: updated.upToSeq
             ))
         }
-        var turnHistory = prepared.messages
-        if let lastIndex = turnHistory.indices.last, turnHistory[lastIndex].role == .user {
-            let lastMsg = turnHistory[lastIndex]
-            if let existingParts = lastMsg.parts {
-                let rewritten: [RunCoordinator.ContentPart] = existingParts.map { part in
-                    if case .text = part { return .text(userContent) }
-                    return part
-                }
-                let hasText = existingParts.contains { if case .text = $0 { return true }; return false }
-                let finalParts = hasText ? rewritten : ([.text(userContent)] + existingParts)
-                turnHistory[lastIndex] = RunCoordinator.Message(role: .user, content: userContent, parts: finalParts)
-            } else {
-                turnHistory[lastIndex] = .user(userContent)
-            }
-        } else {
-            turnHistory.append(.user(userContent))
-        }
+        var turnHistory = Self.attachLatestUserContent(userContent, to: prepared.messages)
         history = turnHistory
         historyConversationID = conversationID
 
@@ -198,13 +187,17 @@ public final class ChatViewModel {
             await MainActor.run { model.reloadSkills() }
         }))
         // On-device script execution (L2): only offered when an interpreter is
-        // bundled and at least one synced skill actually has an entry point.
+        // bundled and at least one synced enabled skill actually has an entry point.
         if model.scriptRunner != nil, !runnableScripts.isEmpty {
-            tools.register(ToolRegistry.runSkillScriptTool(packages: model.skillPackages, runner: model.scriptRunner))
+            tools.register(ToolRegistry.runSkillScriptTool(
+                packages: model.skillPackages,
+                runner: model.scriptRunner,
+                allowedSkills: Set(availableSkills.map(\.name))
+            ))
         }
         let desktopSearch: WebSearchService.DesktopSearch?
         let desktopFetch: (@Sendable (URL) async throws -> WebPage)?
-        if let activeLink = model.desktops.activeLink {
+        if let activeLink = model.desktops.activeLink, case .reachable = activeLink.reachability {
             desktopSearch = { @Sendable query, limit in
                 try await activeLink.webSearch(query: query, limit: limit)
             }
@@ -275,17 +268,59 @@ public final class ChatViewModel {
 
         // Buffer coordinator steps through a FIFO AsyncStream so rapid deltas
         // and multi-turn transitions always apply in strict emission order.
-        let (stepStream, stepContinuation) = AsyncStream<RunCoordinator.Step>.makeStream()
-        let consumer = _Concurrency.Task { @MainActor [weak self] in
-            for await step in stepStream {
-                self?.apply(step, assistantID: assistantID)
+        func executeTurn(with messages: [RunCoordinator.Message]) async -> RunCoordinator.Outcome {
+            let (stepStream, stepContinuation) = AsyncStream<RunCoordinator.Step>.makeStream()
+            let consumer = _Concurrency.Task { @MainActor [weak self] in
+                for await step in stepStream {
+                    self?.apply(step, assistantID: assistantID)
+                }
+            }
+            let result = await coordinator.run(runID: runID, history: messages, systemPrompt: systemPrompt, taskID: taskID) { step in
+                stepContinuation.yield(step)
+            }
+            stepContinuation.finish()
+            await consumer.value
+            flushLiveAssistant(assistantID: assistantID)
+            return result
+        }
+
+        var outcome = await executeTurn(with: turnHistory)
+
+        // Passive adaptive fallback: if a smaller-window model rejects the
+        // prompt with `contextLength` before any tools ran, compact history
+        // to ~60% of the estimated prompt size and retry once automatically.
+        if !_Concurrency.Task.isCancelled,
+           case .failed(let error) = outcome,
+           error.category == .contextLength,
+           turnToolTraces.isEmpty,
+           storedRows.count > 2 {
+            let adaptiveLimit = max(4096, Int(Double(max(prepared.estimatedTokens, 8192)) * 0.6))
+            let compacted = await ContextBudget.prepare(
+                storedMessages: storedRows,
+                existingSummary: prepared.updatedSummary?.text ?? convRow?.compressedSummary,
+                compressedUpToSeq: prepared.updatedSummary?.upToSeq ?? (convRow?.compressedUpToSeq ?? 0),
+                systemPrompt: systemPrompt,
+                contextLimit: adaptiveLimit,
+                forceCompact: true,
+                imageLoader: { imageStore.loadBase64(for: $0) },
+                transport: model.makeTextTransport()
+            )
+            if compacted.estimatedTokens < prepared.estimatedTokens || compacted.updatedSummary != nil {
+                if let updated = compacted.updatedSummary {
+                    _ = try? await model.work.commit(ConversationMutations.setCompressedSummary(
+                        conversationID: conversationID, summary: updated.text, upToSeq: updated.upToSeq
+                    ))
+                }
+                turnHistory = Self.attachLatestUserContent(userContent, to: compacted.messages)
+                history = turnHistory
+                currentTurnIndex = 1
+                currentTurnText = ""
+                turnSteps = []
+                turnToolTraces = []
+                model.setLiveItems(keptCards + [.init(id: assistantID, kind: .assistant(text: "", reasoning: ""))])
+                outcome = await executeTurn(with: turnHistory)
             }
         }
-        let outcome = await coordinator.run(runID: runID, history: turnHistory, systemPrompt: systemPrompt, taskID: taskID) { step in
-            stepContinuation.yield(step)
-        }
-        stepContinuation.finish()
-        await consumer.value
 
         var systemNote: String?
         var finishStatus: RunStatus = .completed
@@ -401,7 +436,52 @@ public final class ChatViewModel {
         }
     }
 
+    private func flushLiveAssistant(assistantID: UUID) {
+        pendingDeltaFlush?.cancel()
+        pendingDeltaFlush = nil
+        lastStreamFlush = .now
+        var items = model.liveItems
+        guard let index = items.firstIndex(where: { $0.id == assistantID }) else { return }
+        items[index].kind = .assistant(text: currentTurnText, reasoning: Self.combinedReasoning(from: turnSteps))
+        items[index].toolTraces = turnToolTraces
+        items[index].steps = turnSteps
+        model.setLiveItems(items)
+    }
+
+    private func scheduleDeltaFlush(assistantID: UUID) {
+        if ContinuousClock.now - lastStreamFlush >= .milliseconds(33) {
+            flushLiveAssistant(assistantID: assistantID)
+            return
+        }
+        guard pendingDeltaFlush == nil else { return }
+        pendingDeltaFlush = _Concurrency.Task { @MainActor [weak self] in
+            try? await _Concurrency.Task.sleep(for: .milliseconds(33))
+            guard !_Concurrency.Task.isCancelled else { return }
+            self?.flushLiveAssistant(assistantID: assistantID)
+        }
+    }
+
     private func apply(_ step: RunCoordinator.Step, assistantID: UUID) {
+        switch step {
+        case .textDelta(let s):
+            currentTurnText += s
+            scheduleDeltaFlush(assistantID: assistantID)
+            return
+        case .reasoningDelta(let s):
+            let stepID = "reason-\(currentTurnIndex)"
+            if case .reasoning(let existingID, let existingText)? = turnSteps.last, existingID == stepID {
+                turnSteps[turnSteps.count - 1] = .reasoning(id: stepID, text: existingText + s)
+            } else {
+                turnSteps.append(.reasoning(id: stepID, text: s))
+            }
+            scheduleDeltaFlush(assistantID: assistantID)
+            return
+        default:
+            break
+        }
+        pendingDeltaFlush?.cancel()
+        pendingDeltaFlush = nil
+        lastStreamFlush = .now
         var items = model.liveItems
         guard let index = items.firstIndex(where: { $0.id == assistantID }) else { return }
         switch step {
@@ -410,18 +490,8 @@ public final class ChatViewModel {
             currentTurnText = ""
             items[index].kind = .assistant(text: "", reasoning: Self.combinedReasoning(from: turnSteps))
             items[index].steps = turnSteps
-        case .textDelta(let s):
-            currentTurnText += s
-            items[index].kind = .assistant(text: currentTurnText, reasoning: Self.combinedReasoning(from: turnSteps))
-        case .reasoningDelta(let s):
-            let stepID = "reason-\(currentTurnIndex)"
-            if case .reasoning(let existingID, let existingText)? = turnSteps.last, existingID == stepID {
-                turnSteps[turnSteps.count - 1] = .reasoning(id: stepID, text: existingText + s)
-            } else {
-                turnSteps.append(.reasoning(id: stepID, text: s))
-            }
-            items[index].kind = .assistant(text: currentTurnText, reasoning: Self.combinedReasoning(from: turnSteps))
-            items[index].steps = turnSteps
+        case .textDelta, .reasoningDelta:
+            break
         case .toolStarted(let executionID, let name):
             // Any text emitted before a tool call is an intermediate remark, not
             // the final answer — move it into the chronological timeline.
@@ -476,6 +546,30 @@ public final class ChatViewModel {
         items[index].kind = .assistant(text: text.isEmpty ? "（模型没有返回正文）" : text, reasoning: reasoning)
         items[index].steps = steps
         model.setLiveItems(items)
+    }
+
+    private static func attachLatestUserContent(
+        _ userContent: String,
+        to messages: [RunCoordinator.Message]
+    ) -> [RunCoordinator.Message] {
+        var turnHistory = messages
+        if let lastIndex = turnHistory.indices.last, turnHistory[lastIndex].role == .user {
+            let lastMsg = turnHistory[lastIndex]
+            if let existingParts = lastMsg.parts {
+                let rewritten: [RunCoordinator.ContentPart] = existingParts.map { part in
+                    if case .text = part { return .text(userContent) }
+                    return part
+                }
+                let hasText = existingParts.contains { if case .text = $0 { return true }; return false }
+                let finalParts = hasText ? rewritten : ([.text(userContent)] + existingParts)
+                turnHistory[lastIndex] = RunCoordinator.Message(role: .user, content: userContent, parts: finalParts)
+            } else {
+                turnHistory[lastIndex] = .user(userContent)
+            }
+        } else {
+            turnHistory.append(.user(userContent))
+        }
+        return turnHistory
     }
 
     private static func combinedReasoning(from steps: [AssistantStep]) -> String {

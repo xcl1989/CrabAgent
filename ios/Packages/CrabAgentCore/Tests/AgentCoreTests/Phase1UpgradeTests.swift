@@ -127,7 +127,7 @@ struct Phase1UpgradeTests {
             ConversationMessage(conversationID: "c", seq: 5, role: .user, content: "图三", attachments: [att3]),
         ]
 
-        #expect(ContextBudget.defaultContextLimit == 1_000_000)
+        #expect(ContextBudget.defaultContextLimit == 600_000)
 
         let prepared = await ContextBudget.prepare(
             storedMessages: msgs, existingSummary: nil, compressedUpToSeq: 0,
@@ -170,6 +170,16 @@ struct Phase1UpgradeTests {
         )
         #expect(tight.messages.first?.content.contains("<earlier-conversation-summary>") == true)
         #expect(tight.trimmedCount > 0)
+
+        // Reactive `forceCompact` shrinks even a short (< keepRecentMessages) history.
+        let forced = await ContextBudget.prepare(
+            storedMessages: Array(longMsgs.prefix(4)), existingSummary: nil, compressedUpToSeq: 0,
+            systemPrompt: "sys", contextLimit: 600_000, forceCompact: true,
+            imageLoader: { _ in nil }, transport: stubTransport
+        )
+        #expect(forced.updatedSummary != nil)
+        #expect(forced.messages.first?.content.contains("<earlier-conversation-summary>") == true)
+        #expect(forced.messages.count == 3) // summary + 2 recent messages
     }
 
     // MARK: - AnthropicAdapter & ModelDiscoveryClient
@@ -204,7 +214,10 @@ struct Phase1UpgradeTests {
         var state = AnthropicAdapter.StreamState()
         let events: [SSEParser.Event] = [
             .init(event: "message_start", data: #"{"type":"message_start","message":{"usage":{"input_tokens":120}}}"#),
+            .init(event: "content_block_start", data: #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#),
             .init(event: "content_block_delta", data: #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先想一下"}}"#),
+            .init(event: "content_block_delta", data: #"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc123"}}"#),
+            .init(event: "content_block_stop", data: #"{"type":"content_block_stop","index":0}"#),
             .init(event: "content_block_delta", data: #"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"结果是 42"}}"#),
             .init(event: "content_block_start", data: #"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"list_documents"}}"#),
             .init(event: "content_block_delta", data: #"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#),
@@ -212,9 +225,36 @@ struct Phase1UpgradeTests {
         ]
         let parsed = events.flatMap { state.parse(event: $0) }
         #expect(parsed.contains(.reasoningDelta("先想一下")))
+        #expect(parsed.contains(.thinkingBlock(ThinkingBlock(kind: .thinking, thinking: "先想一下", signature: "sig_abc123"))))
         #expect(parsed.contains(.textDelta("结果是 42")))
         #expect(parsed.contains(.usage(TokenUsage(input: 120, output: 35, reasoning: nil, reported: true))))
         #expect(parsed.contains(.turnFinished(finishReason: "tool_use")))
+
+        // Replay signed thinking block before tool_use in Anthropic requestBody,
+        // and verify OpenAI ChatCompletionsAdapter strips the internal field.
+        let replayMsg: [String: Any] = [
+            "role": "assistant",
+            "content": "",
+            "_anthropic_thinking_blocks": [[
+                "type": "thinking",
+                "thinking": "先想一下",
+                "signature": "sig_abc123",
+            ]],
+            "tool_calls": [[
+                "id": "tu_1", "type": "function",
+                "function": ["name": "list_documents", "arguments": "{}"],
+            ]],
+        ]
+        let anthropicReplay = AnthropicAdapter.requestBody(model: "claude-sonnet-4-5", messages: [replayMsg], tools: nil)
+        let assistantBlocks = ((anthropicReplay["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]]) ?? []
+        #expect(assistantBlocks.count == 2)
+        #expect(assistantBlocks[0]["type"] as? String == "thinking")
+        #expect(assistantBlocks[0]["signature"] as? String == "sig_abc123")
+        #expect(assistantBlocks[1]["type"] as? String == "tool_use")
+
+        let openaiBody = ChatCompletionsAdapter.requestBody(model: "deepseek-chat", messages: [replayMsg], tools: nil)
+        let openaiMsg = (openaiBody["messages"] as? [[String: Any]])?.first
+        #expect(openaiMsg?["_anthropic_thinking_blocks"] == nil)
     }
 
     @Test("ModelDiscoveryClient parses both OpenAI and Anthropic /models shapes")

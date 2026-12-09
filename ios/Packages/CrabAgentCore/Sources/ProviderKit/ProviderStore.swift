@@ -10,6 +10,7 @@ public final class ProviderStore: @unchecked Sendable {
     private let keychain: KeychainCredentials
     private let lock = NSLock()
     private var instances: [ProviderInstance]
+    private var secretPresenceCache: [String: Bool] = [:]
     /// Invoked on the main queue after any change. Set by the UI model.
     public var onChange: (@Sendable () -> Void)?
     private let encoder: JSONEncoder = {
@@ -76,7 +77,11 @@ public final class ProviderStore: @unchecked Sendable {
             guard try keychain.set(apiKey, for: ref) else {
                 throw ProviderStoreError.deviceLocked
             }
-            if let old = next.credentialRef, old != ref { keychain.remove(old) }
+            if let old = next.credentialRef, old != ref {
+                keychain.remove(old)
+                secretPresenceCache.removeValue(forKey: old.key)
+            }
+            secretPresenceCache[ref.key] = true
             next.credentialRef = ref
             next.revision += 1
         } else if next.credentialRef == nil {
@@ -96,6 +101,7 @@ public final class ProviderStore: @unchecked Sendable {
             instances = previous
             if let ref = next.credentialRef, previous.first(where: { $0.id == instance.id })?.credentialRef != ref {
                 keychain.remove(ref)
+                secretPresenceCache.removeValue(forKey: ref.key)
             }
             throw error
         }
@@ -105,7 +111,10 @@ public final class ProviderStore: @unchecked Sendable {
 
     public func remove(id: String) {
         lock.lock(); defer { lock.unlock() }
-        if let ref = instances.first(where: { $0.id == id })?.credentialRef { keychain.remove(ref) }
+        if let ref = instances.first(where: { $0.id == id })?.credentialRef {
+            keychain.remove(ref)
+            secretPresenceCache.removeValue(forKey: ref.key)
+        }
         instances.removeAll { $0.id == id }
         try? persistLocked()
         notifyChanged()
@@ -123,7 +132,25 @@ public final class ProviderStore: @unchecked Sendable {
     public var keychainFallbackActive: Bool { keychain.isFallback }
 
     public func hasSecret(_ instance: ProviderInstance) -> Bool {
-        instance.credentialRef.map { keychain.contains($0) } ?? false
+        guard let ref = instance.credentialRef else { return false }
+        lock.lock()
+        if let cached = secretPresenceCache[ref.key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        switch keychain.checkPresence(ref) {
+        case .present:
+            lock.lock(); secretPresenceCache[ref.key] = true; lock.unlock()
+            return true
+        case .missing:
+            lock.lock(); secretPresenceCache[ref.key] = false; lock.unlock()
+            return false
+        case .locked:
+            // Transient lock: do not cache negative presence.
+            return false
+        }
     }
 
     private func notifyChanged() {

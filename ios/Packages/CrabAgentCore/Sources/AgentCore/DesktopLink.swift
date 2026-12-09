@@ -599,10 +599,17 @@ public final class DesktopLink {
     // MARK: Data
 
     public func refresh() async {
-        guard let initial = config else { return }
+        guard var cfg = config else { return }
+        if cfg.token.isEmpty, let reloaded = store.load(), !reloaded.token.isEmpty {
+            cfg = reloaded
+            config = reloaded
+        }
+        guard !cfg.token.isEmpty else {
+            reachability = .unreachable("设备已锁定")
+            return
+        }
         isRefreshing = true
         defer { isRefreshing = false }
-        var cfg = initial
         for attempt in 0..<2 {
             let current = cfg
             do {
@@ -612,13 +619,15 @@ public final class DesktopLink {
                 tasks = try await t
                 // Capabilities & recent sessions are best-effort so older desktop
                 // builds that do not serve `/api/mobile/capabilities` keep working.
-                if let caps = try? await fetchCapabilities() { capabilities = caps }
-                if let recent = try? await fetchSessions(limit: 12) { sessions = recent }
+                async let capsTask = try? fetchCapabilities()
+                async let sessionsTask = try? fetchSessions(limit: 12)
+                if let caps = await capsTask { capabilities = caps }
+                if let recent = await sessionsTask { sessions = recent }
                 lastError = nil
                 reachability = .reachable
                 return
             } catch let error as DesktopLinkError {
-                if case .unauthorized = error {
+                if case .unauthorized = error, !current.token.isEmpty {
                     lastError = error.message
                     unpair()
                     return
@@ -932,7 +941,13 @@ public final class DesktopLink {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = timeout
-        if auth, let token = config?.token {
+        if auth {
+            if let current = config, current.token.isEmpty, let reloaded = store.load(), !reloaded.token.isEmpty {
+                config = reloaded
+            }
+            guard let token = config?.token, !token.isEmpty else {
+                throw DesktopLinkError.unreachable("设备已锁定，请解锁后重试")
+            }
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         }
         if let body {

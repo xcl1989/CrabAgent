@@ -26,6 +26,11 @@ struct DesktopTaskView: View {
     @State private var liveStep = ""
     @State private var followUpDraft = ""
     @State private var sendingFollowUp = false
+    @State private var showAllEvents = false
+
+    private var hasActions: Bool {
+        current.isOpen || ["failed", "partial", "cancelled"].contains(current.status)
+    }
 
     private var link: DesktopLink {
         desktopID.flatMap { model.desktops.link(for: $0) } ?? model.desktops.activeLink ?? model.desktop
@@ -46,7 +51,7 @@ struct DesktopTaskView: View {
             List {
                 summarySection
                 if !liveStep.isEmpty || !liveText.isEmpty { liveSection }
-                actionsSection
+                if hasActions { actionsSection }
                 if let detail, !detail.events.isEmpty { timelineSection(detail.events) }
                 artifactsSection
                 if let sessionID = current.sourceSession, !sessionID.isEmpty {
@@ -144,15 +149,65 @@ struct DesktopTaskView: View {
     }
 
     private func timelineSection(_ events: [DesktopTaskEvent]) -> some View {
-        Section("运行记录（\(events.count)）") {
-            ForEach(events.suffix(12)) { ev in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(ev.eventType).font(.caption.weight(.semibold))
-                    if let s = ev.summary, !s.isEmpty {
-                        Text(s).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
+        let visible = showAllEvents ? events : Array(events.suffix(8))
+        return Section("运行记录（\(events.count)）") {
+            if events.count > 8 {
+                Button(showAllEvents ? "收起较早记录" : "展开全部 \(events.count) 条记录") {
+                    withAnimation(.easeInOut(duration: 0.18)) { showAllEvents.toggle() }
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.teal)
+            }
+            ForEach(visible) { ev in
+                HStack(alignment: .top, spacing: 8) {
+                    Circle()
+                        .fill(Self.eventTint(ev.eventType))
+                        .frame(width: 7, height: 7)
+                        .padding(.top, 5)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(Self.eventLabel(ev.eventType))
+                            .font(.caption.weight(.semibold))
+                        if let s = ev.summary, !s.isEmpty {
+                            Text(s)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(showAllEvents ? 6 : 3)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private static func eventLabel(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "created", "task_created": return "任务已创建"
+        case "started", "task_started", "running": return "开始执行"
+        case "turn_started", "turn_start": return "新一轮推理"
+        case "tool_call", "tool_started": return "调用工具"
+        case "tool_result", "tool_done": return "工具返回"
+        case "sub_agent_start", "subagent_start": return "派发子任务"
+        case "sub_agent_end", "subagent_end": return "子任务完成"
+        case "waiting_user", "approval_requested", "confirmation_requested": return "等待用户确认"
+        case "approved", "confirmation_approved": return "用户已批准"
+        case "rejected", "confirmation_rejected": return "用户已拒绝"
+        case "artifact_created", "artifact": return "生成产出文件"
+        case "done", "task_done", "completed": return "任务完成"
+        case "partial": return "部分完成"
+        case "failed", "task_failed", "error": return "执行失败"
+        case "cancelled", "task_cancelled": return "已取消"
+        case "retried", "retry": return "重新执行"
+        default: return raw
+        }
+    }
+
+    private static func eventTint(_ raw: String) -> Color {
+        switch raw.lowercased() {
+        case "done", "task_done", "completed", "approved", "confirmation_approved": return .green
+        case "failed", "task_failed", "error", "rejected", "confirmation_rejected": return .orange
+        case "waiting_user", "approval_requested", "confirmation_requested": return .yellow
+        case "tool_call", "tool_started", "sub_agent_start", "subagent_start": return .teal
+        default: return .secondary
         }
     }
 

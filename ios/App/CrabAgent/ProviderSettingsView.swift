@@ -10,12 +10,12 @@ struct ProviderSettingsView: View {
     var body: some View {
         Form {
             Section("已配置") {
-                let instances = model.providers.all
+                let instances = model.allProviders
                 if instances.isEmpty {
                     Text("还没有配置模型供应商。").foregroundStyle(.secondary)
                 }
                 ForEach(instances) { instance in
-                    let isDefault = model.providers.defaultInstance?.id == instance.id
+                    let isDefault = model.defaultProvider?.id == instance.id
                     Button { editing = instance } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
@@ -115,14 +115,14 @@ private struct ProviderEditorSheet: View {
 
                 if let entry {
                     Section("连接与密钥") {
-                        if entry.type == "custom" || entry.iosStatus == .gatewayRequired || !customBaseURL.isEmpty {
-                            TextField("API 端点（如 https://…/v1）", text: $customBaseURL)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                                .keyboardType(.URL)
-                        } else {
-                            TextField("自定义网关（可选，留空用官方地址）", text: $customBaseURL)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                                .keyboardType(.URL)
+                        let requiresCustomURL = entry.type == "custom" || entry.iosStatus == .gatewayRequired
+                        TextField(
+                            requiresCustomURL ? "API 端点（如 https://…/v1）" : "自定义网关（可选，留空用官方地址）",
+                            text: $customBaseURL
+                        )
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        if !requiresCustomURL && customBaseURL.isEmpty {
                             Text("默认端点：\(entry.baseUrl(for: selectedVariant.isEmpty ? nil : selectedVariant))")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
@@ -174,7 +174,7 @@ private struct ProviderEditorSheet: View {
                             Text("关闭 (off)").tag("off")
                         }
 
-                        TextField("上下文上限（可选，默认 1000000）", text: $contextLimitText)
+                        TextField("上下文上限（可选，默认 600000）", text: $contextLimitText)
                             .keyboardType(.numberPad)
                     }
 
@@ -220,6 +220,16 @@ private struct ProviderEditorSheet: View {
                 }
             }
             .onAppear { populate() }
+            .onChange(of: selectedType) { _, newType in
+                guard existing == nil else { return }
+                let nextEntry = model.catalog.entry(newType)
+                selectedVariant = nextEntry?.variants.first?.id ?? ""
+                defaultModel = nextEntry?.presetModels.first ?? ""
+                discoveredModels = []
+                customBaseURL = ""
+                statusMessage = nil
+                statusIsError = false
+            }
         }
     }
 

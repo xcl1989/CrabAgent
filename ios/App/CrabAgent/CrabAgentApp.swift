@@ -84,8 +84,8 @@ struct CrabAgentApp: App {
         #endif
         _suggestions = State(initialValue: suggestionCenter)
         let briefingStore = BriefingStore()
-        briefingStore.modelConfigured = appModel.canChat
-        briefingStore.service = BriefingService(transport: appModel.makeTextTransport())
+        briefingStore.isModelConfigured = { appModel.canChat }
+        briefingStore.serviceFactory = { BriefingService(transport: appModel.makeTextTransport()) }
         briefingStore.memoryProvider = { await appModel.memories.all() }
         _briefings = State(initialValue: briefingStore)
         #if DEBUG

@@ -31,28 +31,37 @@ final class BriefingStore {
     /// view presents the editor pre-filled and consumes it.
     private(set) var pendingReminder: ReminderDraft?
 
-    /// Wiring set by the app at startup (keeps the store free of UI deps).
-    var modelConfigured: Bool = false
-    var service: BriefingService = BriefingService(transport: nil)
+    /// Wiring set by the app at startup (evaluated dynamically on every
+    /// generate so adding/editing providers takes effect immediately).
+    var isModelConfigured: () -> Bool = { false }
+    var serviceFactory: () -> BriefingService = { BriefingService(transport: nil) }
     var memoryProvider: () async -> [Memory] = { [] }
+    private var generateTask: _Concurrency.Task<Void, Never>?
 
     func open(_ local: Briefing.LocalBrief, id: String) {
+        generateTask?.cancel()
         opened = .init(id: id, local: local)
         suggestions = []
         phase = .idle
-        Task { await generate() }
+        generateTask = _Concurrency.Task { await generate() }
     }
 
-    func close() { opened = nil }
+    func close() {
+        generateTask?.cancel()
+        generateTask = nil
+        opened = nil
+    }
 
     func generate() async {
         guard let current = opened else { return }
         guard case .idle = phase else { return }
-        guard modelConfigured else { phase = .noProvider; return }
+        guard isModelConfigured() else { phase = .noProvider; return }
         phase = .generating
         let memories = await memoryProvider()
+        guard !_Concurrency.Task.isCancelled, opened?.id == current.id else { return }
+        let service = serviceFactory()
         let outcome = await service.generate(local: current.local, memories: memories)
-        guard opened?.id == current.id else { return }
+        guard !_Concurrency.Task.isCancelled, opened?.id == current.id else { return }
         switch outcome {
         case .suggestions(let list): suggestions = list; phase = .ready
         case .noProvider: phase = .noProvider
@@ -60,7 +69,11 @@ final class BriefingStore {
         }
     }
 
-    func retry() { phase = .idle; Task { await generate() } }
+    func retry() {
+        generateTask?.cancel()
+        phase = .idle
+        generateTask = _Concurrency.Task { await generate() }
+    }
 
     func mark(_ id: UUID, _ f: Briefing.Feedback) { feedback[id] = f }
 

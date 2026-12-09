@@ -1,5 +1,7 @@
 import AgentCore
+import AppIntents
 import SwiftUI
+import UIKit
 
 enum SettingsRoute: Hashable {
     case schedule
@@ -98,12 +100,12 @@ struct SettingsView: View {
     }
 
     private var modelConfigured: Bool {
-        guard let instance = model.providers.defaultInstance else { return false }
+        guard let instance = model.defaultProvider else { return false }
         return model.providers.hasSecret(instance)
     }
 
     private var modelStatusText: String {
-        guard let instance = model.providers.defaultInstance else { return "未配置" }
+        guard let instance = model.defaultProvider else { return "未配置" }
         guard model.providers.hasSecret(instance) else { return "未填 Key" }
         return instance.defaultModel.isEmpty ? instance.displayName : instance.defaultModel
     }
@@ -123,87 +125,191 @@ struct SettingsView: View {
     }
 }
 
-/// Settings → 助理名字与 Siri: what the user calls the assistant, plus the
-/// Shortcuts-app guide (Apple does not let an app create personal shortcuts).
+/// Settings → 助理名字与 Siri: custom assistant name, built-in Siri App
+/// Shortcuts, streamlined 2-step custom Siri trigger guide, and iOS 18
+/// hardware/widget quick-launch tips.
 struct AssistantNameView: View {
     @Environment(AssistantIdentity.self) private var identity
+    @Environment(\.openURL) private var openURL
     @State private var draft = ""
     @State private var saved = false
+    @State private var showAdvancedURL = false
+    @State private var copiedURL = false
+    @FocusState private var nameFocused: Bool
 
     private var trimmed: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var shownName: String { trimmed.isEmpty ? identity.name : trimmed }
-    private var canSave: Bool { !trimmed.isEmpty && trimmed.count <= AssistantIdentity.maxLength }
+    private var isTooLong: Bool { trimmed.count > AssistantIdentity.maxLength }
+    private var canSave: Bool {
+        AssistantIdentity.isValidName(trimmed) && trimmed != identity.name
+    }
 
     var body: some View {
         Form {
             Section {
-                HStack {
+                HStack(spacing: 12) {
                     Text("助理名字")
-                    Spacer()
                     TextField("助理", text: $draft)
-                        .multilineTextAlignment(.trailing).disableAutocorrection(true)
-                        .textFieldStyle(.roundedBorder).frame(maxWidth: 140)
+                        .multilineTextAlignment(.trailing)
+                        .disableAutocorrection(true)
+                        .submitLabel(.done)
+                        .focused($nameFocused)
+                        .onSubmit { saveName() }
                         .accessibilityIdentifier("assistant-name-field")
-                    Button("保存") {
-                        if identity.update(to: draft) { saved = true }
-                    }
-                    .disabled(!canSave)
-                    .accessibilityIdentifier("assistant-name-save")
+                    Button("保存") { saveName() }
+                        .buttonStyle(.borderless)
+                        .disabled(!canSave)
+                        .accessibilityIdentifier("assistant-name-save")
                 }
-                if saved {
-                    Label("已更新，小组件会显示新名字", systemImage: "checkmark.circle")
-                        .font(.caption).foregroundStyle(.green)
+                if isTooLong {
+                    Text("最多 \(AssistantIdentity.maxLength) 个字")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if saved {
+                    Label("已更新，助手页面与小组件将立即使用新名字", systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.green)
                 }
             } header: { Text("怎么称呼") } footer: {
-                Text("名字只用于小组件和你自己建的快捷指令，Siri 本身不需要知道。")
+                Text("用于助手页面、桌面小组件和控制中心按钮。")
+            }
+
+            Section {
+                SiriTipView(intent: AssistantIntent())
+                    .siriTipViewStyle(.automatic)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("可直接使用中文别名，例如：")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("“嘿 Siri，让小蟹帮我” · “问小蟹” · “打开小蟹”")
+                        .font(.subheadline.weight(.medium))
+                }
+                .padding(.vertical, 2)
+
+                ShortcutsLink()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 2)
+            } header: { Text("直接对 Siri 说") } footer: {
+                Text("开箱即用，无需额外配置。已内置“小蟹”“蟹助理”作为 CrabAgent 的中文别名。")
             }
 
             Section {
                 ShortcutGuide(name: shownName)
-            } header: { Text("对 Siri 说“\(shownName)”") } footer: {
-                Text("这是系统「快捷指令」App 里的个人快捷方式，App 不能替你创建，照上面四步建一次即可。之后说“嘿 Siri，\(shownName)”，再说你要做的事。")
+
+                Button {
+                    if let url = URL(string: "shortcuts://create-shortcut") {
+                        openURL(url)
+                    }
+                } label: {
+                    Label("去「快捷指令」新建", systemImage: "plus.app")
+                }
+                .accessibilityIdentifier("open-shortcuts-create")
+
+                DisclosureGroup("高级：URL Scheme", isExpanded: $showAdvancedURL) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("如需在自动化中直接传入预设文字，可打开以下链接（文本请先做 URL 编码）：")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("crabagent://assistant?text=")
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                                .padding(6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                            Button {
+                                UIPasteboard.general.string = "crabagent://assistant?text="
+                                copiedURL = true
+                            } label: {
+                                Label(copiedURL ? "已复制" : "复制", systemImage: copiedURL ? "checkmark" : "doc.on.doc")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .font(.subheadline)
+            } header: { Text("自定义口令：对 Siri 说“\(shownName)”") } footer: {
+                Text("建好后说“嘿 Siri，\(shownName)”，听到“你想让我做什么？”后直接说出内容，会自动打开 CrabAgent 开始处理。")
             }
+
+            Section {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("操作按钮 / 锁屏 / 控制中心")
+                            .font(.subheadline)
+                        Text("添加「找助理」或「语音速记」控制按钮，不方便出声时一键直达。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "hand.tap")
+                        .foregroundStyle(.teal)
+                }
+
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("主屏幕与锁屏小组件")
+                            .font(.subheadline)
+                        Text("添加「找助理」小组件，会显示为你设置的名字“\(shownName)”。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "rectangle.grid.2x2")
+                        .foregroundStyle(.teal)
+                }
+            } header: { Text("更快的免语音入口") }
         }
         .navigationTitle("助理名字与 Siri")
         .onAppear { draft = identity.name }
         .onChange(of: draft) { _, _ in saved = false }
     }
+
+    private func saveName() {
+        guard canSave else { return }
+        if identity.update(to: draft) {
+            draft = identity.name
+            saved = true
+            nameFocused = false
+        }
+    }
 }
 
-/// Steps for the Shortcuts app so "Hey Siri, <name>" works without saying
-/// the app's name. Apple does not let an app create personal shortcuts, so
-/// this is a copy-the-user-can-follow guide; the name is interpolated.
+/// Streamlined 2-step guide using the native `AssistantIntent` action instead
+/// of manual Dictate Text + URL encoding + Open URL.
 struct ShortcutGuide: View {
     let name: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("对 Siri 说“\(name)”就能直接交代事情，不用念 App 名。需要在系统「快捷指令」App 里建一次：")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("想直接说“嘿 Siri，\(name)”而不念 App 名，只需在「快捷指令」里添加 1 个原生动作：")
                 .font(.subheadline).foregroundStyle(.secondary)
-            step(1, "新建快捷指令，添加动作「听写文本」（Dictate Text），语言选中文，关掉“完成后停止”）")
-            step(2, "添加动作「URL」，填：", code: "crabagent://assistant?text=[听写的文本]")
-            step(3, "添加动作「打开 URL」")
-            step(4, "在快捷指令详情里打开「在 Siri 中显示」，把短语改成你想要的，比如“\(name)”")
-            Divider()
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "info.circle").foregroundStyle(.teal)
-                Text("URL 里空格会自动编码，不用处理。建好后 Siri 听完你说的下一句就会打开 \(name) 开始处理。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            step(
+                1,
+                "点下方按钮新建快捷指令，搜索 CrabAgent 并添加动作「让助理处理」",
+                detail: "参数“请求”保持空白（或设为“每次询问”），Siri 就会自动追问你要做什么。"
+            )
+            step(
+                2,
+                "点顶部名称，把这条快捷指令改名为“\(name)”",
+                detail: "在 iOS 中，快捷指令的名称本身就是 Siri 口令。"
+            )
         }
         .padding(.vertical, 4)
     }
 
-    private func step(_ n: Int, _ text: String, code: String? = nil) -> some View {
+    private func step(_ n: Int, _ text: String, detail: String? = nil) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Text("\(n)").font(.caption.weight(.bold)).frame(width: 20, height: 20)
                 .background(.teal.opacity(0.15), in: Circle()).foregroundStyle(.teal)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(text).font(.subheadline)
-                if let code {
-                    Text(code).font(.caption.monospaced()).padding(6)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                        .textSelection(.enabled)
+                if let detail {
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }

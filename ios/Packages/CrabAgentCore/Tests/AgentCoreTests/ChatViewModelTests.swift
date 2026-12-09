@@ -384,3 +384,82 @@ func multiTurnReasoningAndToolsKeepChronologicalSteps(_ kind: StoreKind) async t
         Issue.record("unexpected step order: \(reply.steps)")
     }
 }
+
+@Test("contextLength failure triggers one passive adaptive compaction and retry")
+@MainActor
+func contextLengthTriggersAdaptiveCompactionAndRetry() async throws {
+    let (model, root) = try makeModel(.memory)
+    defer { try? FileManager.default.removeItem(at: root) }
+    // Point side-pass summarizer at a refused local port so it falls back to
+    // FIFO trim immediately instead of waiting on DNS for opencode.example.
+    if var inst = model.providers.defaultInstance {
+        inst.customBaseURL = "http://127.0.0.1:1"
+        _ = try model.providers.upsert(inst, apiKey: nil)
+    }
+    await model.bootstrapConversations()
+    let conversationID = try #require(model.activeConversationID)
+
+    // Seed several earlier turns well below the 600K default threshold.
+    var seed: [ConversationMessage] = []
+    for i in 1...6 {
+        let role: ConversationMessage.Role = (i % 2 == 1) ? .user : .assistant
+        seed.append(ConversationMessage(
+            conversationID: conversationID, seq: 0, role: role,
+            content: "历史消息 \(i)：" + String(repeating: "详细讨论内容。", count: 80)
+        ))
+    }
+    _ = try await model.work.commit(ConversationMutations.append(conversationID: conversationID, messages: seed, now: .now))
+
+    // First call hits a smaller-window model's contextLength error; second call
+    // receives the compacted history and succeeds.
+    let transport = ScriptedTransport(turns: [
+        1: [.turnError(ProviderError(category: .contextLength, status: 400, hint: "maximum context length exceeded"))],
+        2: [.textDelta("压缩后成功回复。"), .turnFinished(finishReason: "stop")],
+    ])
+    let vm = ChatViewModel(model: model, transport: { _, _ in transport })
+    await vm.send("最新问题")
+
+    #expect(transport.allRequests.count == 2)
+    #expect(transport.allRequests[1].messages.count < transport.allRequests[0].messages.count)
+    let stored = try await model.work.read { $0.transcript(conversationID: conversationID) }
+    #expect(stored.last?.role == .assistant)
+    #expect(stored.last?.content == "压缩后成功回复。")
+}
+
+@Test("regenerate replaces last assistant reply without duplicating user message and preserves deterministic IDs")
+@MainActor
+func regenerateReplacesAssistantWithoutDuplicateUser() async throws {
+    let (model, root) = try makeModel(.sqlite)
+    defer { try? FileManager.default.removeItem(at: root) }
+    await model.bootstrapConversations()
+    let conversationID = try #require(model.activeConversationID)
+
+    let transport = ScriptedTransport(turns: [
+        1: [.textDelta("旧回答"), .turnFinished(finishReason: "stop")],
+        2: [.textDelta("新回答"), .turnFinished(finishReason: "stop")],
+    ])
+    let vm = ChatViewModel(model: model, transport: { _, _ in transport })
+    await vm.send("原始问题")
+    let userIDBefore = model.transcript.first?.id
+    #expect(model.transcript.count == 2)
+
+    let removed = await model.removeLastAssistantMessage()
+    #expect(removed)
+    await vm.send("原始问题", skipUserPersist: true)
+
+    let stored = try await model.work.read { $0.transcript(conversationID: conversationID) }
+    #expect(stored.count == 2)
+    #expect(stored[0].role == .user)
+    #expect(stored[0].content == "原始问题")
+    #expect(stored[1].role == .assistant)
+    #expect(stored[1].content == "新回答")
+    #expect(model.transcript.first?.id == userIDBefore, "persisted user row keeps stable ID across reload")
+
+    // Weekly review artifact must be recorded in WorkStore so ArtifactPanelView & search find it.
+    let artifact = await model.saveWeeklyReviewArtifact(filename: "week-review", markdown: "# 本周总结\n\n完成任务")
+    #expect(artifact != nil)
+    if let artifact {
+        let inStore = try await model.work.read { $0.artifacts[artifact.id] }
+        #expect(inStore?.id == artifact.id)
+    }
+}

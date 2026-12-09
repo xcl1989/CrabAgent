@@ -1,6 +1,23 @@
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 @testable import CrabAgent
+
+@Test func shareInboxSupportsOfficeDocxAndXlsx() throws {
+    let docxType = try #require(UTType("org.openxmlformats.wordprocessingml.document"))
+    let xlsxType = try #require(UTType("org.openxmlformats.spreadsheetml.sheet"))
+    #expect(ShareInbox.Kind(type: docxType) == .docx)
+    #expect(ShareInbox.Kind(type: xlsxType) == .xlsx)
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let inbox = ShareInbox(root: root)
+    try inbox.enqueue(data: Data("PK\u{03}\u{04}".utf8), kind: .docx, name: "合同.docx")
+    let id = try #require(inbox.pending().first)
+    let (entry, file) = try inbox.read(id)
+    #expect(entry.kind == .docx)
+    #expect(file.pathExtension == "docx")
+}
 
 @Test func shareInboxRoundTripIgnoresUnpublishedItems() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

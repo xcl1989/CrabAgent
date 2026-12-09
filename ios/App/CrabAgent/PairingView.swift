@@ -8,12 +8,19 @@ import SwiftUI
 struct PairingView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    let initialCode: String?
+    let initialServers: [URL]
     @State private var scannedCode: String?
     @State private var serverText = ""
     @State private var serversFromQR: [URL] = []
     @State private var cameraState: QRScanner.CameraState = .idle
     @State private var working = false
     @State private var error: String?
+
+    init(initialCode: String? = nil, initialServers: [URL] = []) {
+        self.initialCode = initialCode
+        self.initialServers = initialServers
+    }
 
     var body: some View {
         NavigationStack {
@@ -57,6 +64,12 @@ struct PairingView: View {
                             }
                         }
                         .disabled(working || serverCandidates.isEmpty)
+                        Button("重新扫码") {
+                            self.scannedCode = nil
+                            serversFromQR = []
+                            error = nil
+                        }
+                        .disabled(working)
                         if let error { Text(error).foregroundStyle(.red).font(.footnote) }
                     }
                 } else {
@@ -100,6 +113,12 @@ struct PairingView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            }
+            .onAppear {
+                if scannedCode == nil, let initialCode, !initialCode.isEmpty {
+                    serversFromQR = initialServers
+                    scannedCode = initialCode
+                }
             }
             .onChange(of: scannedCode) { _, code in
                 guard code != nil, error == nil else { return }

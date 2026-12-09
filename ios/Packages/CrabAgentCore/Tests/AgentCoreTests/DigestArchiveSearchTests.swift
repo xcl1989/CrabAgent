@@ -344,3 +344,23 @@ func appModelSearch() async throws {
     #expect(hits.first?.conversationID == id)
     #expect(await model.search("").isEmpty)
 }
+
+@Test("GlobalSearch finds todos and skills across memory and AppModel")
+@MainActor
+func searchFindsTodosAndSkills() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let model = AppModel(work: try makeDigestWork(.memory), container: AppContainer(root: root))
+    await model.bootstrapConversations()
+
+    _ = await model.addTodo(Todo(title: "核对回款明细", notes: "联系财务导出 12 月账单", source: .manual))
+    _ = try model.saveSkill(
+        name: "finance-audit",
+        description: "回款与发票核对流程",
+        content: "按客户逐笔核对回款明细。"
+    )
+
+    let hits = await model.search("回款")
+    #expect(hits.contains { $0.kind == .todo && $0.title == "核对回款明细" })
+    #expect(hits.contains { $0.kind == .skill && $0.title == "finance-audit" })
+}

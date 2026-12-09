@@ -287,6 +287,47 @@ public enum ConversationMutations {
         }
     }
 
+    /// Record a standalone artifact (e.g. weekly review export) along with an
+    /// owning completed Task so ArtifactPanelView and FTS5 search discover it.
+    public static func recordArtifact(
+        _ artifact: Artifact, taskTitle: String, conversationID: String, now: Date
+    ) -> WorkMutation<Artifact> {
+        WorkMutation(type: "conversation.artifact_recorded") { state in
+            if state.tasks[artifact.taskID] == nil {
+                state.tasks[artifact.taskID] = Task(
+                    id: artifact.taskID,
+                    title: taskTitle,
+                    status: .done,
+                    resultSummary: artifact.relativePath,
+                    hasUsableResult: true,
+                    updatedAt: now,
+                    conversationID: conversationID
+                )
+            }
+            state.artifacts[artifact.id] = artifact
+            return artifact
+        }
+    }
+
+    /// Remove the trailing assistant message from a conversation (used by
+    /// "重新生成" so the prior user prompt can be re-run without duplication).
+    public static func removeLastAssistant(conversationID: String) -> WorkMutation<Bool> {
+        WorkMutation(type: "conversation.last_assistant_removed") { state in
+            guard var msgs = state.messages[conversationID],
+                  let last = msgs.last,
+                  last.role == .assistant else {
+                return false
+            }
+            msgs.removeLast()
+            state.messages[conversationID] = msgs
+            if var conv = state.conversations[conversationID] {
+                conv.lastMessageSeq = msgs.last?.seq ?? 0
+                state.conversations[conversationID] = conv
+            }
+            return true
+        }
+    }
+
     static func normalizeTitle(_ title: String) -> String? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }

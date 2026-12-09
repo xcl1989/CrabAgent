@@ -36,6 +36,14 @@ struct SkillScriptTrustStoreTests {
         let reopenedAgain = SkillScriptTrustStore(defaults: defaults)
         #expect(reopenedAgain.autoRunAll)
         #expect(reopenedAgain.isAutoApproved(skillName: "brand-new"))
+
+        reopenedAgain.setAutoRunAll(false)
+        reopenedAgain.setTrusted(true, for: "skill-b")
+        reopenedAgain.setTrusted(true, for: "skill-a")
+        #expect(reopenedAgain.sortedTrustedSkills == ["skill-a", "skill-b"])
+        reopenedAgain.clearAllTrusted()
+        #expect(reopenedAgain.sortedTrustedSkills.isEmpty)
+        #expect(!SkillScriptTrustStore(defaults: defaults).isTrusted(skillName: "skill-a"))
     }
 
     @Test("RunCoordinator extracts skill name from script IDs")

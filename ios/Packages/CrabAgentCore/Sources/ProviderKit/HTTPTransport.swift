@@ -1,5 +1,42 @@
 import Foundation
 
+/// Shared ephemeral `URLSession` pool that preserves HTTP/2 and TLS session
+/// reuse across turns while refusing cross-origin redirects so API keys and
+/// bearer tokens can never be forwarded to a different host.
+public enum ProviderSessionPool: Sendable {
+    private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let original = task.originalRequest?.url,
+                  let target = request.url,
+                  original.scheme?.lowercased() == target.scheme?.lowercased(),
+                  original.host?.lowercased() == target.host?.lowercased(),
+                  original.port == target.port else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
+    private static let redirectDelegate = SameOriginRedirectDelegate()
+
+    public static let shared: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.httpShouldSetCookies = false
+        configuration.waitsForConnectivity = false
+        configuration.httpAdditionalHeaders = nil
+        return URLSession(configuration: configuration, delegate: redirectDelegate, delegateQueue: nil)
+    }()
+}
+
 /// `URLSession`-backed transport for OpenAI-compatible Chat Completions.
 ///
 /// Streaming contract (design §4.1): bytes are fed to `SSEParser` as they
@@ -35,18 +72,7 @@ public struct HTTPTransport: RunCoordinatorTransport, @unchecked Sendable {
 
     public init(config: Config, session: URLSession? = nil) {
         self.config = config
-        if let session {
-            self.session = session
-        } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.httpCookieStorage = nil
-            configuration.urlCache = nil
-            configuration.httpShouldSetCookies = false
-            configuration.timeoutIntervalForRequest = config.timeout
-            configuration.waitsForConnectivity = false
-            configuration.httpAdditionalHeaders = nil
-            self.session = URLSession(configuration: configuration)
-        }
+        self.session = session ?? ProviderSessionPool.shared
     }
 
     /// Identity headers. OpenCode Go requires a stable per-conversation
@@ -81,16 +107,12 @@ public struct HTTPTransport: RunCoordinatorTransport, @unchecked Sendable {
                         continuation.finish()
                         return
                     }
-                    var parser = SSEParser()
                     let adapter = ChatCompletionsAdapter()
-                    for try await byte in bytes {
-                        for event in parser.feed(Data([byte])) {
-                            for providerEvent in adapter.parse(event: event) {
-                                continuation.yield(providerEvent)
-                            }
+                    try await SSEParser.streamEvents(from: bytes) { event in
+                        for providerEvent in adapter.parse(event: event) {
+                            continuation.yield(providerEvent)
                         }
                     }
-                    _ = parser.finish()
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -107,8 +129,9 @@ public struct HTTPTransport: RunCoordinatorTransport, @unchecked Sendable {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = config.timeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/text-event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
         for (k, v) in config.extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
         let messages = request.messages.map { $0.anyValue as! [String: Any] }

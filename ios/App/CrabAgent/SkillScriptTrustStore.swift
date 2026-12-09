@@ -51,8 +51,18 @@ final class SkillScriptTrustStore {
         persistTrustedSkills()
     }
 
+    var sortedTrustedSkills: [String] {
+        trustedSkills.sorted()
+    }
+
     func removeTrust(for skillName: String) {
         guard trustedSkills.remove(skillName) != nil else { return }
+        persistTrustedSkills()
+    }
+
+    func clearAllTrusted() {
+        guard !trustedSkills.isEmpty else { return }
+        trustedSkills.removeAll()
         persistTrustedSkills()
     }
 

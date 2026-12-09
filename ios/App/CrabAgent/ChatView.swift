@@ -14,6 +14,7 @@ struct AssistantAutoSend: Identifiable {
 
 struct ChatView: View {
     @Environment(AppModel.self) private var model
+    @Environment(AssistantIdentity.self) private var identity
     @Binding var tab: RootView.Tab
     let ready: Bool
     @Binding var autoSend: AssistantAutoSend?
@@ -35,14 +36,23 @@ struct ChatView: View {
     @State private var dictationBaseDraft = ""
     @State private var capturingChat = false
     @State private var captureNotice: String?
+    @State private var isNearBottom = true
     @FocusState private var composerFocused: Bool
+
+    private var streamingAssistantID: UUID? {
+        guard model.isRunning else { return nil }
+        return model.liveItems.last {
+            if case .assistant = $0.kind { return true }
+            return false
+        }?.id
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
+                        LazyVStack(alignment: .leading, spacing: 16) {
                             if model.transcript.isEmpty {
                                 if model.documents.isEmpty { header } else { documentHeader }
                             } else if let first = model.documents.first, model.documents.count == 1 {
@@ -56,7 +66,7 @@ struct ChatView: View {
                             ForEach(model.transcript) { item in
                                 TranscriptRow(
                                     item: item,
-                                    isStreaming: model.isRunning && item.id == model.liveItems.first?.id,
+                                    isStreaming: item.id == streamingAssistantID,
                                     imageURLFor: { model.container.imageAttachments.url(for: $0) },
                                     onTapImage: { previewImageURL = $0 },
                                     onHandoffText: { text in
@@ -72,7 +82,9 @@ struct ChatView: View {
                                     .font(.footnote).foregroundStyle(.orange)
                             }
                         }
-                        .padding()
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .padding(.bottom, 16)
                     }
                     .simultaneousGesture(
                         TapGesture().onEnded {
@@ -80,11 +92,46 @@ struct ChatView: View {
                         }
                     )
                     .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: model.transcriptRevision) { _, _ in
-                        if let last = model.transcript.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                    .onScrollGeometryChange(for: Bool.self) { geo in
+                        let maxOffset = max(0, geo.contentSize.height - geo.containerSize.height)
+                        return (maxOffset - geo.contentOffset.y) <= 120
+                    } action: { _, near in
+                        isNearBottom = near
                     }
+                    .onChange(of: model.transcriptRevision) { _, _ in
+                        guard isNearBottom, let last = model.transcript.last else { return }
+                        if model.isRunning {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last.id, anchor: .bottom) }
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if !isNearBottom, let lastID = model.transcript.last?.id {
+                            Button {
+                                isNearBottom = true
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    proxy.scrollTo(lastID, anchor: .bottom)
+                                }
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 36, height: 36)
+                                    .background(.ultraThinMaterial, in: Circle())
+                                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("回到底部")
+                            .accessibilityIdentifier("chat-scroll-bottom")
+                            .padding(.trailing, 16)
+                            .padding(.bottom, 10)
+                            .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.18), value: isNearBottom)
                 }
-                Divider()
                 if shouldShowCaptureBanner { chatCaptureBanner }
                 if let captureNotice {
                     Text(captureNotice).font(.caption).foregroundStyle(.teal).padding(.vertical, 4)
@@ -102,6 +149,20 @@ struct ChatView: View {
                     }
                     .accessibilityLabel("对话列表")
                     .disabled(model.isRunning || model.isImportingShare || turn != nil || !ready)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        composerFocused = false
+                        _Concurrency.Task { await model.newConversation() }
+                    } label: {
+                        Label("新建对话", systemImage: "square.and.pencil").labelStyle(.iconOnly)
+                    }
+                    .accessibilityLabel("新建对话")
+                    .accessibilityIdentifier("chat-new-conversation")
+                    .disabled(
+                        model.isRunning || model.isImportingShare || turn != nil || !ready
+                            || (model.transcript.isEmpty && model.documents.isEmpty)
+                    )
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) { topControlStrip }
@@ -157,6 +218,7 @@ struct ChatView: View {
                 model.draft = dictationBaseDraft.isEmpty ? newText : dictationBaseDraft + " " + newText
             }
             .onDisappear { if recorder.isRecording { recorder.cancel() } }
+            .onChange(of: model.activeConversationID) { _, _ in captureNotice = nil }
             .task(id: autoSend?.id) {
                 guard let request = autoSend else { return }
                 do { try await _Concurrency.Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -172,48 +234,62 @@ struct ChatView: View {
     // MARK: - Top strip (model badge + follow-up)
 
     private var topControlStrip: some View {
-        HStack(spacing: 10) {
-            Button {
-                showingModelPicker = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
-                        .foregroundStyle(model.providerNeedsKey ? .orange : .teal)
-                    Text(model.providerShortLabel)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.quaternary, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(model.isRunning)
-            .accessibilityIdentifier("chat-model-picker")
-
-            Spacer()
-
-            if let conversation = model.activeConversation, conversation.lastMessageSeq > 0 || !conversation.documentIDs.isEmpty {
-                let marked = model.isFollowUp(conversation.id)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
                 Button {
-                    _Concurrency.Task {
-                        if !(await model.setFollowUp(conversation.id, marked: !marked)) {
-                            model.lastError = "没有更改跟进状态，请再试一次。"
-                        }
-                    }
+                    showingModelPicker = true
                 } label: {
-                    Label(marked ? "跟进中" : "标记跟进", systemImage: marked ? "flag.fill" : "flag")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 36)
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(model.providerNeedsKey ? .orange : .teal)
+                        Text(model.providerShortLabel)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                 }
-                .accessibilityIdentifier("chat-follow-up")
+                .buttonStyle(.plain)
+                .disabled(model.isRunning)
+                .accessibilityIdentifier("chat-model-picker")
+
+                Spacer()
+
+                if let conversation = model.activeConversation, conversation.lastMessageSeq > 0 || !conversation.documentIDs.isEmpty {
+                    let marked = model.isFollowUp(conversation.id)
+                    Button {
+                        _Concurrency.Task {
+                            if !(await model.setFollowUp(conversation.id, marked: !marked)) {
+                                model.lastError = "没有更改跟进状态，请再试一次。"
+                            }
+                        }
+                    } label: {
+                        Label(marked ? "跟进中" : "标记跟进", systemImage: marked ? "flag.fill" : "flag")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(marked ? .orange : .secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                marked ? Color.orange.opacity(0.16) : Color(uiColor: .tertiarySystemFill),
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat-follow-up")
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 7)
+            Rectangle()
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 0.5)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
         .background(.background)
     }
 
@@ -222,17 +298,17 @@ struct ChatView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("今天有什么要交给我？").font(.title2.bold())
-            Text("可以先写下来、拍张照，或直接说，再决定要不要交给助手。")
+            Text("可以先写下来、拍张照，或直接说，再决定要不要交给\(identity.name)。")
                 .font(.subheadline).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 8) {
                 suggestion("整理工作", icon: "list.bullet.clipboard", draft: "帮我把下面这些事整理成待办：")
-                suggestion("请助手记住", icon: "checkmark.bubble", draft: "请记住：")
+                suggestion("请\(identity.name)记住", icon: "checkmark.bubble", draft: "请记住：")
                 suggestion("安排提醒", icon: "bell", draft: "请提醒我：")
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 14)
     }
 
-    private func suggestion(_ title: LocalizedStringKey, icon: String, draft: String) -> some View {
+    private func suggestion(_ title: String, icon: String, draft: String) -> some View {
         Button {
             model.draft = draft
             composerFocused = true
@@ -370,7 +446,7 @@ struct ChatView: View {
                     Button("去设置") { tab = .settings }.font(.footnote.weight(.semibold))
                 }.padding(.horizontal)
             }
-            HStack(spacing: 6) {
+            HStack(alignment: .bottom, spacing: 8) {
                 Menu {
                     if CameraPhotoPicker.isAvailable {
                         Button { showingCamera = true } label: { Label("拍照提问", systemImage: "camera") }
@@ -381,37 +457,74 @@ struct ChatView: View {
                     }
                     Button { showingImporter = true } label: { Label("导入文件", systemImage: "doc.badge.plus") }
                 } label: {
-                    Image(systemName: "plus.circle.fill").font(.title2).frame(width: 40, height: 40)
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 38, height: 38)
+                        .background(Color(uiColor: .secondarySystemFill), in: Circle())
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
                 }
+                .buttonStyle(.plain)
                 .disabled(model.isRunning || model.isImportingShare || !ready)
                 .accessibilityLabel("添加图片或文件")
 
-                TextField("说点什么", text: Binding(get: { model.draft }, set: { model.draft = $0 }), axis: .vertical)
-                    .textFieldStyle(.plain).lineLimit(1...5).focused($composerFocused)
-                    .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
-                    .accessibilityIdentifier("chat-composer")
+                HStack(alignment: .bottom, spacing: 4) {
+                    TextField("说点什么", text: Binding(get: { model.draft }, set: { model.draft = $0 }), axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .lineLimit(1...5)
+                        .focused($composerFocused)
+                        .padding(.leading, 14)
+                        .padding(.vertical, 9)
+                        .accessibilityIdentifier("chat-composer")
 
-                if turn == nil {
-                    Button {
-                        _Concurrency.Task { await toggleDictation() }
-                    } label: {
-                        Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic.circle")
-                            .font(.title2)
-                            .foregroundStyle(recorder.isRecording ? .red : .secondary)
-                            .frame(width: 36, height: 40)
+                    HStack(spacing: 4) {
+                        if turn == nil {
+                            Button {
+                                _Concurrency.Task { await toggleDictation() }
+                            } label: {
+                                Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(recorder.isRecording ? .red : .secondary)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.isRunning || model.isImportingShare || !ready)
+                            .accessibilityLabel(recorder.isRecording ? "结束语音输入" : "语音输入")
+                        }
+
+                        Button(action: send) {
+                            let isRunningTurn = turn != nil
+                            let isActive = isRunningTurn || !sendDisabled
+                            Image(systemName: isRunningTurn ? "stop.fill" : "arrow.up")
+                                .font(.system(size: isRunningTurn ? 11 : 14, weight: .bold))
+                                .foregroundStyle(isActive ? Color.white : Color.secondary.opacity(0.6))
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    isActive ? Color.teal : Color.primary.opacity(0.08),
+                                    in: Circle()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sendDisabled)
+                        .accessibilityLabel(turn != nil ? "停止回复" : "发送")
                     }
-                    .disabled(model.isRunning || model.isImportingShare || !ready)
-                    .accessibilityLabel(recorder.isRecording ? "结束语音输入" : "语音输入")
+                    .padding(.trailing, 4)
+                    .padding(.bottom, 4)
                 }
-
-                Button(action: send) {
-                    Image(systemName: turn != nil ? "stop.circle.fill" : "arrow.up.circle.fill")
-                        .font(.title2).frame(width: 40, height: 40)
-                }
-                .disabled(sendDisabled)
-                .accessibilityLabel(turn != nil ? "停止回复" : "发送")
-            }.padding(.horizontal, 8)
-        }.padding(.vertical, 6)
+                .background(
+                    Color(uiColor: .secondarySystemFill),
+                    in: RoundedRectangle(cornerRadius: 21, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 21, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+            }
+            .padding(.horizontal, 12)
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 8)
     }
 
     private var shouldShowCaptureBanner: Bool {
@@ -456,14 +569,15 @@ struct ChatView: View {
             }
         }.suffix(10)
         let joined = lines.joined(separator: "\n")
-        await model.markCaptureOffered(convID)
         if case .structured(let out) = await model.structureVoiceNote(joined) {
+            await model.markCaptureOffered(convID)
             var todoCount = 0
             for t in out.todos.prefix(3) where !t.title.isEmpty {
                 if await model.addTodo(Todo(title: t.title, dueAt: t.due, conversationID: convID, source: .chat)) != nil {
                     todoCount += 1
                 }
             }
+            var noteSaved = false
             if !out.notes.isEmpty {
                 let title = model.activeConversation?.title ?? "对话笔记"
                 if let saved = await model.addNote(Note(
@@ -471,11 +585,20 @@ struct ChatView: View {
                     openQuestions: out.questions, source: .chat, conversationID: convID
                 )) {
                     SpotlightIndexer.index(note: saved)
+                    noteSaved = true
                 }
             }
-            captureNotice = "已保存 \(todoCount) 条待办和 1 条笔记。"
+            if todoCount > 0 && noteSaved {
+                captureNotice = "已保存 \(todoCount) 条待办和 1 条笔记。"
+            } else if todoCount > 0 {
+                captureNotice = "已保存 \(todoCount) 条待办。"
+            } else if noteSaved {
+                captureNotice = "已保存 1 条笔记。"
+            } else {
+                captureNotice = "这次没有提炼出待办或笔记。"
+            }
         } else {
-            captureNotice = "这次没有提炼出待办或笔记。"
+            captureNotice = "暂时无法提炼，稍后可以重试。"
         }
     }
 
@@ -573,16 +696,43 @@ struct ChatView: View {
     }
 
     private func regenerateLast() {
+        guard !model.isRunning, turn == nil, ready, !model.isImportingShare, model.canChat, let viewModel else { return }
         guard let lastUser = model.transcript.reversed().first(where: {
             if case .user = $0.kind { return true }; return false
         }), case .user(let text) = lastUser.kind else { return }
-        model.draft = text
-        send()
+        let attachments = lastUser.attachments
+        composerFocused = false
+        isNearBottom = true
+        turn = _Concurrency.Task {
+            _ = await model.removeLastAssistantMessage()
+            await viewModel.send(text, attachments: attachments, skipUserPersist: true)
+            turn = nil
+        }
     }
 
     private func send() {
         if let turn { turn.cancel(); return }
-        if recorder.isRecording { _Concurrency.Task { _ = await recorder.stop() } }
+        if recorder.isRecording {
+            guard ready, !model.isImportingShare, model.canChat, let viewModel else { return }
+            composerFocused = false
+            isNearBottom = true
+            turn = _Concurrency.Task {
+                let finalSpoken = await recorder.stop()
+                if !finalSpoken.isEmpty {
+                    model.draft = dictationBaseDraft.isEmpty ? finalSpoken : dictationBaseDraft + " " + finalSpoken
+                }
+                dictationBaseDraft = ""
+                let text = model.draft
+                let attachments = model.pendingAttachments
+                let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+                guard hasContent else { turn = nil; return }
+                model.draft = ""
+                model.clearStagedAttachments(deleteFiles: false)
+                await viewModel.send(text, attachments: attachments)
+                turn = nil
+            }
+            return
+        }
         let text = model.draft
         let attachments = model.pendingAttachments
         let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
@@ -590,6 +740,7 @@ struct ChatView: View {
         model.draft = ""
         model.clearStagedAttachments(deleteFiles: false)
         composerFocused = false
+        isNearBottom = true
         turn = _Concurrency.Task {
             await viewModel.send(text, attachments: attachments)
             turn = nil
@@ -597,7 +748,10 @@ struct ChatView: View {
     }
 }
 
-private struct URLSheetItem: Identifiable { let id = UUID(); let url: URL }
+private struct URLSheetItem: Identifiable {
+    var id: String { url.absoluteString }
+    let url: URL
+}
 
 // MARK: - Transcript row
 
@@ -625,10 +779,16 @@ private struct TranscriptRow: View {
                     }
                 }
                 HStack {
-                    Spacer()
+                    Spacer(minLength: 48)
                     Text(text)
-                        .padding(10)
-                        .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                        .lineSpacing(2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.teal.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(.teal.opacity(0.22), lineWidth: 0.5)
+                        )
                         .contextMenu {
                             Button { UIPasteboard.general.string = text } label: { Label("复制", systemImage: "doc.on.doc") }
                             Button { onHandoffText(text) } label: { Label("交给 Mac 处理", systemImage: "desktopcomputer") }
@@ -637,7 +797,7 @@ private struct TranscriptRow: View {
             }
         case .assistant(let text, let reasoning):
             let resolvedSteps = Self.resolvedSteps(for: item, reasoning: reasoning)
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 if !resolvedSteps.isEmpty {
                     ProcessTimelineView(steps: resolvedSteps, isStreaming: isStreaming)
                 }
@@ -654,6 +814,13 @@ private struct TranscriptRow: View {
                             }
                             Button { onHandoffText(String(text.prefix(400))) } label: { Label("转发给 Mac", systemImage: "desktopcomputer") }
                         }
+                    if !isStreaming {
+                        AssistantActionBar(
+                            text: text,
+                            onRegenerate: onRegenerate,
+                            onHandoff: { onHandoffText(String(text.prefix(400))) }
+                        )
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -718,6 +885,68 @@ private struct TranscriptRow: View {
         }
         out.append(contentsOf: item.toolTraces.map { .tool($0) })
         return out
+    }
+}
+
+private struct AssistantActionBar: View {
+    let text: String
+    let onRegenerate: (() -> Void)?
+    let onHandoff: () -> Void
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                UIPasteboard.general.string = text
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                copied = true
+                _Concurrency.Task {
+                    try? await _Concurrency.Task.sleep(for: .seconds(1.5))
+                    copied = false
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 13))
+                    if copied {
+                        Text("已复制")
+                            .font(.caption2.weight(.medium))
+                    }
+                }
+                .foregroundStyle(copied ? .teal : .secondary)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("复制全文")
+
+            if let onRegenerate {
+                Button(action: onRegenerate) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重新生成")
+            }
+
+            Button(action: onHandoff) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("转发给 Mac")
+
+            Spacer()
+        }
+        .padding(.top, -2)
+        .animation(.easeInOut(duration: 0.15), value: copied)
     }
 }
 
@@ -1018,14 +1247,24 @@ private struct ToolStepCard: View {
     }
 }
 
+@MainActor
+private enum AttachmentThumbnailCache {
+    static let shared: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 64
+        return c
+    }()
+}
+
 private struct AttachmentThumbnail: View {
     let url: URL?
     let size: CGFloat
+    @State private var image: UIImage?
 
     var body: some View {
         Group {
-            if let url, let img = UIImage(contentsOfFile: url.path) {
-                Image(uiImage: img)
+            if let image {
+                Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
             } else {
@@ -1041,6 +1280,22 @@ private struct AttachmentThumbnail: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Color.primary.opacity(0.1), lineWidth: 1)
         )
+        .task(id: url) {
+            guard let url else { image = nil; return }
+            let key = url.path as NSString
+            if let cached = AttachmentThumbnailCache.shared.object(forKey: key) {
+                image = cached
+                return
+            }
+            let path = url.path
+            let decoded: UIImage? = await _Concurrency.Task.detached(priority: .utility) {
+                UIImage(contentsOfFile: path)
+            }.value
+            if let decoded {
+                AttachmentThumbnailCache.shared.setObject(decoded, forKey: key)
+            }
+            image = decoded
+        }
     }
 }
 
@@ -1123,7 +1378,7 @@ private struct QuickModelPickerSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                let instances = model.providers.all
+                let instances = model.allProviders
                 if instances.isEmpty {
                     ContentUnavailableView("未配置模型", systemImage: "sparkles", description: Text("前往设置连接 DeepSeek、智谱、OpenCode Go 或自定义网关。"))
                 }
@@ -1131,7 +1386,7 @@ private struct QuickModelPickerSheet: View {
                     Section(instance.displayName) {
                         let models = candidateModels(for: instance)
                         ForEach(models, id: \.self) { m in
-                            let selected = model.providers.defaultInstance?.id == instance.id && instance.defaultModel == m
+                            let selected = model.defaultProvider?.id == instance.id && instance.defaultModel == m
                             Button {
                                 _ = try? model.providers.setDefault(id: instance.id, model: m)
                                 dismiss()

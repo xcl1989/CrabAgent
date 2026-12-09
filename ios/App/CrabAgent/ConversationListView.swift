@@ -12,20 +12,70 @@ struct ConversationListView: View {
     @State private var renaming: Conversation?
     @State private var newName = ""
     @State private var showArchived = false
+    @State private var searchText = ""
+    @State private var followUpOnly = false
+
+    private var hasFollowUps: Bool {
+        model.activeConversations.contains { model.isFollowUp($0.id) }
+    }
+
+    private func matches(_ conversation: Conversation) -> Bool {
+        if followUpOnly && !model.isFollowUp(conversation.id) { return false }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return true }
+        return conversation.title.lowercased().contains(q)
+            || (conversation.summary?.lowercased().contains(q) ?? false)
+            || conversation.tags.contains(where: { $0.lowercased().contains(q) })
+    }
+
+    private var filteredActive: [Conversation] {
+        model.activeConversations.filter(matches)
+    }
+
+    private var filteredArchived: [Conversation] {
+        model.archivedConversations.filter(matches)
+    }
 
     var body: some View {
         NavigationStack {
         List {
-            Section {
-                ForEach(model.activeConversations) { conversation in
-                    row(conversation)
+            if hasFollowUps {
+                Section {
+                    HStack(spacing: 8) {
+                        filterChip("全部 \(model.activeConversations.count)", active: !followUpOnly) {
+                            followUpOnly = false
+                        }
+                        let followCount = model.activeConversations.filter { model.isFollowUp($0.id) }.count
+                        filterChip("跟进中 \(followCount)", active: followUpOnly) {
+                            followUpOnly.toggle()
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowBackground(Color.clear)
                 }
             }
-            if !model.archivedConversations.isEmpty {
-                Section {
-                    DisclosureGroup("已归档 (\(model.archivedConversations.count))", isExpanded: $showArchived) {
-                        ForEach(model.archivedConversations) { conversation in
+            if filteredActive.isEmpty && filteredArchived.isEmpty {
+                ContentUnavailableView.search(text: searchText.isEmpty ? "跟进中" : searchText)
+            } else {
+                if !filteredActive.isEmpty {
+                    Section {
+                        ForEach(filteredActive) { conversation in
                             row(conversation)
+                        }
+                    }
+                }
+                if !filteredArchived.isEmpty {
+                    Section {
+                        DisclosureGroup(
+                            "已归档 (\(filteredArchived.count))",
+                            isExpanded: Binding(
+                                get: { showArchived || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+                                set: { showArchived = $0 }
+                            )
+                        ) {
+                            ForEach(filteredArchived) { conversation in
+                                row(conversation)
+                            }
                         }
                     }
                 }
@@ -33,6 +83,7 @@ struct ConversationListView: View {
         }
         .navigationTitle("对话")
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "搜索对话标题、摘要或标签")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button("完成") { dismiss() }
@@ -53,6 +104,20 @@ struct ConversationListView: View {
             }
         }
         }
+    }
+
+    private func filterChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { action() }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(active ? .white : .secondary)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(active ? Color.teal : Color(uiColor: .tertiarySystemFill), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func row(_ conversation: Conversation) -> some View {
@@ -79,7 +144,7 @@ struct ConversationListView: View {
                     }
                 }
                 Spacer()
-                if conversation.followUp == true {
+                if model.isFollowUp(conversation.id) {
                     Image(systemName: "flag.fill").font(.caption).foregroundStyle(.orange)
                 }
                 if isActive {

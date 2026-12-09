@@ -191,3 +191,32 @@ struct VoiceNoteControlWidget: ControlWidget {
         .description("从控制中心、锁屏或操作按钮一键开始语音速记。")
     }
 }
+
+@available(iOS 18.0, *)
+struct LaunchAssistantIntent: AppIntent {
+    static let title: LocalizedStringResource = "打开助理"
+    static let openAppWhenRun = true
+
+    func perform() async throws -> some IntentResult & OpensIntent {
+        return .result(opensIntent: OpenURLIntent(URL(string: "crabagent://assistant")!))
+    }
+}
+
+@available(iOS 18.0, *)
+struct AssistantControlWidget: ControlWidget {
+    private static func assistantName() -> String {
+        let defaults = UserDefaults(suiteName: "group.com.crabagent.ios")
+        let n = defaults?.string(forKey: "assistantName")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return n.isEmpty ? "助理" : n
+    }
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "com.crabagent.ios.control.assistant") {
+            ControlWidgetButton(action: LaunchAssistantIntent()) {
+                Label(Self.assistantName(), systemImage: "sparkles")
+            }
+        }
+        .displayName("找助理")
+        .description("从控制中心、锁屏或操作按钮一键打开助理开始对话。")
+    }
+}

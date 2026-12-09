@@ -54,6 +54,9 @@ targets:
       properties:
         CFBundleDisplayName: CrabAgent
         CFBundleName: CrabAgent
+        INAlternativeAppNames:
+          - INAlternativeAppName: 小蟹
+          - INAlternativeAppName: 蟹助理
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true

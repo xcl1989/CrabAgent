@@ -22,7 +22,7 @@ struct VoiceNoteSheet: View {
     @State private var phase: Phase = .recording
     @State private var output: VoiceNoteStructure.Output?
     @State private var error: String?
-    @State private var saveNotice: String?
+    @State private var saving = false
     /// Working copies the user edits in the review card.
     @State private var draftTodos: [VoiceNoteStructure.Todo] = []
     @State private var draftQuestions: [String] = []
@@ -50,7 +50,7 @@ struct VoiceNoteSheet: View {
                 if phase == .review {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") { _Concurrency.Task { await save() } }
-                            .disabled(!draftTodos.contains { $0.keep } && draftNotes.isEmpty)
+                            .disabled(saving || (!draftTodos.contains { $0.keep } && draftNotes.isEmpty))
                             .accessibilityIdentifier("voice-save")
                     }
                 }
@@ -189,12 +189,14 @@ struct VoiceNoteSheet: View {
     }
 
     private func save() async {
-        var saved = 0
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
         for todo in draftTodos where todo.keep && !todo.title.trimmingCharacters(in: .whitespaces).isEmpty {
-            if await model.addTodo(Todo(
+            _ = await model.addTodo(Todo(
                 title: todo.title, notes: todo.person.map { "相关人：\($0)" } ?? "",
-                dueAt: todo.due, conversationID: model.activeConversationID, source: .voice
-            )) != nil { saved += 1 }
+                dueAt: todo.due, conversationID: nil, source: .voice
+            ))
         }
         if !draftNotes.isEmpty {
             let title = "语音速记 " + Date.now.formatted(Date.FormatStyle(date: .numeric, time: .shortened).locale(Locale(identifier: "zh_CN")))
@@ -204,13 +206,12 @@ struct VoiceNoteSheet: View {
                 people: people,
                 openQuestions: draftQuestions,
                 source: .voice,
-                conversationID: model.activeConversationID
+                conversationID: nil
             )
             if let savedNote = await model.addNote(note) {
                 SpotlightIndexer.index(note: savedNote)
             }
         }
-        saveNotice = saved > 0 ? "已保存 \(saved) 条待办" : "已保存笔记"
         dismiss()
     }
 }

@@ -88,6 +88,53 @@ public struct SkillStore: Sendable {
         skillDirectory(for: name).appendingPathComponent("SKILL.md")
     }
 
+    private var disabledStateURL: URL {
+        skillsDirectory.appendingPathComponent(".disabled.json")
+    }
+
+    /// Names of skills currently disabled on this device. Stored alongside the
+    /// skill folders as a hidden file so desktop re-syncs never clobber user
+    /// enable/disable preferences.
+    public func disabledSkillNames() -> Set<String> {
+        guard let data = try? Data(contentsOf: disabledStateURL),
+              let names = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(names.filter { Self.isValidName($0) })
+    }
+
+    public func isEnabled(name: String) -> Bool {
+        !disabledSkillNames().contains(name)
+    }
+
+    public func setEnabled(_ enabled: Bool, name: String) throws {
+        guard Self.isValidName(name) else { throw Failure.invalidName(name) }
+        var disabled = disabledSkillNames()
+        if enabled {
+            disabled.remove(name)
+        } else {
+            disabled.insert(name)
+        }
+        try persistDisabledNames(disabled)
+    }
+
+    private func persistDisabledNames(_ names: Set<String>) throws {
+        let fm = FileManager.default
+        if names.isEmpty {
+            if fm.fileExists(atPath: disabledStateURL.path) {
+                try? fm.removeItem(at: disabledStateURL)
+            }
+            return
+        }
+        do {
+            try fm.createDirectory(at: skillsDirectory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(Array(names).sorted())
+            try data.write(to: disabledStateURL, options: Self.writeOptions)
+        } catch {
+            throw Failure.writeFailed(error.localizedDescription)
+        }
+    }
+
     /// Matches desktop `_SKILL_NAME_RE = r"^[a-z0-9]+(-[a-z0-9]+)*$"`.
     public static func isValidName(_ raw: String) -> Bool {
         guard !raw.isEmpty, raw.count <= maxNameLength else { return false }
@@ -258,6 +305,13 @@ public struct SkillStore: Sendable {
         return results.sorted { $0.name < $1.name }
     }
 
+    /// Lists only currently enabled skills, sorted alphabetically by name.
+    public func listEnabled() -> [Skill] {
+        let disabled = disabledSkillNames()
+        guard !disabled.isEmpty else { return listAll() }
+        return listAll().filter { !disabled.contains($0.name) }
+    }
+
     public func load(name: String) -> Skill? {
         guard Self.isValidName(name) else { return nil }
         let mdURL = fileURL(for: name)
@@ -321,6 +375,10 @@ public struct SkillStore: Sendable {
         let dir = skillDirectory(for: name)
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
+        }
+        var disabled = disabledSkillNames()
+        if disabled.remove(name) != nil {
+            try? persistDisabledNames(disabled)
         }
     }
 

@@ -1,3 +1,4 @@
+import ContextLayer
 import Foundation
 import ProviderKit
 import WorkStore
@@ -13,7 +14,7 @@ import WorkStore
 ///    older messages beyond `keepRecentMessages` are compressed into a rolling
 ///    `<earlier-conversation-summary>` (or safely trimmed if offline/failing).
 public enum ContextBudget: Sendable {
-    public static let defaultContextLimit = 1_000_000
+    public static let defaultContextLimit = 600_000
     public static let compressionRatio = 0.75
     public static let keepRecentMessages = 6
     public static let maxImageUserTurns = 2
@@ -67,12 +68,15 @@ public enum ContextBudget: Sendable {
 
     /// Build `RunCoordinator.Message` history from stored transcript with
     /// 2-turn multimodal image decay and context-window protection.
+    /// Set `forceCompact = true` when reactively retrying after a provider
+    /// returns `contextLength` (e.g. smaller-window models under the default budget).
     public static func prepare(
         storedMessages: [ConversationMessage],
         existingSummary: String?,
         compressedUpToSeq: UInt64,
         systemPrompt: String,
         contextLimit: Int = defaultContextLimit,
+        forceCompact: Bool = false,
         imageLoader: @Sendable (MessageAttachment) -> String?,
         transport: (any TextCompletionTransport)?
     ) async -> PreparedHistory {
@@ -91,7 +95,7 @@ public enum ContextBudget: Sendable {
         func buildMessage(_ m: ConversationMessage) -> RunCoordinator.Message {
             switch m.role {
             case .user:
-                let clean = m.content
+                let clean = ContextRenderer.stripContextBlock(m.content)
                 if m.attachments.isEmpty {
                     return .user(clean)
                 }
@@ -135,12 +139,14 @@ public enum ContextBudget: Sendable {
 
         let threshold = Int(Double(max(4096, contextLimit)) * compressionRatio)
         var estimated = estimateTokens(systemPrompt: systemPrompt, messages: built)
-        guard estimated > threshold, activeRows.count > keepRecentMessages else {
+        let recentWindow = forceCompact ? min(keepRecentMessages, max(2, activeRows.count / 2)) : keepRecentMessages
+        let needsCompression = forceCompact ? (activeRows.count > 2) : (estimated > threshold && activeRows.count > recentWindow)
+        guard needsCompression else {
             return PreparedHistory(messages: built, updatedSummary: nil, trimmedCount: 0, estimatedTokens: estimated)
         }
 
         // Split older rows from recent window to compress.
-        let splitIndex = max(1, activeRows.count - keepRecentMessages)
+        let splitIndex = max(1, activeRows.count - recentWindow)
         let olderRows = Array(activeRows[..<splitIndex])
         let recentRows = Array(activeRows[splitIndex...])
         let newCutoffSeq = olderRows.last?.seq ?? cursor

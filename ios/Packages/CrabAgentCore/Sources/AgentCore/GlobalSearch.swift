@@ -17,12 +17,14 @@ import WorkStore
 /// mention it.
 public struct GlobalSearch: Sendable {
     public enum Kind: String, Sendable, CaseIterable, Identifiable {
-        case conversation, note, document, artifact, memory
+        case conversation, todo, note, skill, document, artifact, memory
         public var id: String { rawValue }
         public var title: String {
             switch self {
             case .conversation: "对话"
+            case .todo: "待办"
             case .note: "笔记"
+            case .skill: "技能"
             case .document: "文件"
             case .artifact: "成果"
             case .memory: "记忆"
@@ -50,7 +52,13 @@ public struct GlobalSearch: Sendable {
     public init() {}
 
     /// Query is split on whitespace; each piece must hit. Empty → [].
-    public func search(_ query: String, in state: WorkState, memories: [Memory], limit: Int = 30) -> [Hit] {
+    public func search(
+        _ query: String,
+        in state: WorkState,
+        memories: [Memory],
+        skills: [Skill] = [],
+        limit: Int = 30
+    ) -> [Hit] {
         let needle = Self.normalize(query)
         guard !needle.isEmpty else { return [] }
         let pieces = query.split(whereSeparator: { $0.isWhitespace }).map { Self.normalize(String($0)) }.filter { !$0.isEmpty }
@@ -73,6 +81,24 @@ public struct GlobalSearch: Sendable {
             hits.append(Hit(
                 id: note.id, kind: .note, conversationID: note.conversationID,
                 title: note.title, snippet: Self.firstLine(note.body), date: note.updatedAt, tags: note.tags
+            ))
+        }
+        for todo in state.todos.values {
+            let haystack = Self.normalize([todo.title, todo.notes].joined(separator: "\n"))
+            guard terms.allSatisfy({ haystack.contains($0) }) else { continue }
+            let trimmedNotes = todo.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = trimmedNotes.isEmpty ? (todo.done ? "已完成" : "待办") : Self.firstLine(trimmedNotes)
+            hits.append(Hit(
+                id: todo.id, kind: .todo, conversationID: todo.conversationID,
+                title: todo.title, snippet: snippet, date: todo.dueAt ?? todo.createdAt
+            ))
+        }
+        for skill in skills {
+            let haystack = Self.normalize([skill.name, skill.description, skill.content].joined(separator: "\n"))
+            guard terms.allSatisfy({ haystack.contains($0) }) else { continue }
+            hits.append(Hit(
+                id: skill.name, kind: .skill, conversationID: nil,
+                title: skill.name, snippet: skill.description, date: skill.updatedAt
             ))
         }
         for document in state.importedDocuments.values {
