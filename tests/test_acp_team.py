@@ -377,3 +377,84 @@ def test_preset_launch_uses_code_owned_argv_even_with_stale_stored_args():
     # The fingerprint the gate trusts is computed over the same code-owned argv.
     _, identity = setup.launch_identity("antigravity", cfg)
     assert setup.availability(True, f"ready:{identity}", identity) == "ready"
+
+
+_VERIFICATION_URL = (
+    "https://accounts.google.com/v3/signin/continue?plt=test-challenge"
+    "&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini"
+)
+
+
+def test_only_official_account_verification_links_are_accepted():
+    from crabagent.core.acp.manager import _account_verification
+
+    heading = "Please verify your account in your browser to continue:\n"
+    assert _account_verification("unrelated error") == (False, None)
+    assert _account_verification(heading + _VERIFICATION_URL + "\n") == (True, _VERIFICATION_URL)
+    for link in (
+        _VERIFICATION_URL.replace("accounts.google.com", "accounts.google.com.example.test"),
+        _VERIFICATION_URL.replace("accounts.google.com", "accounts.google.com@example.test"),
+        _VERIFICATION_URL.replace("developers.google.com", "example.test"),
+        _VERIFICATION_URL + "&continue=https://example.test",
+    ):
+        assert _account_verification(heading + link) == (True, None)
+
+
+async def test_verification_link_is_one_check_only_and_recheck_confirms_recovery(tmp_path, monkeypatch):
+    from crabagent.core.acp import manager
+
+    monkeypatch.setattr(setup, "find_executable", lambda _: sys.executable)
+
+    async def handshake(_argv):
+        return "ready"
+
+    monkeypatch.setattr(setup, "check_connection", handshake)
+    outcomes = iter([(None, True), (None, False), ({"windows": []}, False)])
+
+    async def account_status(command, *, refresh, include_verification_url):
+        assert command == str(Path(sys.executable).resolve()) and refresh and include_verification_url
+        usage, required = next(outcomes)
+        return usage, required, _VERIFICATION_URL if required else None
+
+    monkeypatch.setattr(manager, "query_account_status", account_status)
+    url = "/agents/antigravity/acp/check"
+    async with _client(tmp_path, monkeypatch, _preset()) as c:
+        first = await c.post(url, json={})
+        assert first.status_code == 200
+        assert first.headers["Cache-Control"] == "no-store"
+        assert first.json()["availability"] == "verification_required"
+        assert first.json()["verification_url"] == _VERIFICATION_URL
+        listing = await c.get("/agents")
+        assert listing.json()[0]["availability"] == "verification_required"
+        assert "verification_url" not in listing.json()[0]
+
+        transient = (await c.post(url, json={})).json()
+        assert transient["availability"] == "verification_required"
+        assert transient["account_check"] == "unavailable"
+        assert transient["verification_url"] is None
+
+        recovered = (await c.post(url, json={})).json()
+        assert recovered["availability"] == "ready"
+        assert recovered["account_check"] == "verified"
+        assert recovered["verification_url"] is None
+
+
+async def test_shared_account_challenge_not_returned_to_non_admin(tmp_path, monkeypatch):
+    from crabagent.core.acp import manager
+
+    monkeypatch.setattr(setup, "find_executable", lambda _: sys.executable)
+
+    async def handshake(_argv):
+        return "auth_required"
+
+    async def account_status(command, *, refresh, include_verification_url):
+        assert not include_verification_url
+        return None, True, None
+
+    monkeypatch.setattr(setup, "check_connection", handshake)
+    monkeypatch.setattr(manager, "query_account_status", account_status)
+    async with _client(tmp_path, monkeypatch, _preset(), user=db.User(id=2, role="user")) as c:
+        result = await c.post("/agents/antigravity/acp/check", json={})
+        assert result.status_code == 200
+        assert result.json()["availability"] == "verification_required"
+        assert result.json()["verification_url"] is None

@@ -1143,9 +1143,9 @@ Use ordinary Markdown when a visualization is not helpful.
             agent_query: str | list[dict] = content_blocks if req.images or local_images else req.message
             if acp_agent_def is not None:
                 # External agent (runtime="acp") owns the whole turn: its own loop, tools
-                # and context. We only transport the prompt, render the stream and gate
-                # permissions. Images are not forwarded (promptCapabilities.image is
-                # advertised but our bridge does not encode them yet).
+                # and context. We transport the prompt (including native ACP image blocks
+                # when supported, falling back to saved file paths), render the stream
+                # and gate permissions.
                 from crabagent.core.acp.conversation import ACPConversationError, run_acp_turn
 
                 acp_options: dict = {}
@@ -1153,8 +1153,19 @@ Use ordinary Markdown when a visualization is not helpful.
                     acp_options["model"] = req.model
                 if req.reasoning_effort:
                     acp_options["thinking_level"] = req.reasoning_effort
+                acp_images = (
+                    [b for b in content_blocks if isinstance(b, dict) and b.get("type") == "image_url"]
+                    if (req.images or local_images)
+                    else None
+                )
                 try:
-                    await run_acp_turn(context, acp_agent_def, req.message, options=acp_options or None)
+                    await run_acp_turn(
+                        context,
+                        acp_agent_def,
+                        req.message,
+                        options=acp_options or None,
+                        images=acp_images or None,
+                    )
                 except ACPConversationError as exc:
                     await context.event_bus.emit(
                         AgentEvent(

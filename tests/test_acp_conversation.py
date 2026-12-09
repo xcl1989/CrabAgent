@@ -675,3 +675,101 @@ async def test_multi_step_turn_uses_context_occupancy_and_counts_internal_steps(
     assert rec["reasoning_tokens"] == 5_620
     # No empty-record ITERATION_END spam on usage_update
     assert "iteration_end" not in ctx.event_bus.types()
+
+
+async def test_attached_images_forwarded_as_acp_image_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """When the agent advertises ``promptCapabilities.image``, attached images are sent as
+    native ACP ``{"type": "image", "mimeType", "data"}`` blocks alongside the text prompt."""
+    import base64
+
+    disk_img = tmp_path / "shot.jpg"
+    disk_img.write_bytes(b"\xff\xd8\xff\xe0test")
+    disk_b64 = base64.b64encode(b"\xff\xd8\xff\xe0test").decode("ascii")
+    inline_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "看到了"}]))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    monkeypatch.setenv("FAKE_ACP_IMAGE_CAP", "1")
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    ctx = _Ctx(tmp_path)
+    out = await run_acp_turn(
+        ctx,
+        _agent_def(),
+        "看看这两张图",
+        images=[
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{inline_b64}"},
+                "file_path": "/tmp/a.png",
+                "mime": "image/png",
+            },
+            {
+                "type": "image_url",
+                "file_path": str(disk_img),
+            },
+        ],
+    )
+    assert out == "看到了"
+    sent = [json.loads(line) for line in open(tmp_path / "log", encoding="utf-8") if line.strip()]
+    prompt = [m for m in sent if m.get("method") == "session/prompt"][0]["params"]["prompt"]
+    assert prompt == [
+        {"type": "text", "text": "看看这两张图"},
+        {"type": "image", "mimeType": "image/png", "data": inline_b64},
+        {"type": "image", "mimeType": "image/jpeg", "data": disk_b64},
+    ]
+
+
+async def test_attached_images_fall_back_to_file_paths_when_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Agents without ``promptCapabilities.image`` receive saved local paths in the text
+    prompt so they can inspect the image via file tools instead of losing the attachment."""
+    monkeypatch.setenv("FAKE_ACP_SCRIPT", json.dumps([{"notify": "agent_message_chunk", "text": "ok"}]))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "log"))
+    monkeypatch.setenv("FAKE_ACP_IMAGE_CAP", "0")
+    from crabagent.core.acp.conversation import run_acp_turn
+
+    ctx = _Ctx(tmp_path)
+    await run_acp_turn(
+        ctx,
+        _agent_def(),
+        "这个关闭好像有问题",
+        images=[
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"},
+                "file_path": "/tmp/crabagent_images/shot.jpeg",
+                "mime": "image/jpeg",
+            }
+        ],
+    )
+    sent = [json.loads(line) for line in open(tmp_path / "log", encoding="utf-8") if line.strip()]
+    prompt = [m for m in sent if m.get("method") == "session/prompt"][0]["params"]["prompt"]
+    assert len(prompt) == 1
+    assert prompt[0]["type"] == "text"
+    assert "这个关闭好像有问题" in prompt[0]["text"]
+    assert "/tmp/crabagent_images/shot.jpeg" in prompt[0]["text"]
+
+
+def test_transcript_replay_preserves_prior_image_paths():
+    """When a prior turn cannot be resumed, replayed multimodal user messages keep their
+    saved image paths so the fresh ACP session still knows where to find earlier screenshots."""
+    from crabagent.core.acp.conversation import _build_conversation_prompt
+
+    class _FakeCtx:
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "看下这个弹窗"},
+                    {"type": "image_url", "file_path": "/tmp/crabagent_images/abc.jpeg"},
+                ],
+            },
+            {"role": "assistant", "content": "好的"},
+        ]
+
+    replayed = _build_conversation_prompt(_FakeCtx(), resumed=False, query="继续")
+    assert "看下这个弹窗" in replayed
+    assert "[图片: /tmp/crabagent_images/abc.jpeg]" in replayed
+    assert "## Now\n继续" in replayed

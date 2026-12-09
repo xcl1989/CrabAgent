@@ -71,7 +71,7 @@ struct RootView: View {
                 onOpenNotes: { personalPath = [.notes(nil)] }
             )
         }
-        .sheet(isPresented: $showBriefing) {
+        .sheet(isPresented: $showBriefing, onDismiss: { briefings.close() }) {
             BriefingCard(
                 onOpenConversation: { id in showBriefing = false; continueChat(id) },
                 onCreateReminder: { draft in

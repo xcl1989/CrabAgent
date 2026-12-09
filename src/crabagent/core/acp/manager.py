@@ -13,10 +13,12 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from crabagent.core.acp.artifacts import clean_tool_title
 from crabagent.core.acp.client import ACPAuthRequired, ACPClient, ACPError
@@ -770,7 +772,7 @@ async def list_available_models(command: str = DEFAULT_COMMAND) -> dict[str, Any
 
 # ── Account quota ──────────────────────────────────────────────────────────────
 
-_USAGE_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
+_USAGE_CACHE: dict[str, dict[str, Any]] = {}
 USAGE_CACHE_TTL = 60.0
 
 
@@ -811,35 +813,76 @@ def parse_usage_output(text: str) -> list[dict[str, Any]]:
     return windows
 
 
-async def query_account_usage(command: str = DEFAULT_COMMAND) -> dict[str, Any] | None:
-    """Remaining quota for the signed-in account, via the official ``<command> usage``.
+def _account_verification(stderr: str) -> tuple[bool, str | None]:
+    """Trust only the verification URL printed by the official CLI, not arbitrary stderr links."""
+    heading = "Please verify your account in your browser to continue:"
+    if heading not in stderr and "Verify your account to continue." not in stderr:
+        return False, None
+    match = re.search(rf"(?m)^{re.escape(heading)}[ \t]*\r?\n[ \t]*(https://[^\s]+)[ \t]*\r?$", stderr)
+    if match is None:
+        return True, None
+    url = match[1]
+    if not url.isascii() or "\\" in url or len(url) > 8192:
+        return True, None
+    try:
+        link = urlsplit(url)
+        if (link.scheme, link.netloc, link.path, link.fragment) != (
+            "https",
+            "accounts.google.com",
+            "/v3/signin/continue",
+            "",
+        ):
+            return True, None
+        params = parse_qs(link.query, keep_blank_values=True)
+        destinations = params.get("continue", [])
+        if destinations != ["https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"]:
+            return True, None
+    except ValueError:
+        return True, None
+    return True, url
 
-    Same compliance shape as ``agy models``: the official CLI reads the account
-    itself, we only parse its stdout — no Google endpoint is called by CrabAgent.
-    Cached for ``USAGE_CACHE_TTL``; ``None`` when the binary is missing or fails.
-    """
-    import time as _time
 
-    now = _time.time()
-    if _USAGE_CACHE["value"] is not None and now - _USAGE_CACHE["at"] < USAGE_CACHE_TTL:
-        return _USAGE_CACHE["value"]
+async def query_account_status(
+    command: str = DEFAULT_COMMAND, *, refresh: bool = False, include_verification_url: bool = False
+) -> tuple[dict[str, Any] | None, bool, str | None]:
+    """Read quota or a verification challenge using the official CLI; never persist the URL."""
     exe = find_executable(command)
     if exe is None:
-        return None
+        return None, False, None
+    cache_key = os.path.realpath(exe)
+    cached = _USAGE_CACHE.get(cache_key)
+    if not refresh and cached is not None and time.time() - cached["fetched_at"] < USAGE_CACHE_TTL:
+        return cached, False, None
     try:
         proc = await asyncio.create_subprocess_exec(
             exe,
             "usage",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-    except Exception:
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=20)
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+    except (OSError, TimeoutError):
         logger.debug("ACP: %s usage failed", command, exc_info=True)
-        return None
+        return None, False, None
     if proc.returncode != 0:
-        return None
-    value = {"windows": parse_usage_output(out.decode("utf-8", errors="replace")), "fetched_at": now}
-    _USAGE_CACHE.update(at=now, value=value)
-    return value
+        _USAGE_CACHE.pop(cache_key, None)
+        required, url = _account_verification(err.decode("utf-8", errors="replace"))
+        return None, required, url if include_verification_url else None
+    value = {"windows": parse_usage_output(out.decode("utf-8", errors="replace")), "fetched_at": time.time()}
+    _USAGE_CACHE[cache_key] = value
+    return value, False, None
+
+
+async def query_account_usage(command: str = DEFAULT_COMMAND) -> dict[str, Any] | None:
+    """Remaining quota for the CLI's signed-in account, without verification details."""
+    usage, _, _ = await query_account_status(command)
+    return usage

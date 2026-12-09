@@ -15,8 +15,10 @@ boundary is unchanged — unmodified ``agy acp`` over stdio, zero OAuth.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import mimetypes
 import os
 import time
 from typing import Any
@@ -45,7 +47,14 @@ class ACPConversationError(Exception):
         self.retryable = retryable
 
 
-async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, options: dict[str, Any] | None = None) -> str:
+async def run_acp_turn(
+    context,
+    agent_def: dict[str, Any],
+    query: str,
+    *,
+    options: dict[str, Any] | None = None,
+    images: list[dict[str, Any] | str] | None = None,
+) -> str:
     """Run one full conversation turn through the external ACP agent.
 
     Emits main-agent events on ``context.event_bus`` and returns the final assistant
@@ -325,12 +334,17 @@ async def run_acp_turn(context, agent_def: dict[str, Any], query: str, *, option
             if active_model:
                 context.metadata["resolved_model"] = active_model
             prompt_text = _build_conversation_prompt(context, resumed, query)
+            prompt_blocks = _build_prompt_blocks(
+                prompt_text,
+                images,
+                supports_image=_supports_image_prompt(client.initialize_result),
+            )
             in_prompt = True
             result = await client.request(
                 "session/prompt",
                 {
                     "sessionId": context.metadata.get("_acp_session_id"),
-                    "prompt": [{"type": "text", "text": prompt_text}],
+                    "prompt": prompt_blocks,
                 },
             )
             if isinstance(result, dict):
@@ -502,6 +516,100 @@ async def _resume_or_new(
     return False, active_model
 
 
+_MAX_INLINE_IMAGE_BYTES = 15 * 1024 * 1024
+_MAX_INLINE_IMAGE_B64_LEN = (_MAX_INLINE_IMAGE_BYTES * 4) // 3 + 4
+
+
+def _supports_image_prompt(initialize_result: dict[str, Any] | None) -> bool:
+    """Return True when the ACP agent advertises ``promptCapabilities.image``."""
+    caps = (initialize_result or {}).get("agentCapabilities")
+    if not isinstance(caps, dict):
+        return False
+    prompt_caps = caps.get("promptCapabilities")
+    return isinstance(prompt_caps, dict) and bool(prompt_caps.get("image"))
+
+
+def _decode_data_url(url: str) -> tuple[str | None, str | None]:
+    """Parse ``data:<mime>;base64,<payload>`` into ``(mime_type, b64_data)``."""
+    if not url.startswith("data:") or "," not in url:
+        return None, None
+    header, b64 = url.split(",", 1)
+    if ";base64" not in header.lower():
+        return None, None
+    mime = header[5:].split(";", 1)[0].strip() or None
+    b64 = b64.strip()
+    return mime, b64 or None
+
+
+def _parse_image_item(item: dict[str, Any] | str) -> tuple[str | None, str | None, str | None]:
+    """Normalize a CrabAgent image block / data URL / ACP image dict into ``(mime, b64, file_path)``."""
+    if isinstance(item, str):
+        mime, b64 = _decode_data_url(item)
+        return mime, b64, None
+    if not isinstance(item, dict):
+        return None, None, None
+
+    file_path = item.get("file_path") if isinstance(item.get("file_path"), str) else None
+    mime = (
+        item.get("mimeType")
+        or item.get("mime")
+        or (mimetypes.guess_type(file_path)[0] if file_path else None)
+    )
+    b64: str | None = None
+
+    if isinstance(item.get("data"), str) and item["data"].strip():
+        b64 = item["data"].strip()
+    else:
+        img_url = item.get("image_url")
+        url = img_url.get("url") if isinstance(img_url, dict) else (img_url if isinstance(img_url, str) else None)
+        if isinstance(url, str):
+            url_mime, b64 = _decode_data_url(url)
+            mime = mime or url_mime
+
+    if not b64 and file_path and os.path.isfile(file_path):
+        try:
+            if os.path.getsize(file_path) <= _MAX_INLINE_IMAGE_BYTES:
+                with open(file_path, "rb") as fh:
+                    b64 = base64.b64encode(fh.read()).decode("ascii")
+        except OSError:
+            pass
+
+    return (str(mime) if mime else None), b64, file_path
+
+
+def _build_prompt_blocks(
+    prompt_text: str,
+    images: list[dict[str, Any] | str] | None,
+    *,
+    supports_image: bool,
+) -> list[dict[str, Any]]:
+    """Build the ACP ``session/prompt`` content block list.
+
+    When the agent advertises ``promptCapabilities.image`` and an image fits within
+    the inline size cap, send a native ACP ``{"type": "image", "mimeType", "data"}``
+    block so the model sees it on the first turn. Otherwise fall back to listing the
+    saved local ``file_path`` in the text prompt so the agent can inspect it via file
+    tools instead of silently losing the attachment.
+    """
+    image_blocks: list[dict[str, Any]] = []
+    fallback_paths: list[str] = []
+
+    for item in images or []:
+        mime, b64, file_path = _parse_image_item(item)
+        if supports_image and mime and b64 and len(b64) <= _MAX_INLINE_IMAGE_B64_LEN:
+            image_blocks.append({"type": "image", "mimeType": mime, "data": b64})
+        elif file_path:
+            fallback_paths.append(file_path)
+
+    text = prompt_text
+    if fallback_paths:
+        note = "\n".join(f"- {p}" for p in fallback_paths)
+        suffix = f"[用户附带图片，请直接读取以下本地文件查看]\n{note}"
+        text = f"{text}\n\n{suffix}" if text else suffix
+
+    return [{"type": "text", "text": text}, *image_blocks]
+
+
 def _build_conversation_prompt(context, resumed: bool, query: str) -> str:
     """The user's message; on a *fresh* agent session we prepend a compact transcript of
     prior turns so the agent still has the thread's context (a resumed session already does)."""
@@ -513,7 +621,15 @@ def _build_conversation_prompt(context, resumed: bool, query: str) -> str:
         role = m.get("role")
         content = m.get("content")
         if isinstance(content, list):
-            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+            parts: list[str] = []
+            for c in content:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("text"):
+                    parts.append(str(c["text"]))
+                elif c.get("type") == "image_url" and c.get("file_path"):
+                    parts.append(f"[图片: {c['file_path']}]")
+            content = " ".join(parts)
         content = (content or "").strip()
         if not content:
             continue

@@ -117,10 +117,10 @@ const PERM_COLORS_ACTIVE: Record<Permission, string> = {
 };
 const DEFAULT_KEY = "__default__";
 
-export default function AgentsPage() {
+export default function AgentsPage({ initialAgent }: { initialAgent?: string } = {}) {
   const { t: tr } = useTranslation();
   const [agents, setAgents] = useState<AgentProfile[]>([]);
-  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [selectedName, setSelectedName] = useState<string | null>(initialAgent ?? null);
   const [editing, setEditing] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [createName, setCreateName] = useState("");
@@ -328,15 +328,31 @@ export default function AgentsPage() {
   // ── External agents: explicit connection check ──────────────────────────
   const [checking, setChecking] = useState<string | null>(null);
   const [checkError, setCheckError] = useState("");
+  const [accountCheck, setAccountCheck] = useState<{
+    name: string;
+    identity: string | null;
+    verificationUrl: string | null;
+    unavailable: boolean;
+  } | null>(null);
+  const selectedAccountCheck = accountCheck && selected?.name === accountCheck.name &&
+    selected.launch?.identity === accountCheck.identity ? accountCheck : null;
 
   const handleCheck = async (a: AgentProfile) => {
     setChecking(a.name);
     setCheckError("");
+    setAccountCheck(null);
     try {
       // Send the fingerprint the UI saw so a config edited elsewhere is never
       // confirmed under stale details.
       const updated = await checkAcpAgent(a.name, a.launch?.identity ?? null);
-      setAgents((prev) => prev.map((x) => (x.name === a.name ? updated : x)));
+      const { verification_url, account_check, ...profile } = updated;
+      setAgents((prev) => prev.map((x) => (x.name === a.name ? profile : x)));
+      setAccountCheck({
+        name: a.name,
+        identity: profile.launch?.identity ?? null,
+        verificationUrl: verification_url,
+        unavailable: account_check === "unavailable",
+      });
     } catch (e: any) {
       setCheckError(e?.message || tr("agentsPage.checkFailed"));
     } finally {
@@ -350,6 +366,7 @@ export default function AgentsPage() {
     missing_binary: { label: "agentsPage.availMissingBinary", dot: "bg-[var(--danger)]" },
     unchecked: { label: "agentsPage.availUnchecked", dot: "bg-amber-500" },
     auth_required: { label: "agentsPage.availAuthRequired", dot: "bg-amber-500" },
+    verification_required: { label: "agentsPage.availVerificationRequired", dot: "bg-amber-500" },
     check_failed: { label: "agentsPage.availCheckFailed", dot: "bg-[var(--danger)]" },
   };
 
@@ -867,10 +884,12 @@ export default function AgentsPage() {
                           <Button
                             size="xs"
                             variant="brand"
-                            disabled={!selected.enabled || checking === selected.name}
+                            disabled={!selected.enabled || checking !== null}
                             onClick={() => handleCheck(selected)}
                           >
-                            {checking === selected.name ? tr("agentsPage.checking") : tr("agentsPage.checkConnection")}
+                            {checking === selected.name
+                              ? tr("agentsPage.checking")
+                              : tr(selected.availability === "verification_required" ? "agentsPage.recheckConnection" : "agentsPage.checkConnection")}
                           </Button>
                         </div>
 
@@ -887,6 +906,30 @@ export default function AgentsPage() {
                           <p className="text-[11px] text-[var(--text-secondary)]">
                             {tr("agentsPage.loginHint")}
                           </p>
+                        )}
+
+                        {selectedAccountCheck?.unavailable && selected.enabled && (
+                          <p className="text-[11px] text-[var(--text-secondary)]">{tr("agentsPage.accountCheckUnavailable")}</p>
+                        )}
+                        {selected.availability === "verification_required" && (
+                          <div className="space-y-2 text-[11px] text-[var(--text-secondary)]">
+                            {selectedAccountCheck?.verificationUrl ? (
+                              <>
+                                <p>{tr("agentsPage.verificationHint")}</p>
+                                <a
+                                  href={selectedAccountCheck.verificationUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-block rounded-md border border-[var(--brand)] px-2 py-1 font-medium text-[var(--brand)] hover:bg-[var(--brand)]/10"
+                                >
+                                  {tr("agentsPage.verifyGoogleAccount")}
+                                </a>
+                              </>
+                            ) : (
+                              <p>{tr(selectedAccountCheck && !selectedAccountCheck.unavailable
+                                ? "agentsPage.verificationLinkUnavailable" : "agentsPage.verificationRecheckHint")}</p>
+                            )}
+                          </div>
                         )}
 
                         {/* Launch details the user is trusting when they enable this agent */}

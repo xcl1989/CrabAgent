@@ -20,7 +20,7 @@ export interface AgentProfile {
   /** For ACP agents: { command, args, default_model?, thinking_level?, session_mode?, env? }. */
   runtime_config?: Record<string, unknown>;
   /** External agents only: why it can / cannot run right now. */
-  availability?: "disabled" | "missing_binary" | "unchecked" | "ready" | "auth_required" | "check_failed";
+  availability?: "disabled" | "missing_binary" | "unchecked" | "ready" | "auth_required" | "verification_required" | "check_failed";
   /** The bundled Antigravity entry: cannot be deleted, its launch command is fixed. */
   is_preset?: boolean;
   /** External agents: resolved launch details for review, plus the check fingerprint. */
@@ -82,6 +82,7 @@ export interface AcpModelCatalogue {
   default_thinking_level: string;
   /** Remaining account quota (null when `agy usage` is unavailable). */
   usage: { windows: AcpUsageWindow[]; fetched_at: number } | null;
+  verification_required?: boolean;
 }
 
 /** Models / thinking levels an external (ACP) agent may use for the signed-in account. */
@@ -111,7 +112,12 @@ export function deleteAgentProfile(name: string): Promise<void> {
  * launch identity. Pass the `identity` from the profile so a config edited elsewhere
  * cannot be confirmed under stale details.
  */
-export function checkAcpAgent(name: string, identity?: string | null): Promise<AgentProfile> {
+export interface AcpCheckResult extends AgentProfile {
+  verification_url: string | null;
+  account_check: "verified" | "verification_required" | "unavailable" | null;
+}
+
+export function checkAcpAgent(name: string, identity?: string | null): Promise<AcpCheckResult> {
   return api.post(`/agents/${encodeURIComponent(name)}/acp/check`, { identity: identity ?? null });
 }
 

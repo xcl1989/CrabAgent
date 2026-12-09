@@ -664,7 +664,7 @@ extension ToolRegistry {
         return Definition(
             name: "run_skill_script",
             description: """
-            在本机运行一个技能自带的 Python 脚本，并返回它打印的内容。技能说明要求执行 `python3 scripts/xxx.py` 时用这个工具，它不需要连接电脑。运行前会让用户确认。
+            在本机运行一个技能自带的 Python 脚本，并返回它打印的内容。技能说明要求执行 `python3 scripts/xxx.py` 时用这个工具，它不需要连接电脑。只传技能说明或下方参数列表中明确声明的参数，不要自行猜测未列出的标志（如 `--check`）；无需参数时传空数组。运行前会让用户确认。
 
             可运行脚本：
             \(listing)
@@ -679,7 +679,7 @@ extension ToolRegistry {
                     "arguments": .object([
                         "type": .string("array"),
                         "items": .object(["type": .string("string")]),
-                        "description": .string("按顺序传给脚本的位置参数（不含脚本名）。参数原样传递，不做 shell 解析"),
+                        "description": .string("按顺序传给脚本的命令行参数（不含脚本名），原样传递、不做 shell 解析。只传技能说明或上方参数列表中声明的参数，无参数时传 []"),
                     ]),
                 ]),
                 "required": .array([.string("script")]),

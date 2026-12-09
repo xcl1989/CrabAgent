@@ -86,7 +86,7 @@ const STARTER_PROMPTS = [
   { icon: <MessageSquare size={14} />, labelKey: "chat.writeDocLabel", promptKey: "chat.writeDocPrompt" },
 ];
 
-export default function ChatPage({ onActiveSessionChange, onCollaborationChange, onActiveBranchChange, enterBrowserSignal }: { onActiveSessionChange?: (sessionId: string | null) => void; onCollaborationChange?: (enabled: boolean) => void; onActiveBranchChange?: (branch: string) => void; enterBrowserSignal?: number }) {
+export default function ChatPage({ onActiveSessionChange, onCollaborationChange, onActiveBranchChange, enterBrowserSignal, onVerifyAntigravity }: { onActiveSessionChange?: (sessionId: string | null) => void; onCollaborationChange?: (enabled: boolean) => void; onActiveBranchChange?: (branch: string) => void; enterBrowserSignal?: number; onVerifyAntigravity?: () => void }) {
   const { t, i18n } = useTranslation();
   const [workspace, setWorkspace] = useState<string>("");
   const [goal, setGoal] = useState<GoalData | null>(null);
@@ -1374,7 +1374,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                         </div>
                       )}
                       {isAcp ? (
-                        <AcpModelPicker catalogue={acpCatalogue} value={acpModel} open={openMenu === "model"} onOpenChange={setModelOpen} onChange={handleAcpModelChange} label={t("chatPage.model")} />
+                        <AcpModelPicker catalogue={acpCatalogue} value={acpModel} open={openMenu === "model"} onOpenChange={setModelOpen} onChange={handleAcpModelChange} label={t("chatPage.model")} onVerifyAccount={selectedAgent === "antigravity" ? onVerifyAntigravity : undefined} />
                       ) : modelsLoading ? (
                         <div className="flex items-center gap-1.5">
                           <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
@@ -1911,7 +1911,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                   </div>
                 )}
                 {isAcp ? (
-                  <AcpModelPicker catalogue={acpCatalogue} value={acpModel} open={openMenu === "model"} onOpenChange={setModelOpen} onChange={handleAcpModelChange} label={t("chatPage.model")} />
+                  <AcpModelPicker catalogue={acpCatalogue} value={acpModel} open={openMenu === "model"} onOpenChange={setModelOpen} onChange={handleAcpModelChange} label={t("chatPage.model")} onVerifyAccount={selectedAgent === "antigravity" ? onVerifyAntigravity : undefined} />
                 ) : modelsLoading ? (
                   <div className="flex items-center gap-1.5">
                     <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />

@@ -258,3 +258,47 @@ private func installedStore() throws -> (SkillPackageStore, URL) {
     #expect(entries[0].summary == "Single-quoted summary")
     #expect(entries[0].arguments == "--limit")
 }
+
+@Test func argumentHintHandlesMultiLineAddArgumentAndIgnoresHelpOrComments() throws {
+    let root = temporaryRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SkillPackageStore(root: root)
+    try store.install(skill: "analytics", archive: makeTar([
+        ("SKILL.md", "---\nname: analytics\ndescription: d\n---\nbody"),
+        ("scripts/information_get.py", """
+        \"\"\"获取数据模型\"\"\"
+        import argparse
+
+        def main():
+            parser = argparse.ArgumentParser(description="获取数据模型")
+            # parser.add_argument("--obsolete")
+            parser.add_argument(
+                "dsl_json", nargs="?", default=None,
+                help="DSL JSON 字符串（不要传 --from-help）",
+            )
+            parser.add_argument(
+                "-t",
+                # enterprise id
+                "--tenant",
+                help=\"\"\"企业 ID，例如 --triple-ignored (默认企业)\"\"\",
+            )
+            parser.add_argument(
+                "--list-tenants", "-l",
+                action="store_true",
+                help="列出所有可用的企业配置",
+            )
+            parser.parse_args()
+
+        if __name__ == "__main__":
+            main()
+        """),
+    ]))
+
+    let entries = store.entryPoints(skill: "analytics")
+    #expect(entries.count == 1)
+    #expect(entries[0].arguments == "--tenant --list-tenants")
+
+    let tool = ToolRegistry.runSkillScriptTool(packages: store, runner: FakeRunner())
+    #expect(tool.description.contains("analytics:scripts/information_get.py：获取数据模型  参数：--tenant --list-tenants"))
+    #expect(tool.description.contains("不要自行猜测未列出的标志"))
+}

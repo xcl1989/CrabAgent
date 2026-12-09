@@ -631,6 +631,13 @@
     "availDisabled": "已禁用。启用后才能在对话和委派中使用。",
     "availMissingBinary": "未找到 CLI。请在运行 CrabAgent 的机器上安装。",
     "availUnchecked": "尚未检查。使用前请先检查连接。",
+    "availVerificationRequired": "需要验证 Google 账号。验证完成后重新检查。",
+    "verifyGoogleAccount": "验证 Google 账号",
+    "recheckConnection": "重新检查",
+    "verificationHint": "在浏览器打开 Google 官方验证页。使用 Antigravity 登录的同一账号完成验证，然后回到这里点「重新检查」。",
+    "verificationRecheckHint": "请点「重新检查」获取新的验证链接。",
+    "verificationLinkUnavailable": "未能提供验证链接。请让此 CrabAgent 实例的管理员重新检查，或在本机通过官方 Antigravity 完成验证。",
+    "accountCheckUnavailable": "ACP 握手成功，但账号状态暂时无法确认，请稍后重新检查。",
     "availAuthRequired": "需要登录。请用官方 CLI 登录一次。",
     "availCheckFailed": "上次连接检查失败，请重新检查。"
   },

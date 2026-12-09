@@ -231,20 +231,152 @@ public struct SkillPackageStore: Sendable {
 
     private static func argumentHint(_ source: String) -> String {
         var hints: [String] = []
-        for line in source.split(whereSeparator: \.isNewline) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.contains(".add_argument(") else { continue }
-            for quote in ["\"", "'"] {
-                let marker = "\(quote)--"
-                if let name = trimmed.range(of: marker),
-                   let end = trimmed[name.upperBound...].range(of: quote) {
-                    let flag = "--" + trimmed[name.upperBound..<end.lowerBound]
-                    if !hints.contains(flag) { hints.append(flag) }
-                    break
+        let marker = ".add_argument("
+        var searchStart = source.startIndex
+
+        while let callRange = source.range(of: marker, range: searchStart..<source.endIndex) {
+            searchStart = callRange.upperBound
+            // Skip occurrences inside commented-out lines.
+            let lineStart = source[..<callRange.lowerBound].lastIndex(of: "\n")
+                .map { source.index(after: $0) } ?? source.startIndex
+            let linePrefix = source[lineStart..<callRange.lowerBound].trimmingCharacters(in: .whitespaces)
+            if linePrefix.hasPrefix("#") { continue }
+
+            for segment in splitTopLevelArguments(source, from: callRange.upperBound) {
+                let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                if isKeywordArgument(trimmed) { break }
+                if let literal = unquoteSingleStringLiteral(trimmed),
+                   literal.hasPrefix("--"), literal.count > 2,
+                   !hints.contains(literal) {
+                    hints.append(literal)
                 }
             }
         }
         return hints.joined(separator: " ")
+    }
+
+    /// Splits the argument list of a Python call starting immediately after `(`.
+    /// Strips `#` comments outside strings and respects nested delimiters and quotes.
+    private static func splitTopLevelArguments(_ source: String, from start: String.Index) -> [String] {
+        var segments: [String] = []
+        var current = ""
+        var depth = 1
+        var inQuote: Character?
+        var tripleQuote = false
+        var escaped = false
+        var inComment = false
+        var i = start
+
+        while i < source.endIndex {
+            let ch = source[i]
+            if inComment {
+                if ch == "\n" {
+                    inComment = false
+                    current.append(" ")
+                }
+                i = source.index(after: i)
+                continue
+            }
+            if let q = inQuote {
+                if escaped {
+                    escaped = false
+                    current.append(ch)
+                    i = source.index(after: i)
+                    continue
+                }
+                if ch == "\\" {
+                    escaped = true
+                    current.append(ch)
+                    i = source.index(after: i)
+                    continue
+                }
+                if tripleQuote, matchesTripleQuote(source, at: i, quote: q) {
+                    current.append(contentsOf: [q, q, q])
+                    inQuote = nil
+                    tripleQuote = false
+                    i = source.index(i, offsetBy: 3)
+                    continue
+                }
+                if !tripleQuote, ch == q {
+                    inQuote = nil
+                }
+                current.append(ch)
+                i = source.index(after: i)
+                continue
+            }
+
+            if ch == "#" {
+                inComment = true
+                i = source.index(after: i)
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                if matchesTripleQuote(source, at: i, quote: ch) {
+                    inQuote = ch
+                    tripleQuote = true
+                    current.append(contentsOf: [ch, ch, ch])
+                    i = source.index(i, offsetBy: 3)
+                    continue
+                }
+                inQuote = ch
+                tripleQuote = false
+                current.append(ch)
+                i = source.index(after: i)
+                continue
+            }
+            if ch == "(" || ch == "[" || ch == "{" {
+                depth += 1
+                current.append(ch)
+            } else if ch == ")" || ch == "]" || ch == "}" {
+                depth -= 1
+                if depth == 0 {
+                    segments.append(current)
+                    return segments
+                }
+                current.append(ch)
+            } else if ch == ",", depth == 1 {
+                segments.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+            i = source.index(after: i)
+        }
+        if !current.isEmpty { segments.append(current) }
+        return segments
+    }
+
+    private static func matchesTripleQuote(_ source: String, at index: String.Index, quote: Character) -> Bool {
+        guard let i1 = source.index(index, offsetBy: 1, limitedBy: source.endIndex), i1 < source.endIndex,
+              let i2 = source.index(index, offsetBy: 2, limitedBy: source.endIndex), i2 < source.endIndex else {
+            return false
+        }
+        return source[index] == quote && source[i1] == quote && source[i2] == quote
+    }
+
+    private static func isKeywordArgument(_ segment: String) -> Bool {
+        for ch in segment {
+            if ch == "\"" || ch == "'" { return false }
+            if ch == "=" { return true }
+        }
+        return false
+    }
+
+    private static func unquoteSingleStringLiteral(_ segment: String) -> String? {
+        guard segment.count >= 2, let quote = segment.first,
+              (quote == "\"" || quote == "'"), segment.last == quote else {
+            return nil
+        }
+        let inner = segment.dropFirst().dropLast()
+        // Reject compound expressions like `"a" + "b"` that contain an unescaped quote inside.
+        var escaped = false
+        for ch in inner {
+            if escaped { escaped = false; continue }
+            if ch == "\\" { escaped = true; continue }
+            if ch == quote { return nil }
+        }
+        return String(inner)
     }
 }
 

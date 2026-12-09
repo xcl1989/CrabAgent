@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.6] — ACP native image forwarding, Google account verification flow & iOS fixes (2026-12-09)
+
+### Added
+
+- **ACP conversation native image forwarding (with local-path fallback).**
+  - When chatting with an external ACP agent (such as Antigravity) that advertises `agentCapabilities.promptCapabilities.image`, pasted/uploaded screenshots (`req.images`) and local image paths in the prompt are now encoded as standard ACP `{"type": "image", "mimeType", "data"}` blocks (up to 15 MB inline) and sent directly with `session/prompt`, so the agent sees images on the first turn without extra file-read calls.
+  - When an external agent does not advertise image capability (or an image exceeds the inline cap), CrabAgent appends the saved temporary `file_path` to the prompt text so the agent can still read it. Non-resumed transcript replay also preserves `[图片: <file_path>]` markers for prior multimodal turns.
+- **Antigravity ACP Google account verification guidance (`verification_required`).**
+  - Detects Google account verification challenges returned by `agy usage`, strictly validates that any surfaced verification link matches the official `accounts.google.com/v3/signin/continue` flow (never persisted; returned with `Cache-Control: no-store`), and exposes `availability: "verification_required"` on agent status and model catalogue endpoints.
+  - Chat `AcpModelPicker` displays a direct **Verify Google Account** action that opens the Antigravity settings panel on `AgentsPage` to complete verification and re-check the connection.
+
+### Fixed
+
+- **iOS (`ios/`, source only): skill script argument hints and prompt guardrails.**
+  - Rewrote `SkillPackageStore.argumentHint(_:)` to parse multi-line `parser.add_argument(...)` calls (e.g. `data-analytics`'s `--tenant` / `--list-tenants`), short-before-long flags, and comments while stopping at keyword arguments (`help=...`) so flags mentioned in doc/help text are never misread.
+  - Tightened `run_skill_script` tool and system prompt instructions so models pass only declared arguments and do not invent flags such as `--check`.
+- **iOS (`ios/`, source only): Briefing sheet Close button.**
+  - `BriefingCard` now dismisses the sheet via `@Environment(\.dismiss)` while `RootView` clears `BriefingStore` in `.sheet(..., onDismiss:)`, fixing the bug where tapping "关闭" cleared the top local event card while leaving the sheet stuck open.
+
+---
+
 ## [0.20.5] — Full-stack performance & anti-jank optimization (2026-12-08)
 
 ### Performance

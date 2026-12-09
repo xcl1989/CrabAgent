@@ -543,7 +543,7 @@ public final class ChatViewModel {
         if canRunScripts {
             lines.append(
                 "技能说明里要求运行 python 脚本时，用 run_skill_script 在本机执行，不需要连接电脑。"
-                + "脚本按技能说明的参数原样传入；涉及计算必须让脚本算，不要自己心算。"
+                + "只传技能说明或工具列表里明确给出的参数，不要臆造未声明的标志（如 --check）；涉及计算必须让脚本算，不要自己心算。"
             )
         }
         lines.append("当用户希望把一套工作流、写作模板或处理规则沉淀为可复用技能时，调用 create_skill 保存（需用户确认）。")

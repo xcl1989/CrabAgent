@@ -109,6 +109,11 @@ def main():
                     "protocolVersion": 1,
                     "agentCapabilities": {
                         "loadSession": True,
+                        "promptCapabilities": {
+                            "image": os.environ.get("FAKE_ACP_IMAGE_CAP", "1") == "1",
+                            "audio": False,
+                            "embeddedContext": True,
+                        },
                         "sessionCapabilities": {"resume": {}, "close": {}, "list": {}},
                         "_meta": {"antigravity": {"systemPrompt": {"append": True}}},
                     },

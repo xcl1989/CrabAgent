@@ -42,6 +42,7 @@ export default function AcpModelPicker({
   label,
   open,
   onOpenChange,
+  onVerifyAccount,
 }: {
   catalogue: AcpModelCatalogue | null;
   value: string;
@@ -49,6 +50,7 @@ export default function AcpModelPicker({
   label: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onVerifyAccount?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const anchorRef = useRef<HTMLDivElement>(null);
@@ -70,6 +72,17 @@ export default function AcpModelPicker({
         <span className="text-[11px] text-[var(--text-tertiary)]">{label}</span>
         <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
       </div>
+    );
+  }
+  if (catalogue.verification_required && onVerifyAccount) {
+    return (
+      <button
+        type="button"
+        className="rounded-md border border-[var(--brand)] px-2 py-1 text-xs text-[var(--brand)] hover:bg-[var(--brand)]/10"
+        onClick={onVerifyAccount}
+      >
+        {t("agentsPage.verifyGoogleAccount")}
+      </button>
     );
   }
   if (!catalogue.available) {

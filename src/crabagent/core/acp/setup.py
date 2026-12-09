@@ -25,7 +25,7 @@ from crabagent.core.acp.client import PROTOCOL_VERSION, ACPAuthRequired, ACPClie
 from crabagent.core.acp.manager import DEFAULT_ARGS, DEFAULT_COMMAND, find_executable
 
 PRESET_AGENT = "antigravity"
-CHECK_STATUSES = frozenset({"ready", "auth_required", "check_failed"})
+CHECK_STATUSES = frozenset({"ready", "auth_required", "verification_required", "check_failed"})
 
 
 def launch_fields(name: str, config: dict) -> dict:
@@ -138,6 +138,7 @@ def gate(agent_def: dict) -> str | None:
         "missing_binary": "binary not found. Install the CLI on the host running CrabAgent.",
         "unchecked": "has not been checked yet. Run a connection check on the Agents page first.",
         "auth_required": "needs sign-in. Run the official CLI login once on this machine.",
+        "verification_required": "needs Google account verification. Open its settings on the Agents page.",
         "check_failed": "failed its last connection check. Re-run the check on the Agents page.",
     }.get(state["availability"])
     return f"External agent '{agent_def['name']}' {reason}" if reason else None

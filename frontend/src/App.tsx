@@ -35,6 +35,7 @@ interface FtsRebuild {
 
 function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
   const [page, setPage] = useState<PageId>(() => pageFromHash() ?? "chat");
+  const [agentToOpen, setAgentToOpen] = useState<string>();
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [collaborationEnabled, setCollaborationEnabled] = useState(false);
   const [activeBranch, setActiveBranch] = useState<string | undefined>();
@@ -105,6 +106,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
   }, []);
 
   const handleNavigate = useCallback((target: PageId) => {
+    setAgentToOpen(undefined);
     if (target === "browser") {
       setPage("chat");
       setEnterBrowser((n) => n + 1);
@@ -188,10 +190,14 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
             onCollaborationChange={setCollaborationEnabled}
             onActiveBranchChange={setActiveBranch}
             enterBrowserSignal={enterBrowser}
+            onVerifyAntigravity={() => {
+              setAgentToOpen("antigravity");
+              setPage("agents");
+            }}
           />
         </div>
         {page === "browser" && null}
-        {page === "agents" && <div className="absolute inset-0"><AgentsPage /></div>}
+        {page === "agents" && <div className="absolute inset-0"><AgentsPage initialAgent={agentToOpen} /></div>}
         {page === "memory" && <div className="absolute inset-0"><MemoryPage /></div>}
         {page === "usage" && <div className="absolute inset-0"><UsagePage /></div>}
         {page === "calendar" && <div className="absolute inset-0"><CalendarPage /></div>}

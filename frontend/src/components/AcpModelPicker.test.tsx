@@ -86,3 +86,24 @@ it("shows the selected model's own quota pool, not the global minimum", () => {
     vi.unstubAllGlobals();
   }
 });
+
+it("offers account verification instead of model selection when Google requires it", () => {
+  const verify = vi.fn();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    act(() => root.render(<AcpModelPicker label="Model" value="" open={false}
+      onChange={() => {}} onOpenChange={() => {}} onVerifyAccount={verify}
+      catalogue={{ available: false, models: [], thinking_levels: [], default_model: "",
+        default_thinking_level: "", usage: null, verification_required: true }} />));
+    const button = host.querySelector("button")!;
+    expect(button.textContent).toBe("agentsPage.verifyGoogleAccount");
+    act(() => button.click());
+    expect(verify).toHaveBeenCalledOnce();
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

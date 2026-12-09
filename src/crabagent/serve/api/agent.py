@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -200,27 +201,34 @@ def _validated_custom_acp_config(config: dict | None) -> dict:
     return {"command": command, "args": args}
 
 
+class CheckAcpResponse(AgentProfileResponse):
+    verification_url: str | None = None
+    account_check: str | None = None
+
+
 class CheckAcpRequest(BaseModel):
     # Fingerprint the client saw when it asked to check, so a config edited in
     # another tab cannot be confirmed under stale details.
     identity: str | None = None
 
 
-@router.post("/{agent_name}/acp/check", response_model=AgentProfileResponse)
+@router.post("/{agent_name}/acp/check", response_model=CheckAcpResponse)
 async def check_acp_agent(
     agent_name: str,
     req: CheckAcpRequest,
+    response: Response,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Run one explicit connection check for an external agent and record the result.
 
-    Launches the agent's own binary briefly in an empty directory (no prompt, no
-    credentials handled here). The stored status is bound to the launch identity so
+    Checks the agent in an empty directory, and for Antigravity reads account status
+    via the official CLI (no prompt or credentials handled here). The result is bound
+    to the launch identity so
     any later change to the command or the binary invalidates it.
     """
-    from crabagent.core.acp.manager import runtime_config_of
-    from crabagent.core.acp.setup import PRESET_AGENT, check_connection, launch_identity
+    from crabagent.core.acp.manager import DEFAULT_COMMAND, query_account_status, runtime_config_of
+    from crabagent.core.acp.setup import PRESET_AGENT, check_connection, launch_identity, parse_check
 
     result = await db.execute(select(AgentProfile).where(AgentProfile.name == agent_name))
     profile = result.scalar_one_or_none()
@@ -233,19 +241,36 @@ async def check_acp_agent(
     if not profile.enabled:
         raise HTTPException(status_code=409, detail="Enable the agent before checking its connection")
 
-    launch = launch_identity(profile.name, runtime_config_of({"runtime_config": profile.runtime_config}))
+    config = runtime_config_of({"runtime_config": profile.runtime_config})
+    launch = launch_identity(profile.name, config)
     if launch is None:
         raise HTTPException(status_code=409, detail="Agent binary not found. Install it on the host running CrabAgent.")
     argv, identity = launch
     if req.identity is not None and req.identity != identity:
         raise HTTPException(status_code=409, detail="Launch configuration changed. Review it, then check again.")
 
-    status = await check_connection(argv)
+    account_check = verification_url = None
+    if profile.name == PRESET_AGENT and (config.get("command") or DEFAULT_COMMAND) == DEFAULT_COMMAND:
+        status, (usage, required, verification_url) = await asyncio.gather(
+            check_connection(argv),
+            query_account_status(argv[0], refresh=True, include_verification_url=user.id == 1 or user.role == "admin"),
+        )
+        if required:
+            status = account_check = "verification_required"
+        elif status == "ready":
+            account_check = "verified" if usage is not None else "unavailable"
+            if usage is None and parse_check(profile.acp_check) == ("verification_required", identity):
+                status = "verification_required"
+    else:
+        status = await check_connection(argv)
     profile.acp_check = f"{status}:{identity}"
     await db.commit()
     await db.refresh(profile)
     invalidate_cache()
-    return _agent_state(profile)
+    response.headers["Cache-Control"] = "no-store"
+    return CheckAcpResponse(
+        **_agent_state(profile).model_dump(), verification_url=verification_url, account_check=account_check
+    )
 
 
 @router.post("", response_model=AgentProfileResponse, status_code=201)
@@ -686,7 +711,13 @@ async def acp_model_catalogue(agent: str = "antigravity", user: User = Depends(g
     no prompt tokens. Returns ``{"models": [], "thinking_levels": []}`` plus
     ``available: false`` when the binary or login is missing so the UI can explain.
     """
-    from crabagent.core.acp.manager import list_available_models, query_account_usage, runtime_config_of
+    from crabagent.core.acp.manager import (
+        DEFAULT_COMMAND,
+        list_available_models,
+        query_account_status,
+        query_account_usage,
+        runtime_config_of,
+    )
     from crabagent.core.agent.agents import get_agent
 
     result = await get_agent(agent)
@@ -695,11 +726,20 @@ async def acp_model_catalogue(agent: str = "antigravity", user: User = Depends(g
     cfg = runtime_config_of(result)
     command = str(cfg.get("command") or "agy")
     catalogue = await list_available_models(command)
+    required = False
+    if agent == "antigravity" and command == DEFAULT_COMMAND:
+        usage, required, _ = await query_account_status(command)
+    else:
+        usage = await query_account_usage(command) if catalogue else None
     if catalogue is None:
-        return {"available": False, "models": [], "thinking_levels": [], "usage": None}
-    # Remaining account quota rides along so the picker can show it without a
-    # second round-trip; it is best-effort (None when `agy usage` fails).
-    usage = await query_account_usage(command)
+        return {
+            "available": False,
+            "models": [],
+            "thinking_levels": [],
+            "usage": None,
+            "verification_required": required,
+        }
+
     return {
         "available": True,
         "models": catalogue["models"],
@@ -707,6 +747,7 @@ async def acp_model_catalogue(agent: str = "antigravity", user: User = Depends(g
         "default_model": str(cfg.get("default_model") or result.get("model") or ""),
         "default_thinking_level": str(cfg.get("thinking_level") or ""),
         "usage": usage,
+        "verification_required": required,
     }
 
 

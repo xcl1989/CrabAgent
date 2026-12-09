@@ -616,6 +616,13 @@
     "availDisabled": "Disabled. Enable it to use it in chat and delegation.",
     "availMissingBinary": "CLI not found. Install it on the machine running CrabAgent.",
     "availUnchecked": "Not checked yet. Run a connection check before using it.",
+    "availVerificationRequired": "Google account verification required. Recheck after verifying.",
+    "verifyGoogleAccount": "Verify Google account",
+    "recheckConnection": "Recheck",
+    "verificationHint": "Open Google's verification page and use the same account as Antigravity. Then return here and select Recheck.",
+    "verificationRecheckHint": "Select Recheck to get a fresh verification link.",
+    "verificationLinkUnavailable": "No verification link is available. Ask this CrabAgent instance's administrator to recheck, or verify through Antigravity on the host.",
+    "accountCheckUnavailable": "ACP handshake succeeded, but the account status could not be confirmed. Recheck later.",
     "availAuthRequired": "Needs sign-in. Use the official CLI to sign in once.",
     "availCheckFailed": "Last connection check failed. Re-run the check."
   },

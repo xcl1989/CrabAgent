@@ -6,6 +6,7 @@ import SwiftUI
 /// clear state when no model is configured.
 struct BriefingCard: View {
     @Environment(BriefingStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
     let onOpenConversation: (String) -> Void
     let onCreateReminder: (ReminderDraft) -> Void
     let onDraft: (String) -> Void
@@ -22,7 +23,7 @@ struct BriefingCard: View {
             .navigationTitle("简报")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { store.close() } }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
             }
             .onChange(of: store.pendingReminder?.title) { _, _ in
                 if let draft = store.consumeReminder() { onCreateReminder(draft) }

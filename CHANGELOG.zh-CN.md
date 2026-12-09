@@ -8,6 +8,27 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.6] — ACP 原生图片转发、Google 账号验证引导与 iOS 修复（2026-12-09）
+
+### 新增
+
+- **ACP 对话模式原生图片转发（支持本地路径降级）。**
+  - 与声明了 `agentCapabilities.promptCapabilities.image` 的外部 ACP Agent（如 Antigravity）对话时，用户粘贴/上传的截图（`req.images`）和消息中的本地图片路径会自动编码为标准 ACP `{"type": "image", "mimeType", "data"}` 块（单图上限 15 MB）随 `session/prompt` 直接发送，模型首轮即可直接看图，无需再调文件读取工具。
+  - 若外部 Agent 未声明图片能力或图片超限，自动在文本末尾附带已保存的本地 `file_path` 供其读取；会话无法 `session/resume` 而重放历史摘要时，也会保留历史多模态消息的 `[图片: <file_path>]` 标注。
+- **Antigravity ACP 账号验证引导（`verification_required`）。**
+  - 检测官方 `agy usage` 返回的 Google 账号验证提示，严格校验验证链接仅允许官方 `accounts.google.com/v3/signin/continue` 地址（不落库、接口返回 `Cache-Control: no-store`），并在 Agent 状态与模型目录接口透出 `verification_required`。
+  - 聊天页 `AcpModelPicker` 在需要验证时展示「验证 Google 账号」入口，点击直达 Agents 页的 Antigravity 配置完成验证并重新检查连接。
+
+### 修复
+
+- **iOS（`ios/`，仅源码）：技能脚本参数提取与提示词防臆造。**
+  - 重写 `SkillPackageStore.argumentHint(_:)`，完整支持多行 `parser.add_argument(...)`（如 `data-analytics` 的 `--tenant`、`--list-tenants`）、短参数在前与注释跳过，遇关键字参数（`help=...`）即停止，避免误抓帮助文案里的伪标志。
+  - 收紧 `run_skill_script` 工具描述与系统提示词，明确要求只传已声明的参数，不要自行猜测 `--check` 等未列出标志。
+- **iOS（`ios/`，仅源码）：修复「简报」弹窗无法关闭。**
+  - `BriefingCard` 改为调用 `@Environment(\.dismiss)` 关闭 sheet，`RootView` 在 `.sheet(..., onDismiss:)` 中统一清理 `BriefingStore`，解决点「关闭」只清掉上方日程卡片却关不掉弹窗的问题。
+
+---
+
 ## [0.20.5] — 全栈性能优化与卡顿治理（2026-12-08）
 
 ### 性能优化
