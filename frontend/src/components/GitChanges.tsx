@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { GitBranch, RefreshCw, ChevronDown, ChevronUp, ChevronRight, Loader2, FilePlus, FileMinus, FilePen } from "lucide-react";
 import { GitStatusResult, GitDiffResult, getGitStatus, getGitDiff } from "../api/files";
 import { LoadingState, EmptyState } from "./ui";
@@ -18,20 +18,29 @@ export default function GitChanges({ workspace, collapsible }: Props) {
   const [diffData, setDiffData] = useState<string>("");
   const [diffLoading, setDiffLoading] = useState(false);
   const [sectionOpen, setSectionOpen] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
     try {
-      const data = await getGitStatus(workspace);
+      const data = await getGitStatus(workspace, controller.signal);
+      if (controller.signal.aborted) return;
       setStatus(data);
     } catch {
+      if (controller.signal.aborted) return;
       setStatus(null);
     }
-    setLoading(false);
+    if (!controller.signal.aborted) setLoading(false);
   }, [workspace]);
 
   useEffect(() => {
     load();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [load]);
 
   const handleToggle = async (file: string) => {

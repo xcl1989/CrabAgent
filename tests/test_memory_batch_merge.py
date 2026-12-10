@@ -204,6 +204,56 @@ async def test_recall_rejects_unknown_pairs_and_bounds_batches(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_recall_handles_none_content_and_reversed_pairs(monkeypatch):
+    from crabagent.core import memory_batch_merge as batch
+
+    items = [
+        {"id": 10, "identity": (1,), "content": "first memory"},
+        {"id": 20, "identity": (1,), "content": "second memory"},
+    ]
+    vectors = {10: None, 20: None}
+
+    async def reversed_pair(**_):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"candidate_pairs": [[20, 10], [10, 20]]}'))]
+        )
+
+    monkeypatch.setattr(batch.litellm, "acompletion", reversed_pair)
+    recalled, incomplete = await batch._recall_without_embeddings(items, vectors, "model", {}, lambda **_: None)
+    assert not incomplete
+    assert len(recalled) == 1
+    assert (recalled[0][0]["id"], recalled[0][1]["id"]) == (10, 20)
+
+    async def empty_content(**_):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None))])
+
+    monkeypatch.setattr(batch.litellm, "acompletion", empty_content)
+    with pytest.raises(ValueError, match="does not contain JSON"):
+        await batch._recall_without_embeddings(items, vectors, "model", {}, lambda **_: None)
+
+
+def test_find_candidate_pairs_prunes_and_matches():
+    from crabagent.core.memory_batch_merge import _find_candidate_pairs
+
+    items = [
+        {"id": 1, "identity": (1, "team", "global", "", ""), "content": "Always run pytest before pushing code."},
+        {"id": 2, "identity": (1, "team", "global", "", ""), "content": "Always run pytest before pushing code!"},
+        {"id": 3, "identity": (1, "team", "global", "", ""), "content": "Completely unrelated short note."},
+        {
+            "id": 4,
+            "identity": (1, "team", "workspace", "/other", ""),
+            "content": "Always run pytest before pushing code.",
+        },
+    ]
+    vectors = {item["id"]: None for item in items}
+    pairs = _find_candidate_pairs(items, vectors, lambda *_: 0.0)
+    assert len(pairs) == 1
+    score, left, right = pairs[0]
+    assert score >= 0.85
+    assert {left["id"], right["id"]} == {1, 2}
+
+
+@pytest.mark.asyncio
 async def test_batch_merge_reuses_cached_embeddings(tmp_path, monkeypatch):
     import base64
     import struct

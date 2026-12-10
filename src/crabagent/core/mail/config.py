@@ -103,42 +103,49 @@ async def save_config(user_id: int, data: dict) -> MailConfig:
 
 async def test_connection(user_id: int = 1) -> str:
     """Test IMAP and SMTP connection. Returns OK message or error."""
+    import asyncio
+
     cfg = await get_config(user_id)
     if not cfg:
         return "❌ No email configuration found."
 
-    # Test IMAP
-    try:
-        import imaplib
+    def _run_tests() -> str:
+        # Test IMAP
+        try:
+            import imaplib
 
-        imap = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port)
-        imap.login(cfg.imap_user, cfg.imap_pass)
-        imap.select("INBOX")
-        imap.logout()
-        imap_ok = True
-    except Exception as e:
-        imap_ok = False
-        imap_err = str(e)
+            imap = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port, timeout=10)
+            imap.login(cfg.imap_user, cfg.imap_pass)
+            imap.select("INBOX")
+            imap.logout()
+            imap_ok = True
+            imap_err = ""
+        except Exception as e:
+            imap_ok = False
+            imap_err = str(e)
 
-    # Test SMTP
-    try:
-        import smtplib
+        # Test SMTP
+        try:
+            import smtplib
 
-        if cfg.smtp_port == 465:
-            # Direct SSL connection (e.g. QQ Mail, 163)
-            smtp = smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, timeout=10)
-        else:
-            # STARTTLS (e.g. Gmail, port 587)
-            smtp = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=10)
-            smtp.starttls()
-        smtp.login(cfg.smtp_user, cfg.smtp_pass)
-        smtp.quit()
-        smtp_ok = True
-    except Exception as e:
-        smtp_ok = False
-        smtp_err = str(e)
+            if cfg.smtp_port == 465:
+                # Direct SSL connection (e.g. QQ Mail, 163)
+                smtp = smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, timeout=10)
+            else:
+                # STARTTLS (e.g. Gmail, port 587)
+                smtp = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=10)
+                smtp.starttls()
+            smtp.login(cfg.smtp_user, cfg.smtp_pass)
+            smtp.quit()
+            smtp_ok = True
+            smtp_err = ""
+        except Exception as e:
+            smtp_ok = False
+            smtp_err = str(e)
 
-    parts = []
-    parts.append("✅ IMAP" if imap_ok else f"❌ IMAP: {imap_err}")
-    parts.append("✅ SMTP" if smtp_ok else f"❌ SMTP: {smtp_err}")
-    return " | ".join(parts)
+        parts = []
+        parts.append("✅ IMAP" if imap_ok else f"❌ IMAP: {imap_err}")
+        parts.append("✅ SMTP" if smtp_ok else f"❌ SMTP: {smtp_err}")
+        return " | ".join(parts)
+
+    return await asyncio.to_thread(_run_tests)

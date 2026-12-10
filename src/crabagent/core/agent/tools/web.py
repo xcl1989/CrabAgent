@@ -485,12 +485,12 @@ async def web_scrape(url: str, max_length: int = 10000, selector: str | None = N
     if error:
         return error
 
-    # 2. Parse with Scrapling (preferred) or lxml (fallback)
+    # 2. Parse with Scrapling (preferred) or lxml (fallback) off the event loop
     if SCRAPLING_AVAILABLE:
         try:
-            return _extract_with_scrapling(html, url, max_length, selector)
+            return await asyncio.to_thread(_extract_with_scrapling, html, url, max_length, selector)
         except Exception as e:
             logger.warning("Scrapling parsing failed, falling back to lxml: %s", e)
 
     # selector param not supported in lxml fallback — extract full page
-    return _extract_with_lxml(html, url, max_length)
+    return await asyncio.to_thread(_extract_with_lxml, html, url, max_length)

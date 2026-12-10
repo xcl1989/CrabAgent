@@ -291,6 +291,7 @@ export function DesktopPet() {
   const stateKeyRef = useRef("");
   const svgStateKeyRef = useRef("");
   const syncInFlightRef = useRef(false);
+  const petLoadInFlightRef = useRef(false);
   const bubbleRef = useRef<HTMLButtonElement>(null);
   const dragStart = useRef<{ x: number; y: number } | null>(null);
   const dragged = useRef(false);
@@ -306,6 +307,8 @@ export function DesktopPet() {
 
   // ── Load active pet on mount and when storage changes ──────────────
   const loadActivePet = useCallback(async () => {
+    if (petLoadInFlightRef.current) return;
+    petLoadInFlightRef.current = true;
     try {
       const petId = await getActivePet();
       if (!petId || petId === "builtin-crab") {
@@ -332,6 +335,8 @@ export function DesktopPet() {
     } catch {
       // Keep the built-in crab as fallback.
       setActivePet({ petId: "builtin-crab", detail: null, spriteConfig: null, useSprite: false });
+    } finally {
+      petLoadInFlightRef.current = false;
     }
   }, []);
 

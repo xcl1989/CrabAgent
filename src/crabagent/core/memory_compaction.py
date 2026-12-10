@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -16,7 +17,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_HIGH_WATER = 600
 DEFAULT_TARGET = 300
+COMPACTION_FAILURE_COOLDOWN_SECONDS = 600.0
 _compaction_tasks: dict[int, asyncio.Task] = {}
+_compaction_backoff_until: dict[int, float] = {}
 
 
 def schedule_compaction(
@@ -29,11 +32,14 @@ def schedule_compaction(
     """Schedule background compaction for *user_id*, deduplicated per user.
 
     Never blocks the caller's memory write path (which would otherwise stall an
-    active turn on multi-round LLM semantic consolidation).
+    active turn on multi-round LLM semantic consolidation). Respects a failure
+    cooldown so repeated consolidation errors cannot spin continuously.
     """
     existing = _compaction_tasks.get(user_id)
     if existing is not None and not existing.done():
         return existing
+    if time.monotonic() < _compaction_backoff_until.get(user_id, 0.0):
+        return None
 
     async def _runner() -> None:
         try:
@@ -46,6 +52,7 @@ def schedule_compaction(
         except asyncio.CancelledError:
             raise
         except Exception:
+            _compaction_backoff_until[user_id] = time.monotonic() + COMPACTION_FAILURE_COOLDOWN_SECONDS
             logger.exception("Background memory compaction failed for user %s", user_id)
 
     try:
@@ -89,10 +96,12 @@ async def compact_memories(
     for _ in range(20):
         result = await semantic_consolidate(user_id)
         if result.get("status") != "ok":
+            _compaction_backoff_until[user_id] = time.monotonic() + COMPACTION_FAILURE_COOLDOWN_SECONDS
             logger.warning("Semantic consolidation did not complete for user %s: %s", user_id, result.get("reason"))
             return 0
         if not result.get("merged"):
             break
+    _compaction_backoff_until.pop(user_id, None)
 
     async with async_session_factory() as db:
         if db.bind.dialect.name != "sqlite":

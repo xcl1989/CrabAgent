@@ -167,3 +167,44 @@ async def test_upsert_schedules_compaction_in_background_and_deduplicates(tmp_pa
     assert len(calls) == 1
     assert 1 not in mc._compaction_tasks
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_schedule_compaction_applies_cooldown_after_semantic_failure(tmp_path, monkeypatch):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from crabagent.core import memory_compaction as mc
+
+    mc._compaction_backoff_until.clear()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cooldown.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(database.AgentMemory.__table__.create)
+        await conn.run_sync(database.MemoryEmbedding.__table__.create)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "async_session_factory", sessions)
+    async with sessions() as session:
+        session.add_all(
+            [database.AgentMemory(user_id=9, memory_type="team", key=f"k{i}", content=f"v{i}") for i in range(3)]
+        )
+        await session.commit()
+
+    calls = 0
+
+    async def semantic_fail(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {"status": "failed", "reason": "recall_error", "merged": 0}
+
+    monkeypatch.setattr("crabagent.core.memory_batch_merge.semantic_consolidate", semantic_fail)
+
+    task = mc.schedule_compaction(9, high_water=3, target=1)
+    assert task is not None
+    await task
+    assert calls == 1
+
+    # Immediate re-schedule should be suppressed during failure cooldown.
+    assert mc.schedule_compaction(9, high_water=3, target=1) is None
+    assert calls == 1
+
+    mc._compaction_backoff_until.clear()
+    await engine.dispose()

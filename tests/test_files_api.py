@@ -77,3 +77,20 @@ async def test_version_endpoint_detects_external_modification(tmp_path, monkeypa
     target.unlink()
     deleted = await get_file_version("data.txt", absolute=False, user=SimpleNamespace(id=1))
     assert deleted["version"] == "missing"
+
+
+def test_build_tree_skips_recursing_into_heavy_directories(tmp_path: Path):
+    from crabagent.serve.api.files import _build_tree
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("print('hi')")
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / "index.js").write_text("module.exports = {}")
+
+    entries = _build_tree(tmp_path, tmp_path, depth=2, absolute=False)
+    by_name = {entry["name"]: entry for entry in entries}
+    assert "src" in by_name and by_name["src"].get("children") == [
+        {"name": "app.py", "path": "src/app.py", "type": "file"}
+    ]
+    assert "node_modules" in by_name
+    assert "children" not in by_name["node_modules"]

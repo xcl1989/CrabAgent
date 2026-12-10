@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.7] — Fix event-loop stalls & HTTP connection starvation, plus iOS UX overhaul (2026-12-10)
+
+### Fixed
+
+- **Eliminated recurring 15–17s backend event-loop stalls during background memory compaction.**
+  - Offloaded the $O(N^2)$ pairwise similarity scan in `core/memory_batch_merge.py` (`_find_candidate_pairs`) to `asyncio.to_thread()` with scope pre-grouping, reused `SequenceMatcher.set_seq2()`, and mathematical length-ratio / `quick_ratio()` upper-bound pruning — cutting ~650-memory scans from ~15s on the main loop to <0.7s off-loop.
+  - Hardened `_recall_without_embeddings()` and batch merge decision parsing against `content=None` reasoning-only responses, raised default `max_tokens` to 4000 to avoid JSON truncation on thinking models, and normalized reversed `[b, a]` supplied candidate pairs while keeping strict rejection of unsupplied IDs.
+  - Added a 10-minute failure cooldown (`COMPACTION_FAILURE_COOLDOWN_SECONDS`) to `schedule_compaction()` in `core/memory_compaction.py` so consolidation errors cannot trigger endless retry loops on every memory write.
+- **Removed remaining backend event-loop blockers and slow-subprocess leaks.**
+  - Moved `/api/files/tree` directory traversal to `asyncio.to_thread()` using `os.scandir()`, skipping eager depth-2 recursion into heavy directories (`node_modules`, `build`, `dist`, etc.) with a per-directory cap; offloaded `/api/files/read` and `delete_entry` filesystem I/O to worker threads.
+  - Guaranteed `git` subprocess termination and reaping on timeout/cancellation in `/api/files/git-status` and `/api/files/git-diff`.
+  - Offloaded `web_scrape` HTML extraction (`Scrapling` / `lxml`) and email `test_connection` IMAP/SMTP socket checks to `asyncio.to_thread()`.
+  - Added a 120s TTL cache with in-flight singleflight coalescing on `GET /api/providers/{name}/models` (invalidated on provider mutations) so window-focus refreshes do not block the connection pool.
+- **Prevented Electron / Chromium HTTP/1.1 6-connection pool starvation on session & workspace switches.**
+  - Fixed `FileBrowser` mounting both desktop and mobile trees simultaneously (which previously doubled `/api/files/git-status` and `/api/sessions/{id}/molts` requests on every switch), skipped `/api/files/tree` fetches while collapsed, and wired `AbortController` cancellation across `FileBrowser`, `GitChanges`, and `MoltTimeline`.
+  - Added in-flight guards / hidden-tab pauses across `WorkspaceSwitcher`, `useChatState`, `DesktopPet`, `ChatPage` (ACP catalogue refresh), `useModelSelector`, and `BackgroundTasks` to prevent request pile-ups during transient slowness.
+
+### Improved
+
+- **iOS (`ios/`, source only): chat UI, skills workbench, desktop/today/notes/memory UX & search overhaul.**
+  - Reworked `ChatView`, `MarkdownMessageView`, `SkillsPanelView`, `DesktopSessionView`, `TodayView`, `NotesPanelView`, `MemoryPanelView`, `SettingsView`, and global search, along with `AgentCore` (`SkillRuntime`, `SkillStore`, `ChatViewModel`) and `ProviderKit` (`AnthropicAdapter`, `ChatCompletionsAdapter`, `SSEParser`, `KeychainCredentials`).
+
+---
+
 ## [0.20.6] — ACP native image forwarding, Google account verification flow & iOS fixes (2026-12-09)
 
 ### Added

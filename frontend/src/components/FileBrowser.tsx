@@ -19,7 +19,24 @@ interface Props {
   refreshTrigger?: number;
 }
 
-function useFileTree(workspace?: string) {
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 768px)").matches
+      : true,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return isDesktop;
+}
+
+function useFileTree(workspace?: string, enabled: boolean = true) {
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<string | null>(null);
@@ -31,16 +48,25 @@ function useFileTree(workspace?: string) {
   const rootPath = workspace || "";
 
   useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
     // Clear entries immediately to avoid showing stale files from previous workspace
     setEntries([]);
     setSelectedPath(null);
     setFileContent(null);
     setLoading(true);
-    getTree(rootPath, 2, isAbsolute)
-      .then(setEntries)
-      .catch(() => setEntries([]))
-      .finally(() => setLoading(false));
-  }, [workspace, rootPath, isAbsolute, refreshKey]);
+    getTree(rootPath, 2, isAbsolute, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setEntries(data);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setEntries([]);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [workspace, rootPath, isAbsolute, refreshKey, enabled]);
 
   const refresh = () => setRefreshKey((k) => k + 1);
 
@@ -308,7 +334,8 @@ export default function FileBrowser({
   refreshTrigger,
 }: Props) {
   const { t } = useTranslation();
-  const tree = useFileTree(workspace);
+  const isDesktop = useIsDesktop();
+  const tree = useFileTree(workspace, !collapsed);
 
   // ── File search ──
   const [searchQuery, setSearchQuery] = useState("");
@@ -361,9 +388,9 @@ export default function FileBrowser({
 
   if (collapsed) return null;
 
-  return (
-    <>
-      {/* Desktop: inline sidebar */}
+  if (isDesktop) {
+    return (
+      /* Desktop: inline sidebar */
       <div className="hidden md:flex flex-col border-l border-[var(--border)] bg-[var(--bg-secondary)] w-80 shrink-0 overflow-y-auto">
         {/* Header */}
         <div className="p-2 flex items-center justify-between border-b border-[var(--border)]">
@@ -434,8 +461,11 @@ export default function FileBrowser({
           {sessionId && <MoltTimeline sessionId={sessionId} collapsible />}
         </ErrorBoundary>
       </div>
+    );
+  }
 
-      {/* Mobile: overlay drawer */}
+  return (
+      /* Mobile: overlay drawer */
       <div className="md:hidden">
         <div
           className="fixed inset-0 z-40 bg-[var(--bg-overlay)] backdrop-blur-sm animate-fade-in"
@@ -495,7 +525,6 @@ export default function FileBrowser({
           </div>
         </div>
       </div>
-    </>
   );
 }
 

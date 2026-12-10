@@ -57,7 +57,7 @@ async def list_tree(
             raise HTTPException(status_code=404, detail="Path not found")
         if not target.is_dir():
             raise HTTPException(status_code=400, detail="Not a directory")
-        return _build_tree(target, target, depth=depth, absolute=True)
+        return await asyncio.to_thread(_build_tree, target, target, depth, True)
 
     workspace = settings.workspace.resolve()
     target = _resolve_path(workspace, path.lstrip("/"))
@@ -67,7 +67,10 @@ async def list_tree(
         raise HTTPException(status_code=404, detail="Path not found")
     if not target.is_dir():
         raise HTTPException(status_code=400, detail="Not a directory")
-    return _build_tree(target, workspace, depth=depth)
+    return await asyncio.to_thread(_build_tree, target, workspace, depth, False)
+
+
+_MAX_TREE_ENTRIES = 500
 
 
 def _build_tree(dir_path: Path, base: Path, depth: int, absolute: bool = False) -> list[dict]:
@@ -75,17 +78,24 @@ def _build_tree(dir_path: Path, base: Path, depth: int, absolute: bool = False) 
         return []
     entries: list[dict] = []
     try:
-        for child in sorted(dir_path.iterdir()):
+        with os.scandir(dir_path) as it:
+            scanned = sorted(it, key=lambda e: e.name)
+        for child in scanned:
+            if len(entries) >= _MAX_TREE_ENTRIES:
+                break
             name = child.name
             if name.startswith(".") and name != ".crabagent":
                 continue
-            rel = str(child.resolve()) if absolute else str(child.relative_to(base))
-            is_dir = child.is_dir()
+            try:
+                is_dir = child.is_dir(follow_symlinks=False)
+                rel = os.path.abspath(child.path) if absolute else os.path.relpath(child.path, str(base))
+            except OSError:
+                continue
             entry: dict = {"name": name, "path": rel, "type": "directory" if is_dir else "file"}
-            if is_dir and depth > 1:
-                entry["children"] = _build_tree(child, base, depth - 1, absolute)
+            if is_dir and depth > 1 and name not in _SEARCH_SKIP_DIRS:
+                entry["children"] = _build_tree(Path(child.path), base, depth - 1, absolute)
             entries.append(entry)
-    except PermissionError:
+    except (PermissionError, OSError):
         pass
     return entries
 
@@ -222,7 +232,7 @@ async def read_file(
     from crabagent.core.collaboration.write_coordinator import version_bytes
 
     try:
-        raw = target.read_bytes()
+        raw = await asyncio.to_thread(target.read_bytes)
         content = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="File is not UTF-8 text")
@@ -451,14 +461,31 @@ async def stop_preview_session(
     return {"status": "stopped" if removed else "not_found", "token": token}
 
 
+async def _run_git_cmd(args: list[str], cwd: Path, timeout: float) -> tuple[bytes, bytes]:
+    """Run a git subprocess with guaranteed cleanup on timeout or cancellation."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=str(cwd),
+    )
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.communicate()
+
+
 @router.get("/git-status")
 async def git_status(
     workspace: str | None = Query(None, description="Absolute workspace path"),
     user: User = Depends(get_current_user),
 ):
     """Return git status and diff for the workspace if it's a git repo."""
-    import asyncio
-
     from crabagent.core.config import settings as _settings
 
     ws = Path(workspace).resolve() if workspace else _settings.workspace.resolve()
@@ -467,13 +494,7 @@ async def git_status(
 
     try:
         # git status --porcelain
-        proc = await asyncio.create_subprocess_exec(
-            "git", "status", "--porcelain",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(ws),
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        stdout, _ = await _run_git_cmd(["git", "status", "--porcelain"], ws, timeout=10)
         status_lines = stdout.decode("utf-8", errors="replace").splitlines()
 
         changes = []
@@ -493,13 +514,7 @@ async def git_status(
         # git diff --stat for changed lines summary
         diff_summary = ""
         if changes:
-            proc2 = await asyncio.create_subprocess_exec(
-                "git", "diff", "--stat",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(ws),
-            )
-            stdout2, _ = await asyncio.wait_for(proc2.communicate(), timeout=10)
+            stdout2, _ = await _run_git_cmd(["git", "diff", "--stat"], ws, timeout=10)
             diff_summary = stdout2.decode("utf-8", errors="replace").strip()
 
         return {"is_git": True, "changes": changes, "diff_summary": diff_summary}
@@ -516,8 +531,6 @@ async def git_diff(
     user: User = Depends(get_current_user),
 ):
     """Return git diff output for the workspace."""
-    import asyncio
-
     from crabagent.core.config import settings as _settings
 
     ws = Path(workspace).resolve() if workspace else _settings.workspace.resolve()
@@ -530,13 +543,7 @@ async def git_diff(
         # Check if the file is untracked (??). git diff doesn't show untracked files,
         # so we need to use --no-index against /dev/null.
         if path:
-            status_proc = await asyncio.create_subprocess_exec(
-                "git", "status", "--porcelain", "--", path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(ws),
-            )
-            status_stdout, _ = await asyncio.wait_for(status_proc.communicate(), timeout=10)
+            status_stdout, _ = await _run_git_cmd(["git", "status", "--porcelain", "--", path], ws, timeout=10)
             status_line = status_stdout.decode("utf-8", errors="replace").strip()
             if status_line.startswith("??"):
                 # Untracked file: diff against /dev/null to show full content as added
@@ -548,7 +555,7 @@ async def git_diff(
                         diff_text = f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n(file too large to display: {file_size} bytes)"
                         return {"is_git": True, "diff": diff_text, "truncated": True}
                     try:
-                        file_content = full_path.read_text("utf-8", errors="replace")
+                        file_content = await asyncio.to_thread(full_path.read_text, "utf-8", "replace")
                     except Exception:
                         file_content = "(binary file)"
                     diff_lines = [f"diff --git a/{path} b/{path}", "new file mode 100644",
@@ -570,13 +577,7 @@ async def git_diff(
         if path:
             args.extend(["--", path])
 
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(ws),
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+        stdout, stderr = await _run_git_cmd(args, ws, timeout=15)
         diff_text = stdout.decode("utf-8", errors="replace")
 
         # Truncate if too large
@@ -654,9 +655,9 @@ async def delete_entry(
     if not target.exists():
         raise HTTPException(status_code=404, detail="Path not found")
     if target.is_dir():
-        shutil.rmtree(target)
+        await asyncio.to_thread(shutil.rmtree, target)
     else:
-        target.unlink()
+        await asyncio.to_thread(target.unlink)
     return {"status": "ok", "path": req.path}
 
 

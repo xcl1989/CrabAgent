@@ -8,6 +8,30 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.7] — 修复后端事件循环卡死与前端连接池阻塞、iOS 体验大改版（2026-12-10）
+
+### 修复
+
+- **彻底修复后台记忆压缩反复导致整个服务卡死 15–17 秒的问题。**
+  - 将 `core/memory_batch_merge.py` 中 $O(N^2)$ 两两相似度计算抽为 `_find_candidate_pairs()` 并移至 `asyncio.to_thread()` 执行，同时按作用域预分组、复用 `SequenceMatcher.set_seq2()` 并加入长度比与 `quick_ratio()` 上界剪枝，650 条记忆耗时从主循环 ~15 秒降至工作线程 <0.7 秒。
+  - 加固 `_recall_without_embeddings()` 与合并决策解析：修复思考模型返回 `content=None` 引发的 `AttributeError`、将默认 `max_tokens` 提升至 4000 避免截断 JSON，并兼容已提供候选对的反转顺序 `[b, a]`（同时保留拒绝未提供 ID 的安全校验）。
+  - 在 `core/memory_compaction.py` 为后台 `schedule_compaction()` 增加 10 分钟失败冷却（`COMPACTION_FAILURE_COOLDOWN_SECONDS`），避免合并失败时每次写入记忆都立刻死循环重试。
+- **消除后端其余同步阻塞点与子进程泄漏。**
+  - `/api/files/tree` 改为 `asyncio.to_thread()` + `os.scandir()`，跳过大目录（`node_modules`、`build`、`dist` 等）的自动递归并限制单层数量；`/api/files/read` 与 `delete_entry` 的磁盘读写移入线程池。
+  - `/api/files/git-status` 与 `/api/files/git-diff` 在超时或取消时强制 `kill()` 并回收 `git` 子进程，防止僵尸进程堆积。
+  - 将 `web_scrape` 的 HTML 解析（Scrapling / lxml）与邮件 `test_connection` 的同步 socket 检测移入 `asyncio.to_thread()`。
+  - 为 `GET /api/providers/{name}/models` 增加 120 秒 TTL 缓存与并发合并（singleflight），并在供应商增删改时自动失效，避免切回窗口时并发拉取占满连接池。
+- **缓解 Electron / Chromium 下 HTTP/1.1 6 连接池在切换会话/工作区时被挤满的问题。**
+  - 修复 `FileBrowser` 同时挂载桌面端与移动端两套 DOM 导致每次切换双倍发出 `git-status` 和 `molts` 请求的问题，右侧栏折叠时不再拉取 `/api/files/tree`，并为 `FileBrowser`、`GitChanges`、`MoltTimeline` 补齐 `AbortController` 取消机制。
+  - 为 `WorkspaceSwitcher`、`useChatState`、`DesktopPet`、`ChatPage`（ACP 模型目录刷新）、`useModelSelector` 与 `BackgroundTasks` 补齐防重入锁或隐藏页暂停，防止慢响应时轮询请求堆积。
+
+### 改进
+
+- **iOS（`ios/`，仅源码）：对话界面、技能工作台、桌面/今日/笔记/记忆与全局搜索全面升级。**
+  - 全面优化 `ChatView`、`MarkdownMessageView`、`SkillsPanelView`、`DesktopSessionView`、`TodayView`、`NotesPanelView`、`MemoryPanelView`、`SettingsView` 与全局搜索，并同步增强 `AgentCore`（`SkillRuntime`、`SkillStore`、`ChatViewModel`）与 `ProviderKit`（`AnthropicAdapter`、`ChatCompletionsAdapter`、`SSEParser`、`KeychainCredentials`）。
+
+---
+
 ## [0.20.6] — ACP 原生图片转发、Google 账号验证引导与 iOS 修复（2026-12-09）
 
 ### 新增

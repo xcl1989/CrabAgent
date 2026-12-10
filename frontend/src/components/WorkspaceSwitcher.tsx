@@ -47,8 +47,10 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
 
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
-      if (document.visibilityState === "hidden") return;
+      if (inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
       try {
         const monitors = await getAgentMonitor();
         if (cancelled) return;
@@ -66,7 +68,7 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
           }
           return counts;
         });
-      } catch { /* Non-essential status indicator. */ }
+      } catch { /* Non-essential status indicator. */ } finally { inFlight = false; }
     };
     poll();
     const interval = setInterval(poll, 5000);
@@ -77,8 +79,10 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
   // (orange = waiting, red = failed, green pulse = working, blue = new result).
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
-      if (document.visibilityState === "hidden") return;
+      if (inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
       try {
         const { workspaces } = await getAttentionByWorkspace();
         if (cancelled) return;
@@ -100,7 +104,7 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
           }
           return map;
         });
-      } catch { /* Non-essential badge. */ }
+      } catch { /* Non-essential badge. */ } finally { inFlight = false; }
     };
     poll();
     const interval = setInterval(poll, 15000);

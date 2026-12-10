@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { RotateCcw, ChevronDown, ChevronUp, ChevronRight, Loader2, RefreshCw } from "lucide-react";
 import { Molt, MoltDiff, listMolts, getMoltDiff, rollbackMolt } from "../api/sessions";
 import { formatTimeShort } from "../api/time";
@@ -20,21 +20,30 @@ export default function MoltTimeline({ sessionId, collapsible }: Props) {
   const [confirmTarget, setConfirmTarget] = useState<string | null>(null);
   const [rolling, setRolling] = useState(false);
   const [refreshing, setRefreshing] = useState(true);
+  const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
     if (!sessionId) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setRefreshing(true);
     try {
-      const data = await listMolts(sessionId);
+      const data = await listMolts(sessionId, controller.signal);
+      if (controller.signal.aborted) return;
       setMolts(data);
     } catch {
+      if (controller.signal.aborted) return;
       setMolts([]);
     }
-    setRefreshing(false);
+    if (!controller.signal.aborted) setRefreshing(false);
   }, [sessionId]);
 
   useEffect(() => {
     load();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [load]);
 
   const handleToggle = async (moltId: string) => {

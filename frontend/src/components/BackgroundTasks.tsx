@@ -32,7 +32,8 @@ export function BackgroundTasks({ sessionId, activeBranch, mobile = false }: { s
     generation.current++;
     branch.current = "";
     setDeliveries([]); setTasks([]); setGroups([]); setGroupDetail(null); setDetail(null); setSemantic(null); setDeleteOpen(false); setConsentOpen(false); setPassword(""); setConsent(false); setError(""); setDeliveryNotice(""); setBusy(false);
-    const refresh = async () => {
+    const refresh = async (fromTimer = false) => {
+      if (fromTimer && document.visibilityState === "hidden") return;
       const sequence = ++requestSequence.current;
       try {
         const [data, groupData, inbox] = await Promise.all([listBackgroundTasks(sessionId), listBackgroundGroups(sessionId), listDeliveries(sessionId)]);
@@ -56,8 +57,8 @@ export function BackgroundTasks({ sessionId, activeBranch, mobile = false }: { s
         }
       }
     };
-    void refresh();
-    const timer = window.setInterval(refresh, 5000);
+    void refresh(false);
+    const timer = window.setInterval(() => void refresh(true), 5000);
     return () => { alive = false; generation.current++; window.clearInterval(timer); };
   }, [sessionId, activeBranch]);
 

@@ -259,8 +259,8 @@ export interface MoltDiff {
   diff: string;
 }
 
-export function listMolts(sessionId: string): Promise<Molt[]> {
-  return api.get(`/sessions/${sessionId}/molts`);
+export function listMolts(sessionId: string, signal?: AbortSignal): Promise<Molt[]> {
+  return api.get(`/sessions/${sessionId}/molts`, undefined, signal);
 }
 
 export function getMolt(sessionId: string, moltId: string): Promise<Molt> {

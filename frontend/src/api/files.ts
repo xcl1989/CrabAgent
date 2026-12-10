@@ -15,12 +15,12 @@ export interface FileContent {
   message?: string;
 }
 
-export async function getTree(path: string = "", depth: number = 5, absolute: boolean = false): Promise<FileEntry[]> {
+export async function getTree(path: string = "", depth: number = 5, absolute: boolean = false, signal?: AbortSignal): Promise<FileEntry[]> {
   const params = new URLSearchParams();
   if (path) params.set("path", path);
   params.set("depth", String(depth));
   if (absolute) params.set("absolute", "true");
-  return api.get<FileEntry[]>(`/files/tree?${params}`);
+  return api.get<FileEntry[]>(`/files/tree?${params}`, undefined, signal);
 }
 
 export async function searchFiles(query: string, absolute: boolean = false, limit: number = 200, path?: string, signal?: AbortSignal): Promise<FileEntry[]> {
@@ -112,10 +112,10 @@ export interface GitDiffResult {
   error?: string;
 }
 
-export async function getGitStatus(workspace?: string): Promise<GitStatusResult> {
+export async function getGitStatus(workspace?: string, signal?: AbortSignal): Promise<GitStatusResult> {
   const params = new URLSearchParams();
   if (workspace) params.set("workspace", workspace);
-  return api.get<GitStatusResult>(`/files/git-status?${params}`);
+  return api.get<GitStatusResult>(`/files/git-status?${params}`, undefined, signal);
 }
 
 export async function getGitDiff(path?: string, cached?: boolean, workspace?: string): Promise<GitDiffResult> {

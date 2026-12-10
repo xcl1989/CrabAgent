@@ -670,18 +670,27 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   useEffect(() => {
     if (!isAcp) return;
     let cancelled = false;
+    let inFlight = false;
 
-    const load = () =>
-      getAcpModelCatalogue(selectedAgent)
+    const load = () => {
+      if (inFlight) return;
+      inFlight = true;
+      return getAcpModelCatalogue(selectedAgent)
         .then((catalogue) => {
           if (!cancelled) setAcpResult({ agent: selectedAgent, catalogue });
         })
         .catch(() => {
           if (!cancelled) setAcpResult({ agent: selectedAgent, catalogue: { available: false, models: [], thinking_levels: [], default_model: "", default_thinking_level: "", usage: null } });
+        })
+        .finally(() => {
+          inFlight = false;
         });
+    };
 
     load();
-    const timer = window.setInterval(load, 60_000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") load();
+    }, 60_000);
     const onFocus = () => load();
     window.addEventListener("focus", onFocus);
     return () => {

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import time
+
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -19,6 +22,20 @@ from crabagent.core.provider_store import (
 from crabagent.serve.deps import get_current_user
 
 router = APIRouter(prefix="/providers", tags=["providers"])
+
+# Short TTL cache + in-flight coalescing for upstream /models fetches so
+# window-focus refreshes do not block Chromium's 6-connection HTTP/1.1 pool.
+_MODELS_CACHE_TTL = 120.0
+_models_cache: dict[tuple, tuple[float, list[dict]]] = {}
+_models_inflight: dict[tuple, asyncio.Task] = {}
+
+
+def _invalidate_provider_models_cache(name: str | None = None) -> None:
+    if name is None:
+        _models_cache.clear()
+        return
+    for key in [k for k in _models_cache if k[0] == name]:
+        _models_cache.pop(key, None)
 
 
 class ProviderResponse(BaseModel):
@@ -187,6 +204,7 @@ async def create_provider_endpoint(req: CreateProviderRequest, user: User = Depe
         base_url=base_url,
         is_default=req.is_default,
     )
+    _invalidate_provider_models_cache(req.name)
     return _to_response(p)
 
 
@@ -221,6 +239,7 @@ async def update_provider_endpoint(name: str, req: UpdateProviderRequest, user: 
                 row.extra = _json.dumps(extra)
                 await session.commit()
                 await session.refresh(row)
+                _invalidate_provider_models_cache(name)
                 return _to_response(row)
 
     updates = {
@@ -234,6 +253,7 @@ async def update_provider_endpoint(name: str, req: UpdateProviderRequest, user: 
     p = await update_provider(name, **updates)
     if not p:
         raise HTTPException(status_code=404, detail="Provider not found")
+    _invalidate_provider_models_cache(name)
     # _to_response expects a ProviderConfig row, but update_provider returns ProviderInfo
     # Reconstruct response manually
     extra = existing.extra or {}
@@ -260,6 +280,7 @@ async def delete_provider_endpoint(name: str, user: User = Depends(get_current_u
     ok = await delete_provider(name)
     if not ok:
         raise HTTPException(status_code=404, detail="Provider not found")
+    _invalidate_provider_models_cache(name)
 
 
 @router.get("/{name}/models")
@@ -315,43 +336,63 @@ async def get_provider_models(name: str, user: User = Depends(get_current_user))
                 models.append({"id": mid, "owned_by": "custom"})
         return models
 
-    models = []
+    extra_models = tuple(p.extra.get("extra_models", []) or ())
+    cache_key = (name, p.provider_type, p.base_url or "", extra_models)
+    now = time.monotonic()
+    cached = _models_cache.get(cache_key)
+    if cached is not None and now - cached[0] < _MODELS_CACHE_TTL:
+        return [dict(m) for m in cached[1]]
 
-    # Fetch from provider API
-    try:
-        from crabagent.core.proxy import resolve_llm_proxy
+    async def _fetch_upstream() -> list[dict]:
+        fetched: list[dict] = []
+        try:
+            from crabagent.core.proxy import resolve_llm_proxy
 
-        proxy = await resolve_llm_proxy(p)
-        client_kwargs = {"timeout": 15.0}
-        if proxy:
-            client_kwargs["proxy"] = proxy
-        headers = {"Authorization": f"Bearer {p.api_key}"}
-        if p.provider_type == "opencode-go":
-            # OpenCode Go rejects requests missing x-opencode-session
-            # (see provider_store.opencode_extra_headers).
-            from crabagent.core.provider_store import opencode_extra_headers
+            proxy = await resolve_llm_proxy(p)
+            client_kwargs: dict = {"timeout": 10.0}
+            if proxy:
+                client_kwargs["proxy"] = proxy
+            headers = {"Authorization": f"Bearer {p.api_key}"}
+            if p.provider_type == "opencode-go":
+                # OpenCode Go rejects requests missing x-opencode-session
+                # (see provider_store.opencode_extra_headers).
+                from crabagent.core.provider_store import opencode_extra_headers
 
-            headers.update(opencode_extra_headers())
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.get(
-                f"{p.base_url}/models",
-                headers=headers,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        for m in data.get("data", []):
-            mid = m.get("id", "")
-            if mid:
-                models.append({"id": mid, "owned_by": m.get("owned_by", "")})
-    except Exception as e:
-        # If API fails but we have extra_models, still return those
-        if not p.extra.get("extra_models"):
-            raise HTTPException(status_code=502, detail=f"Failed to fetch models: {e}")
+                headers.update(opencode_extra_headers())
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.get(
+                    f"{p.base_url}/models",
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            for m in data.get("data", []):
+                mid = m.get("id", "")
+                if mid:
+                    fetched.append({"id": mid, "owned_by": m.get("owned_by", "")})
+        except Exception as e:
+            # If API fails but we have extra_models, still return those
+            if not extra_models:
+                raise HTTPException(status_code=502, detail=f"Failed to fetch models: {e}")
 
-    # Merge extra_models (user-defined, not returned by API)
-    existing_ids = {m["id"] for m in models}
-    for mid in p.extra.get("extra_models", []):
-        if mid and mid not in existing_ids:
-            models.append({"id": mid, "owned_by": "custom"})
+        # Merge extra_models (user-defined, not returned by API)
+        existing_ids = {m["id"] for m in fetched}
+        for mid in extra_models:
+            if mid and mid not in existing_ids:
+                fetched.append({"id": mid, "owned_by": "custom"})
+        _models_cache[cache_key] = (time.monotonic(), fetched)
+        return fetched
 
-    return models
+    task = _models_inflight.get(cache_key)
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch_upstream())
+        _models_inflight[cache_key] = task
+
+        def _cleanup(_done: asyncio.Task, _key=cache_key) -> None:
+            if _models_inflight.get(_key) is _done:
+                _models_inflight.pop(_key, None)
+
+        task.add_done_callback(_cleanup)
+
+    models = await asyncio.shield(task)
+    return [dict(m) for m in models]

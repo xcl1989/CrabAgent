@@ -427,8 +427,10 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       return monitorApi;
     };
 
+    let monitorInFlight = false;
     const interval = setInterval(async () => {
-      if (document.visibilityState === "hidden") return;
+      if (monitorInFlight || document.visibilityState === "hidden") return;
+      monitorInFlight = true;
       try {
         const { getAgentMonitor } = await getMonitor();
         const monitors = await getAgentMonitor();
@@ -495,6 +497,8 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
         prevRunningRef.current = nowRunning;
       } catch {
         // Silently ignore monitor errors
+      } finally {
+        monitorInFlight = false;
       }
     }, 5000); // Check every 5 seconds
 

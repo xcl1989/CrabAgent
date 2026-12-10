@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import tempfile
+from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -21,6 +23,55 @@ logger = logging.getLogger(__name__)
 def _identity(row):
     scope = row.scope or ("workspace" if row.workspace_path else "global")
     return (row.user_id, row.memory_type, scope, row.workspace_path or "", row.agent_name or "")
+
+
+def _find_candidate_pairs(items: list[dict], vectors: dict, cosine_similarity) -> list[tuple[float, dict, dict]]:
+    """Find semantically or lexically similar same-scope pairs (runs off the event loop).
+
+    Groups by scope identity first and applies mathematical upper-bound pruning
+    (length ratio and SequenceMatcher.quick_ratio) before computing exact
+    SequenceMatcher.ratio(), avoiding multi-second O(N^2 * L^2) stalls.
+    """
+    by_identity: dict[tuple, list[tuple[dict, str, int]]] = defaultdict(list)
+    for item in items:
+        text_content = item["content"]
+        by_identity[item["identity"]].append((item, text_content.lower(), len(text_content)))
+
+    pairs: list[tuple[float, dict, dict]] = []
+    for group in by_identity.values():
+        if len(group) < 2:
+            continue
+        sm = SequenceMatcher(None, "", "")
+        for i, (left, low_a, len_a) in enumerate(group):
+            vec_a = vectors[left["id"]]
+            seq2_ready = False
+            for right, low_b, len_b in group[i + 1 :]:
+                total_len = len_a + len_b
+                if total_len > 2900:
+                    continue
+                vec_b = vectors[right["id"]]
+                similarity = float(cosine_similarity(vec_a, vec_b)) if vec_a is not None and vec_b is not None else 0.0
+                max_lexical = (2.0 * min(len_a, len_b) / total_len) if total_len > 0 else 1.0
+                lexical = 0.0
+                if similarity >= 0.84:
+                    if max_lexical > similarity:
+                        if not seq2_ready:
+                            sm.set_seq2(low_a)
+                            seq2_ready = True
+                        sm.set_seq1(low_b)
+                        if sm.quick_ratio() > similarity:
+                            lexical = sm.ratio()
+                    pairs.append((max(similarity, lexical), left, right))
+                elif max_lexical >= 0.85:
+                    if not seq2_ready:
+                        sm.set_seq2(low_a)
+                        seq2_ready = True
+                    sm.set_seq1(low_b)
+                    if sm.quick_ratio() >= 0.85:
+                        lexical = sm.ratio()
+                        if lexical >= 0.85:
+                            pairs.append((max(similarity, lexical), left, right))
+    return pairs
 
 
 async def _recall_without_embeddings(items, vectors, model, params, report, *, extra_kwargs: dict | None = None):
@@ -47,7 +98,7 @@ async def _recall_without_embeddings(items, vectors, model, params, report, *, e
             model=model,
             **params,
             temperature=0,
-            **(extra_kwargs if extra_kwargs is not None else {"max_tokens": 1000}),
+            **(extra_kwargs if extra_kwargs is not None else {"max_tokens": 4000}),
             messages=[
                 {
                     "role": "system",
@@ -61,7 +112,7 @@ async def _recall_without_embeddings(items, vectors, model, params, report, *, e
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
         )
-        raw = response.choices[0].message.content.strip()
+        raw = (response.choices[0].message.content or "").strip()
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         start = raw.find("{")
@@ -75,11 +126,16 @@ async def _recall_without_embeddings(items, vectors, model, params, report, *, e
         ):
             raise ValueError("Invalid candidate pairs")
         allowed = {(a["id"], b["id"]): (a, b) for a, b in batch}
+        seen: set[tuple[int, int]] = set()
         for pair in candidates:
-            key = tuple(pair)
-            if key not in allowed:
+            key = (pair[0], pair[1])
+            rev = (pair[1], pair[0])
+            canonical = key if key in allowed else (rev if rev in allowed else None)
+            if canonical is None:
                 raise ValueError("Candidate pair was not supplied")
-            recalled.append(allowed[key])
+            if canonical not in seen:
+                seen.add(canonical)
+                recalled.append(allowed[canonical])
         report(stage="matching", completed=batch_index + 1, total=None)
     return recalled, next(iterator, None) is not None
 
@@ -119,7 +175,7 @@ async def semantic_consolidate(
     if getattr(provider, "provider_type", "") == "gemini-subscription":
         return {"status": "unavailable", "reason": "retired_provider", "merged": 0}
     model = resolve_model_for_provider(provider, model)
-    extra_kwargs = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 1000}
+    extra_kwargs = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 4000}
     import base64
 
     current_model = get_model_name()
@@ -169,18 +225,7 @@ async def semantic_consolidate(
                 vectors[item["id"]] = None
         report(stage="embedding", completed=len(vectors), total=len(items))
     report(stage="matching", completed=0, total=len(items))
-    pairs = []
-    for i, left in enumerate(items):
-        for right in items[i + 1 :]:
-            if left["identity"] != right["identity"]:
-                continue
-            if len(left["content"]) + len(right["content"]) > 2900:
-                continue
-            a, b = vectors[left["id"]], vectors[right["id"]]
-            similarity = float(cosine_similarity(a, b)) if a is not None and b is not None else 0.0
-            lexical = SequenceMatcher(None, left["content"].lower(), right["content"].lower()).ratio()
-            if similarity >= 0.84 or lexical >= 0.85:
-                pairs.append((max(similarity, lexical), left, right))
+    pairs = await asyncio.to_thread(_find_candidate_pairs, items, vectors, cosine_similarity)
     try:
         recalled, recall_incomplete = await _recall_without_embeddings(
             items, vectors, model, params, report, extra_kwargs=extra_kwargs
@@ -219,7 +264,7 @@ async def semantic_consolidate(
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
                 ],
             )
-            raw = response.choices[0].message.content.strip()
+            raw = (response.choices[0].message.content or "").strip()
             if raw.startswith("```"):
                 raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
             start = raw.find("{")
@@ -231,7 +276,9 @@ async def semantic_consolidate(
                 for pair in parsed["merge_pairs"]
                 if isinstance(pair, list) and len(pair) == 2 and all(isinstance(value, int) for value in pair)
             }
-            decisions.extend((a, b) for a, b in batch if (a["id"], b["id"]) in approved)
+            decisions.extend(
+                (a, b) for a, b in batch if (a["id"], b["id"]) in approved or (b["id"], a["id"]) in approved
+            )
             report(stage="deciding", completed=offset + len(batch), total=len(selected))
     except Exception:
         logger.exception("Semantic batch decision failed; no memories changed")

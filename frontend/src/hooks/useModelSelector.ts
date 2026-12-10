@@ -24,6 +24,7 @@ export function useModelSelector() {
   const [modelsError, setModelsError] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const lastLoadedAt = useRef(0);
+  const refreshInFlightRef = useRef(false);
 
   const refreshProviders = useCallback(async () => {
     setProvidersLoading(true);
@@ -54,6 +55,8 @@ export function useModelSelector() {
   /** Fetch every provider's model list. Silent unless `showSpinner`. */
   const refreshModels = useCallback(async (showSpinner = false) => {
     if (providers.length === 0) return;
+    if (refreshInFlightRef.current && !showSpinner) return;
+    refreshInFlightRef.current = true;
     if (showSpinner) setModelsLoading(true);
     setModelsError("");
 
@@ -82,6 +85,7 @@ export function useModelSelector() {
     } catch (err) {
       setModelsError(err instanceof Error ? err.message : String(err));
     } finally {
+      refreshInFlightRef.current = false;
       if (showSpinner) setModelsLoading(false);
     }
   }, [providers]);
