@@ -602,7 +602,7 @@ async def monitor_agents(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    logger.info("monitor_agents ENTER")
+    logger.debug("monitor_agents ENTER")
     active_agents = getattr(request.app.state, "active_agents", {})
     result = []
     now = time.time()
@@ -655,7 +655,7 @@ async def monitor_agents(
                 }
             )
 
-    logger.info("monitor_agents EXIT %d agents", len(result))
+    logger.debug("monitor_agents EXIT %d agents", len(result))
     return result
 
 

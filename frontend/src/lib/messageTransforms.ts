@@ -45,6 +45,15 @@ function asOrigin(value: unknown): ChatMessage["origin"] {
   return { agent_name: agentName, display_name: displayName, sub_agent_id: subAgentId };
 }
 
+/** Clear `isStreaming` on any open thinking block once the turn moves on. */
+function finalizeStreamingThinking(messages: ChatMessage[]): void {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === "thinking" && messages[i].isStreaming) {
+      messages[i] = { ...messages[i], isStreaming: false };
+    }
+  }
+}
+
 export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): ChatMessage[] {
   const updated = [...messages];
 
@@ -93,6 +102,7 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
 
   if (event.type === "text_delta") {
     const text = (event.data.text as string) || "";
+    finalizeStreamingThinking(updated);
     if (appendToLast(updated, (m) => m.role === "assistant" && !!m.isStreaming, text)) {
       return updated;
     }
@@ -105,19 +115,20 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
     if (appendToLast(updated, (m) => m.role === "thinking", text)) {
       return updated;
     }
-    updated.push({ id: `t-${Date.now()}`, role: "thinking", content: text });
+    updated.push({ id: `t-${Date.now()}`, role: "thinking", content: text, isStreaming: true });
     return updated;
   }
 
   if (event.type === "text_done") {
     const fullText = (event.data.text as string) || "";
-    // Finalise only the *last* streaming bubble. A turn may contain several
+    finalizeStreamingThinking(updated);
+    // Finalise only the *last* streaming assistant bubble. A turn may contain several
     // assistant bubbles (text → tool card → text); each receives its own
     // text_done carrying just its own text. Blanket-replacing every streaming
     // bubble with that text rendered the reply twice.
     let lastStreaming = -1;
     for (let i = updated.length - 1; i >= 0; i -= 1) {
-      if (updated[i].isStreaming) { lastStreaming = i; break; }
+      if (updated[i].role === "assistant" && updated[i].isStreaming) { lastStreaming = i; break; }
     }
     if (lastStreaming < 0) return updated;
     return updated.map((m, idx) =>
@@ -130,6 +141,7 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
     if (callId && messages.some((m) => m.id === `tc-${callId}`)) {
       return messages;
     }
+    finalizeStreamingThinking(updated);
     updated.push({
       id: callId ? `tc-${callId}` : `tc-${Date.now()}`,
       role: "tool_call",
@@ -188,15 +200,19 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
   if (event.type === "task_created") {
     const card = event.data as { task_id?: number; title?: string; deadline?: string; project?: string };
     if (card.task_id && card.title) {
-      const existingCard = updated.find((m) => m.task_card && m.task_card.task_id === card.task_id);
-      if (existingCard && existingCard.task_card) {
-        existingCard.task_card = {
-          ...existingCard.task_card,
-          title: card.title,
-          deadline: card.deadline || existingCard.task_card.deadline,
-          project: card.project || existingCard.task_card.project,
+      const existingIdx = updated.findIndex((m) => m.task_card && m.task_card.task_id === card.task_id);
+      if (existingIdx !== -1 && updated[existingIdx].task_card) {
+        const existingCard = updated[existingIdx];
+        updated[existingIdx] = {
+          ...existingCard,
+          task_card: {
+            ...existingCard.task_card!,
+            title: card.title,
+            deadline: card.deadline || existingCard.task_card!.deadline,
+            project: card.project || existingCard.task_card!.project,
+          },
         };
-        return [...updated];
+        return updated;
       }
       updated.push({
         id: `task-${card.task_id}-${Date.now()}`,
@@ -234,15 +250,24 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
         ? matchingResults.find((m) => m.task_result?.run_id === d.run_id)
         : matchingResults.slice().reverse().find((m) => !m.task_result?.run_id);
       if (existing && existing.task_result) {
-        existing.task_result.status = d.status!;
-        existing.task_result.title = d.title || existing.task_result.title;
-        existing.task_result.run_id = d.run_id ?? existing.task_result.run_id;
-        existing.task_result.result_summary = d.result_summary || existing.task_result.result_summary;
-        existing.task_result.warning_summary = d.warning_summary || existing.task_result.warning_summary;
-        existing.task_result.verification_status = d.verification_status || existing.task_result.verification_status;
-        existing.task_result.files = d.files || existing.task_result.files;
-        existing.task_result.checks = d.checks || existing.task_result.checks;
-        return [...updated];
+        const existingIdx = updated.indexOf(existing);
+        if (existingIdx !== -1) {
+          updated[existingIdx] = {
+            ...existing,
+            task_result: {
+              ...existing.task_result,
+              status: d.status!,
+              title: d.title || existing.task_result.title,
+              run_id: d.run_id ?? existing.task_result.run_id,
+              result_summary: d.result_summary || existing.task_result.result_summary,
+              warning_summary: d.warning_summary || existing.task_result.warning_summary,
+              verification_status: d.verification_status || existing.task_result.verification_status,
+              files: d.files || existing.task_result.files,
+              checks: d.checks || existing.task_result.checks,
+            },
+          };
+        }
+        return updated;
       }
       if (terminal) {
         updated.push({
@@ -267,12 +292,20 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
   }
 
   if (event.type === "agent_error") {
+    finalizeStreamingThinking(updated);
     const errorInfo = event.data.error_info as ChatMessage["error_info"] | undefined;
     const content = (event.data.error as string) || "Unknown error";
-    const existing = [...updated].reverse().find((m) => m.role === "error" && m.content === content);
-    if (existing) {
-      existing.error_info = errorInfo || existing.error_info;
-      return [...updated];
+    let existingIdx = -1;
+    for (let i = updated.length - 1; i >= 0; i -= 1) {
+      if (updated[i].role === "error" && updated[i].content === content) {
+        existingIdx = i;
+        break;
+      }
+    }
+    if (existingIdx !== -1) {
+      const existing = updated[existingIdx];
+      updated[existingIdx] = { ...existing, error_info: errorInfo || existing.error_info };
+      return updated;
     }
     updated.push({ id: `e-${Date.now()}`, role: "error", content, error_info: errorInfo });
     return updated;
@@ -297,12 +330,15 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
     }
 
     if (phase === "countdown") {
-      // Update existing retry message with countdown
+      // Update existing retry message with countdown (immutable so React.memo re-renders)
       const remaining = (event.data.remaining_seconds as number) || 0;
-      const existing = updated.find((m) => m.role === "retry");
-      if (existing) {
-        existing.retry_info = { phase: "countdown", message: msg, attempt, max_attempts: maxAttempts, remaining_seconds: remaining };
-        return [...updated];
+      const existingIdx = updated.findIndex((m) => m.role === "retry");
+      if (existingIdx !== -1) {
+        updated[existingIdx] = {
+          ...updated[existingIdx],
+          retry_info: { phase: "countdown", message: msg, attempt, max_attempts: maxAttempts, remaining_seconds: remaining },
+        };
+        return updated;
       }
       return updated;
     }
@@ -324,6 +360,7 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
     if (confirmId && messages.some((m) => m.confirm_id === confirmId)) {
       return messages;
     }
+    finalizeStreamingThinking(updated);
     updated.push({
       id: `cf-${confirmId || Date.now()}`,
       role: "tool_confirm",
@@ -341,6 +378,7 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
     if (inputId && messages.some((m) => m.confirm_id === inputId)) {
       return messages;
     }
+    finalizeStreamingThinking(updated);
     const opts = event.data.options as string[] | undefined;
     const recommended = typeof event.data.recommended === "string" ? (event.data.recommended as string) : undefined;
     const header = typeof event.data.header === "string" ? (event.data.header as string) : undefined;

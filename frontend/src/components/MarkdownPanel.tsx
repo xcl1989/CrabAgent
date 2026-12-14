@@ -13,6 +13,7 @@ type ViewMode = "split" | "source" | "preview";
 
 interface Props {
   filePath: string;
+  absolute?: boolean;
   className?: string;
   onClose?: () => void;
   sessionId?: string;
@@ -20,7 +21,7 @@ interface Props {
   collaborationBranch?: string;
 }
 
-export function MarkdownPanel({ filePath, className, onClose, sessionId, collaborationEnabled, collaborationBranch }: Props) {
+export function MarkdownPanel({ filePath, absolute = false, className, onClose, sessionId, collaborationEnabled, collaborationBranch }: Props) {
   const { t } = useTranslation();
   const [source, setSource] = useState("");
   const [version, setVersion] = useState("");
@@ -32,7 +33,7 @@ export function MarkdownPanel({ filePath, className, onClose, sessionId, collabo
   const [error, setError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const externalChange = useExternalFileVersion(filePath, version);
+  const externalChange = useExternalFileVersion(filePath, version, absolute);
   useEffect(() => {
     if (externalChange) setError("文件已被其他程序修改；保存时会检查冲突，请先比较或重新读取。");
   }, [externalChange]);
@@ -44,7 +45,7 @@ export function MarkdownPanel({ filePath, className, onClose, sessionId, collabo
     let cancelled = false;
     setLoading(true);
     setError(null);
-    readFile(filePath)
+    readFile(filePath, absolute)
       .then((res) => {
         if (cancelled) return;
         setSource(res.content);
@@ -61,14 +62,14 @@ export function MarkdownPanel({ filePath, className, onClose, sessionId, collabo
     return () => {
       cancelled = true;
     };
-  }, [filePath]);
+  }, [filePath, absolute]);
 
   // ── Save ───────────────────────────────────────────────────
   const handleSave = useCallback(async () => {
     if (!dirty) return;
     setSaving(true);
     try {
-      const result = await saveFile(filePath, source, false, version, sessionId);
+      const result = await saveFile(filePath, source, absolute, version, sessionId);
       setVersion(result.version);
       setOriginalSource(source);
       setDirty(false);
@@ -78,7 +79,7 @@ export function MarkdownPanel({ filePath, className, onClose, sessionId, collabo
     } finally {
       setSaving(false);
     }
-  }, [dirty, filePath, source, version, sessionId]);
+  }, [dirty, filePath, source, absolute, version, sessionId]);
 
   // ── Keyboard shortcuts (Cmd/Ctrl+S) ────────────────────────
   useEffect(() => {

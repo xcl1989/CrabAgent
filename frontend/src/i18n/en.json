@@ -35,7 +35,9 @@
     "noResults": "No results",
     "more": "More",
     "settings": "Settings",
-    "saved": "Saved"
+    "saved": "Saved",
+    "copy": "Copy",
+    "copied": "Copied"
   },
   "login": {
     "title": "CrabAgent",
@@ -48,7 +50,7 @@
     "passwordPlaceholder": "At least 6 characters",
     "createAccount": "Create Account",
     "defaultHint": "Default: admin / xcl1989",
-    "version": "v0.9.8 · Local-first AI agent platform"
+    "version": "v0.20.7 · Local-first AI agent platform"
   },
   "chat": {
     "memoryReferences": "Memory sent with this turn ({{count}})",
@@ -217,6 +219,9 @@
     "envFormat": "Env must be a JSON object, e.g. {\"KEY\": \"value\"}",
     "headersFormat": "Headers must be a JSON object",
     "addFailed": "Failed to add MCP server",
+    "connect": "Connect",
+    "reconnect": "Reconnect",
+    "deleted": "MCP server deleted",
     "deleteConfirm": "Delete MCP server \"{{name}}\"?",
     "connected": "Connected",
     "disconnected": "Disconnected",
@@ -401,9 +406,20 @@
     "multiSelectHint": "multi-select",
     "fromSubAgent": "from {{name}}",
     "recommendedTag": "Recommended",
+    "heatmapTitle": "Yearly Usage Heatmap",
+    "heatmapDaily": "Daily",
+    "heatmapWeekly": "Weekly",
+    "heatmapCumulative": "Cumulative",
+    "heatmapLess": "Less",
+    "heatmapMore": "More",
+    "branch": "Branch",
     "branchFromHere": "Branch from here",
     "reconnecting": "Reconnecting…",
     "thinking": "Thinking…",
+    "thoughtProcess": "Thought process",
+    "thinkingWord": "{{count}} word",
+    "thinkingWords": "{{count}} words",
+    "thinkingChars": "{{count}} chars",
     "approvalWantsTo": "{{agent}} wants to run a command",
     "approvalUnknownAgent": "An external agent",
     "approvalDetails": "Details",

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -9,7 +9,7 @@ import {
   getCurrentWorkspace, listWorkspaces, reorderWorkspaces, updateWorkspacePreference,
   type WorkspaceInfo,
 } from "../api/sessions";
-import { getAgentMonitor } from "../api/monitor";
+import { getAgentMonitor, type AgentMonitorInfo } from "../api/monitor";
 import { getAttentionByWorkspace, type WorkspaceAttention } from "../api/work";
 import { cn } from "../lib/cn";
 import DirectoryPicker from "./DirectoryPicker";
@@ -19,20 +19,22 @@ interface Props {
   current: string;
   onChange: (workspace: string) => void;
   onOverlayChange?: (open: boolean) => void;
+  /** Optional monitor list shared from parent (skips redundant 5s /agents/monitor polling). */
+  activeMonitors?: AgentMonitorInfo[];
 }
 
 function workspaceName(workspace: string): string {
   return workspace.split("/").pop() || workspace;
 }
 
-export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }: Props) {
+export default function WorkspaceSwitcher({ current, onChange, onOverlayChange, activeMonitors }: Props) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [currentWorkspacePath, setCurrentWorkspacePath] = useState("");
   const [showPicker, setShowPicker] = useState(false);
   const [showManager, setShowManager] = useState(false);
-  const [activeByWorkspace, setActiveByWorkspace] = useState<Record<string, number>>({});
+  const [polledActiveByWorkspace, setPolledActiveByWorkspace] = useState<Record<string, number>>({});
   const [attentionByWorkspace, setAttentionByWorkspace] = useState<Record<string, WorkspaceAttention>>({});
   const [draggedWorkspace, setDraggedWorkspace] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
@@ -46,6 +48,7 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
   useEffect(() => { getCurrentWorkspace().then((r) => setCurrentWorkspacePath(r.workspace)).catch(() => {}); }, []);
 
   useEffect(() => {
+    if (activeMonitors !== undefined) return;
     let cancelled = false;
     let inFlight = false;
     const poll = async () => {
@@ -60,7 +63,7 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
             counts[monitor.workspace] = (counts[monitor.workspace] || 0) + 1;
           }
         }
-        setActiveByWorkspace((prev) => {
+        setPolledActiveByWorkspace((prev) => {
           const prevKeys = Object.keys(prev);
           const nextKeys = Object.keys(counts);
           if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === counts[k])) {
@@ -73,7 +76,18 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange }
     poll();
     const interval = setInterval(poll, 5000);
     return () => { cancelled = true; clearInterval(interval); };
-  }, []);
+  }, [activeMonitors !== undefined]);
+
+  const activeByWorkspace = useMemo(() => {
+    if (activeMonitors === undefined) return polledActiveByWorkspace;
+    const counts: Record<string, number> = {};
+    for (const monitor of activeMonitors) {
+      if (monitor.workspace && monitor.status === "running") {
+        counts[monitor.workspace] = (counts[monitor.workspace] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [activeMonitors, polledActiveByWorkspace]);
 
   // Trusted work system: highest-priority attention per workspace
   // (orange = waiting, red = failed, green pulse = working, blue = new result).

@@ -35,7 +35,9 @@
     "noResults": "暂无结果",
     "more": "更多",
     "settings": "设置",
-    "saved": "已保存"
+    "saved": "已保存",
+    "copy": "复制",
+    "copied": "已复制"
   },
   "login": {
     "title": "CrabAgent",
@@ -48,7 +50,7 @@
     "passwordPlaceholder": "至少 6 个字符",
     "createAccount": "创建账号",
     "defaultHint": "默认：admin / xcl1989",
-    "version": "v0.9.8 · 本地优先的 AI Agent 平台"
+    "version": "v0.20.7 · 本地优先的 AI Agent 平台"
   },
   "chat": {
     "memoryReferences": "本轮已发送的记忆（{{count}} 条）",
@@ -217,6 +219,9 @@
     "envFormat": "环境变量必须是 JSON 对象，如 {\"KEY\": \"value\"}",
     "headersFormat": "请求头必须是 JSON 对象",
     "addFailed": "添加 MCP 服务器失败",
+    "connect": "连接",
+    "reconnect": "重新连接",
+    "deleted": "MCP 服务器已删除",
     "deleteConfirm": "删除 MCP 服务器「{{name}}」？",
     "connected": "已连接",
     "disconnected": "未连接",
@@ -407,9 +412,14 @@
     "heatmapCumulative": "累计",
     "heatmapLess": "少",
     "heatmapMore": "多",
+    "branch": "分支",
     "branchFromHere": "从此处分支",
     "reconnecting": "重新连接中…",
     "thinking": "思考中…",
+    "thoughtProcess": "思考过程",
+    "thinkingWord": "{{count}} 词",
+    "thinkingWords": "{{count}} 词",
+    "thinkingChars": "{{count}} 字",
     "approvalWantsTo": "{{agent}} 想执行一条命令",
     "approvalUnknownAgent": "外部 Agent",
     "approvalDetails": "详情",

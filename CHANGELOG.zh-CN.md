@@ -8,6 +8,38 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.8] — 前后端体验与流式稳定性全面优化、移动端工作区白名单及 iOS 桌面会话升级（2026-12-14）
+
+### 新增
+
+- **手机连接（Mobile Link）工作区白名单与增强 Handoff 控制。**
+  - 在 `/api/pairing/config` 新增 `allowed_workspaces` 允许访问工作区白名单配置，`/api/mobile/capabilities` 与 `/api/handoff` 统一走 `resolve_mobile_workspaces` 校验，并在前端 `MobileLinkPanel.tsx` 提供配置界面。
+  - `/api/handoff`（JSON 与 multipart）新增 `provider` 与 `reasoning_effort` 参数透传，并通过 `core/acp/setup.py` 的 `evaluate_availability` 统一桌面端与移动端对 ACP Agent 可用状态的判断。
+- **iOS（`ios/`，仅源码）：桌面会话内切换 Agent / 模型 / 思考强度与内联审批。**
+  - 升级 `DesktopSessionView`、`DesktopView`、`DesktopHandoffSheet`、`DesktopTaskView`、`DesktopLink` 与 `DesktopEventStream`，支持在会话顶部直接切换桌面 Agent（含 ACP）、模型与思考强度，并在会话内实时弹出待审批权限与提问的内联处理横幅。
+
+### 改进
+
+- **前端对话渲染、输入交互与工作区面板全面打磨。**
+  - 将大模型回复底部的「复制 / 重试 / 分支」操作栏收敛到每轮会话末尾（且仅最新一轮与错误消息提供「重试」），本地化按钮文案，并将回底按钮移出滚动文档流避免抖动。
+  - 思考块长度统计改为中文按字、英文按词并带明确单位（`textMetrics.ts`），同时区分流式中的「思考中…」与已完成的「思考过程」状态。
+  - 优化 `CodeBlock`（长代码块折叠与双 `<code>` 修复）、`RichMarkdown`（表格横向滚动与图片灯箱）、`ToolResultRender`（移动端竖排 Diff 与截断展开）、`ChatInput`（纯附件发送、分会话草稿与中文输入法防护）、`SessionList`（搜索/IME/触控菜单）、`ModelSelector` / `AcpModelPicker` 及 `MessageItem`（工具/思考状态指示与展开箭头）。
+  - 全局 SSE 合并至 `WorkStatusProvider` 单连接，补齐 `useSSE` 断线重连追帧与 `session_updated` 实时刷新标题。
+  - 工作区与设置页升级：Work 模式左侧对话栏支持拖拽调宽、`CodePanel` 多标签切换不再卸载重建、`FileTree` 改为原地刷新与 `ConfirmDialog`、`DocumentPanel` 去重顶栏并在忙碌时暂停外部变更轮询、统一 Hash 路由同步、从 `ProviderPanel` 彻底移除已退役的 `gemini-subscription` OAuth 界面，并完善 `SettingsPage`、`AgentsPage`、`MemoryPage`、`UsagePage`、`CalendarPage`、`PetsSettingsPanel` 与 `MobileConsole` 的交互细节。
+- **ACP 权限展示与 GPT-6 模型列表同步。**
+  - `core/acp/permission.py` 从 `rawInput` 提取 `CommandLine` 与文件路径，使审批卡片展示完整命令与目标文件。
+  - 更新 `core/provider_store.py` 与 `core/agent/token_limits.py` 中的 ChatGPT Plus 兜底模型列表（新增 `gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-6.2-astra`）及 872K 上下文上限。
+
+### 修复
+
+- **后端 SSE 投递、中断落库、定时任务收口与接口边界问题。**
+  - 修复 `/events/global` 活跃连接 120 秒被误回收的问题，扩大关键 SSE 事件保护集且队列溢出时不再驱逐在线连接。
+  - 为 `_start_prompt` 加 `_session_locks` 防并发启动竞争，将 `persistence.finalize()` 提前至 `AGENT_END` 之前；`asyncio.CancelledError` 中断时保留已生成的部分正文与思考内容；确认/提问超时后通过 `REQUEST_RESOLVED` 自动清理卡片并完整保留 `USER_INPUT_REQUEST` 元数据；允许兜底标题被异步升级并广播 `SESSION_UPDATED`；将 FTS 索引移出落库主路径。
+  - 修复 `SchedulerService` 从未发出 `AGENT_END` / `AGENT_ERROR` 终止事件（含 600 秒超时取消）导致定时运行在重启前长期残留为「处理中」幽灵项的问题；优化 `recover_interrupted_state()`，手机 handoff 外层追踪任务重启恢复时若同会话关联子任务已交付成果，自动继承摘要为 `partial` 而非误标失败。
+  - 修复 `PATCH /providers/{name}` 提前返回导致后续字段无法更新的 Bug、修复 `POST /sessions/{id}/compress` 的 `session_id` 与 SSE 流问题、加固 `/files/download` 空载荷与已吊销设备校验并将上传移入线程池，同时为 `GET /sessions` 增加 `limit`/`offset` 分页参数。
+
+---
+
 ## [0.20.7] — 修复后端事件循环卡死与前端连接池阻塞、iOS 体验大改版（2026-12-10）
 
 ### 修复

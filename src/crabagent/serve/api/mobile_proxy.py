@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import ipaddress
-from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,8 +16,8 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from crabagent.core.database import AgentProfile, AppSetting, Conversation, User, get_db
-from crabagent.serve.api.pairing import load_link_config
+from crabagent.core.database import AgentProfile, AppSetting, User, get_db
+from crabagent.serve.api.pairing import resolve_mobile_workspaces
 from crabagent.serve.deps import get_current_user
 
 router = APIRouter(prefix="/mobile", tags=["mobile"])
@@ -105,32 +104,7 @@ async def get_mobile_capabilities(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> MobileCapabilitiesResponse:
-    cfg = await load_link_config(db)
-    seen: set[str] = set()
-    workspaces: list[str] = []
-
-    def _add_ws(raw: str | None) -> None:
-        if not raw:
-            return
-        p = Path(raw).expanduser()
-        if not p.is_dir():
-            return
-        resolved = str(p.resolve())
-        if resolved not in seen:
-            seen.add(resolved)
-            workspaces.append(resolved)
-
-    _add_ws(cfg.default_workspace)
-    rows = (
-        await db.execute(
-            select(Conversation.workspace)
-            .where(Conversation.user_id == user.id, Conversation.workspace != "")
-            .order_by(Conversation.updated_at.desc())
-            .limit(30)
-        )
-    ).scalars().all()
-    for ws in rows:
-        _add_ws(ws)
+    default_workspace, workspaces = await resolve_mobile_workspaces(db, user.id)
 
     # Always expose the built-in default main assistant first.
     agents: list[MobileAgentCapability] = [
@@ -146,7 +120,9 @@ async def get_mobile_capabilities(
 
     profiles = (
         await db.execute(
-            select(AgentProfile).where(AgentProfile.user_id == user.id).order_by(AgentProfile.id.asc())
+            select(AgentProfile)
+            .where(AgentProfile.user_id == user.id, AgentProfile.name != "__default__")
+            .order_by(AgentProfile.id.asc())
         )
     ).scalars().all()
     for prof in profiles:
@@ -155,12 +131,9 @@ async def get_mobile_capabilities(
         runtime = prof.runtime or "llm"
         availability: str | None = "ready"
         if runtime == "acp":
-            try:
-                from crabagent.core.acp.setup import evaluate_availability
+            from crabagent.core.acp.setup import evaluate_availability
 
-                availability = evaluate_availability(prof)
-            except Exception:
-                availability = "unverified"
+            availability = evaluate_availability(prof)
         agents.append(
             MobileAgentCapability(
                 name=prof.name,
@@ -182,8 +155,8 @@ async def get_mobile_capabilities(
         officecli = False
 
     return MobileCapabilitiesResponse(
-        default_workspace=cfg.default_workspace,
-        recent_workspaces=workspaces[:15],
+        default_workspace=default_workspace,
+        recent_workspaces=workspaces[:30],
         agents=agents,
         features=MobileFeatures(searxng=searxng, web_search=True, officecli=officecli),
     )

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Upload, Trash2, Check, Cat, Sparkles, Loader2, ImageIcon, Pencil, X } from "lucide-react";
-import { Button, Input } from "./ui";
+import { Button, ConfirmDialog, Input, Modal } from "./ui";
 import { toast } from "./ui/Toast";
 import { cn } from "../lib/cn";
 import {
@@ -196,8 +196,19 @@ export function PetsSettingsPanel() {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm(t("pets.confirmDelete"))) return;
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [newPetId, setNewPetId] = useState("");
+  const [newPetName, setNewPetName] = useState("");
+  const [creatingPet, setCreatingPet] = useState(false);
+
+  const handleDelete = (id: string) => {
+    setDeleteTargetId(id);
+  };
+
+  const confirmDeletePet = async () => {
+    if (!deleteTargetId) return;
+    const id = deleteTargetId;
     try {
       await deletePet(id);
       if (activeId === id) {
@@ -205,6 +216,7 @@ export function PetsSettingsPanel() {
         localStorage.setItem("active_pet_id", "builtin-crab");
         setActiveId("builtin-crab");
       }
+      setDeleteTargetId(null);
       await refresh();
       toast.success(t("pets.deleted"));
     } catch (e: unknown) {
@@ -212,17 +224,26 @@ export function PetsSettingsPanel() {
     }
   };
 
-  const handleCreate = async () => {
-    const id = prompt(t("pets.createPromptId"));
+  const handleCreate = () => {
+    setNewPetId("");
+    setNewPetName("");
+    setCreateModalOpen(true);
+  };
+
+  const submitCreatePet = async () => {
+    const id = newPetId.trim();
+    const displayName = (newPetName.trim() || id).trim();
     if (!id) return;
-    const displayName = prompt(t("pets.createPromptName"), id);
-    if (!displayName) return;
+    setCreatingPet(true);
     try {
       await createPet({ id, displayName, type: "spritesheet" });
+      setCreateModalOpen(false);
       await refresh();
       toast.success(t("pets.created"));
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Failed to create");
+    } finally {
+      setCreatingPet(false);
     }
   };
 
@@ -571,6 +592,48 @@ export function PetsSettingsPanel() {
           </div>
         ))}
       </div>
+
+      <Modal
+        open={createModalOpen}
+        onOpenChange={setCreateModalOpen}
+        title={t("pets.create", "Create Pet")}
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setCreateModalOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button variant="brand" loading={creatingPet} disabled={!newPetId.trim()} onClick={submitCreatePet}>
+              {t("common.create")}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <Input
+            label={t("pets.createPromptId", "Pet ID")}
+            value={newPetId}
+            onChange={(e) => setNewPetId(e.target.value)}
+            placeholder="my-pet"
+          />
+          <Input
+            label={t("pets.createPromptName", "Display Name")}
+            value={newPetName}
+            onChange={(e) => setNewPetName(e.target.value)}
+            placeholder={newPetId || "My Pet"}
+          />
+        </div>
+      </Modal>
+
+      <ConfirmDialog
+        open={!!deleteTargetId}
+        onOpenChange={(o) => { if (!o) setDeleteTargetId(null); }}
+        title={t("common.delete")}
+        description={t("pets.confirmDelete")}
+        confirmText={t("common.delete")}
+        tone="danger"
+        onConfirm={confirmDeletePet}
+      />
     </div>
   );
 }

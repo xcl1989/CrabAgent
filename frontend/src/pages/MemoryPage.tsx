@@ -201,23 +201,38 @@ export default function MemoryPage() {
     try { setQuality(await getMemoryQualityReport()); } catch { /* keep previous */ }
   }, []);
 
+  const fetchEntriesRef = useRef(fetchEntries);
+  fetchEntriesRef.current = fetchEntries;
+
   useEffect(() => {
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
+      if (stopped) return;
+      if (document.visibilityState === "hidden") {
+        timer = setTimeout(poll, 10000);
+        return;
+      }
+      let nextDelay = 15000;
       try {
         const next = await getMemoryConsolidationStatus();
         if (stopped) return;
-        if (previousStatus.current === "running" && next.status === "completed") fetchEntries();
+        if (previousStatus.current === "running" && next.status === "completed") {
+          void fetchEntriesRef.current();
+        }
         previousStatus.current = next.status;
         setConsolidation(next);
         setStatusError(false);
-      } catch { if (!stopped) setStatusError(true); }
-      if (!stopped) timer = setTimeout(poll, 2000);
+        nextDelay = next.status === "running" ? 2000 : 30000;
+      } catch {
+        if (!stopped) setStatusError(true);
+        nextDelay = 15000;
+      }
+      if (!stopped) timer = setTimeout(poll, nextDelay);
     };
-    poll();
-    return () => { stopped = true; clearTimeout(timer); };
-  }, [fetchEntries]);
+    void poll();
+    return () => { stopped = true; if (timer) clearTimeout(timer); };
+  }, []);
 
   // Load workspaces, project memory, and agent names
   useEffect(() => {
@@ -623,7 +638,7 @@ export default function MemoryPage() {
       <Modal open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}
         title={t("memory.delete")} size="md" footer={<div className="flex gap-2">
           <Button variant="ghost" onClick={() => setDeleteTarget(null)}>{t("memory.cancel")}</Button>
-          <Button variant="brand" onClick={() => deleteTarget && handleDelete(deleteTarget)}>{t("memory.delete")}</Button>
+          <Button variant="danger" onClick={() => deleteTarget && handleDelete(deleteTarget)}>{t("memory.delete")}</Button>
         </div>}>
         <p className="text-sm text-[var(--text-secondary)]">确认删除这条记忆？此操作无法撤销。</p>
         <p className="mt-3 break-all text-xs text-[var(--text-primary)]">{deleteTarget?.key}</p>

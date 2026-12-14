@@ -289,3 +289,34 @@ describe("ACP bridge rows reload into tool cards", () => {
     }
   });
 });
+
+describe("thinking_delta streaming lifecycle", () => {
+  it("marks thinking as streaming while receiving deltas and finalizes it on text or tool_call", () => {
+    let msgs = sseEventToMessages({ type: "thinking_delta", data: { text: "Step 1 " }, timestamp: 1 }, []);
+    expect(msgs[0].role).toBe("thinking");
+    expect(msgs[0].isStreaming).toBe(true);
+
+    msgs = sseEventToMessages({ type: "thinking_delta", data: { text: "Step 2" }, timestamp: 2 }, msgs);
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0].content).toBe("Step 1 Step 2");
+    expect(msgs[0].isStreaming).toBe(true);
+
+    // text_done without text_delta must finalize thinking without overwriting its content
+    const afterDone = sseEventToMessages({ type: "text_done", data: { text: "answer" }, timestamp: 3 }, msgs);
+    expect(afterDone[0].content).toBe("Step 1 Step 2");
+    expect(afterDone[0].isStreaming).toBe(false);
+
+    // text_delta also finalizes thinking
+    const afterText = sseEventToMessages({ type: "text_delta", data: { text: "Hi" }, timestamp: 3 }, msgs);
+    expect(afterText[0].isStreaming).toBe(false);
+    expect(afterText[1].role).toBe("assistant");
+    expect(afterText[1].isStreaming).toBe(true);
+
+    // tool_call also finalizes thinking
+    const afterTool = sseEventToMessages(
+      { type: "tool_call", data: { id: "c1", name: "read", arguments: {} }, timestamp: 3 },
+      msgs,
+    );
+    expect(afterTool[0].isStreaming).toBe(false);
+  });
+});

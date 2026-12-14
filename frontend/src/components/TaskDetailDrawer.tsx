@@ -75,8 +75,10 @@ export default function TaskDetailDrawer({ taskId, onClose, onSwitchSession, onT
       const d = await getTaskDetail(taskId);
       setDetail(d);
       // Opening the detail drawer counts as having seen the result:
-      // clears pet attention for done/partial tasks (best-effort).
-      if (d.task && ["done", "partial"].includes(d.task.status) && !d.task.result_viewed_at) {
+      // clears pet/switcher attention for done/partial tasks AND for
+      // failed tasks (attention.py gates "failed_tasks" on result_viewed_at
+      // too — without this the red badge never clears after viewing).
+      if (d.task && ["done", "partial", "failed"].includes(d.task.status) && !d.task.result_viewed_at) {
         void markResultViewed(taskId).catch(() => {});
       }
     } catch {
@@ -117,9 +119,21 @@ export default function TaskDetailDrawer({ taskId, onClose, onSwitchSession, onT
     if (!task) return;
     try {
       await markResultViewed(task.id);
+      const validArtifact = detail?.artifacts?.find((a) => a.status !== "superseded" && a.status !== "missing");
+      if (validArtifact) {
+        const { openTaskArtifact } = await import("../api/tasks");
+        await openTaskArtifact(task.id, validArtifact.name);
+        await refresh();
+        return;
+      }
+      if (task.source_session && onSwitchSession) {
+        onSwitchSession(task.source_session);
+        onClose();
+        return;
+      }
       await refresh();
-    } catch {
-      // ignore
+    } catch (e: any) {
+      toast.error(e?.message || t("task.operationFailed"));
     }
   };
 
@@ -168,7 +182,14 @@ export default function TaskDetailDrawer({ taskId, onClose, onSwitchSession, onT
         );
       case "waiting_user":
         return task.source_session && onSwitchSession ? (
-          <Button variant="brand" size="sm" onClick={() => onSwitchSession(task.source_session!)}>
+          <Button
+            variant="brand"
+            size="sm"
+            onClick={() => {
+              onSwitchSession(task.source_session!);
+              onClose();
+            }}
+          >
             {t("task.actionHandle")}
           </Button>
         ) : null;
@@ -264,19 +285,32 @@ export default function TaskDetailDrawer({ taskId, onClose, onSwitchSession, onT
                     {detail.artifacts
                       .filter((a) => a.status !== "superseded")
                       .map((a) => (
-                        <div
+                        <button
+                          type="button"
                           key={a.id}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-secondary)] text-xs"
+                          disabled={a.status === "missing"}
+                          onClick={async () => {
+                            if (!task) return;
+                            try {
+                              const { openTaskArtifact } = await import("../api/tasks");
+                              await openTaskArtifact(task.id, a.name);
+                            } catch (e: any) {
+                              toast.error(e?.message || t("task.operationFailed"));
+                            }
+                          }}
+                          className="w-full text-left flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-secondary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-60 disabled:cursor-not-allowed transition-colors text-xs"
                         >
                           <span className="text-[var(--accent)]">
                             {a.action === "created" ? "＋" : a.action === "modified" ? "✎" : "•"}
                           </span>
                           <span className="flex-1 truncate text-[var(--text-primary)]">{a.name}</span>
                           <span className="text-[10px] text-[var(--text-tertiary)]">v{a.version}</span>
-                          {a.status === "missing" && (
+                          {a.status === "missing" ? (
                             <span className="text-[10px] text-red-500">{t("task.artifactMissing")}</span>
+                          ) : (
+                            <ExternalLink size={11} className="text-[var(--text-tertiary)] shrink-0" />
                           )}
-                        </div>
+                        </button>
                       ))}
                   </div>
                 ) : (
@@ -352,7 +386,10 @@ export default function TaskDetailDrawer({ taskId, onClose, onSwitchSession, onT
                           <div className="flex items-center gap-2 mt-1.5">
                             {run.session_id && onSwitchSession && (
                               <button
-                                onClick={() => onSwitchSession(run.session_id!)}
+                                onClick={() => {
+                                  onSwitchSession(run.session_id!);
+                                  onClose();
+                                }}
                                 className="flex items-center gap-0.5 text-[10px] text-[var(--brand)] hover:underline"
                               >
                                 <ExternalLink size={10} /> {t("task.openSession")}

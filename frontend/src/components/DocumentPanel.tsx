@@ -82,16 +82,18 @@ export function DocumentPanel({
   const [editElementStyle, setEditElementStyle] = useState<EditElementStyle | undefined>();
   const documentVersion = useRef<string | undefined>(doc?.version);
   useEffect(() => { documentVersion.current = doc?.version; }, [doc?.filePath, doc?.version]);
+  const docBusyRef = useRef(Boolean(doc?.busy));
+  docBusyRef.current = Boolean(doc?.busy);
   useEffect(() => {
     if (!doc?.filePath) return;
     let active = true;
     let warnedVersion = "";
     const check = async () => {
-      if (!documentVersion.current || document.visibilityState === "hidden") return;
+      if (!documentVersion.current || docBusyRef.current || document.visibilityState === "hidden") return;
       const checkedVersion = documentVersion.current;
       try {
         const current = await documentsApi.getDocumentVersion(doc.filePath, doc.workspace || "");
-        if (active && checkedVersion === documentVersion.current && current !== checkedVersion && warnedVersion !== current) {
+        if (active && !docBusyRef.current && checkedVersion === documentVersion.current && current !== checkedVersion && warnedVersion !== current) {
           warnedVersion = current;
           toast.warning("文档已被其他程序修改", { description: "请刷新预览后再编辑；此提醒不能阻止外部写入。" });
         }
@@ -360,8 +362,10 @@ export function DocumentPanel({
 
   return (
     <div className={cn("flex flex-col h-full", className)}>
-      {/* Header */}
-      <Header fileName={doc.fileName} onClose={onClose} maximized={maximized} onToggleMaximize={onToggleMaximize} />
+      {/* Header (omitted in Work mode since the Work toolbar already shows filename & close) */}
+      {!workMode && (
+        <Header fileName={doc.fileName} onClose={onClose} maximized={maximized} onToggleMaximize={onToggleMaximize} />
+      )}
 
       <FileCollaboration sessionId={sessionId} path={doc.filePath} enabled={collaborationEnabled} branch={collaborationBranch} />
 
@@ -493,8 +497,16 @@ export function DocumentPanel({
       </div>
 
       {perfSummary && (
-        <div className="px-3 py-1 text-[11px] text-[var(--text-secondary)] border-t border-[var(--border)] bg-[var(--bg-secondary)] whitespace-pre-wrap">
-          {perfSummary}
+        <div className="flex items-start justify-between gap-2 px-3 py-1.5 text-[11px] text-[var(--text-secondary)] border-t border-[var(--border)] bg-[var(--bg-secondary)] whitespace-pre-wrap">
+          <span className="flex-1 min-w-0">{perfSummary}</span>
+          <button
+            type="button"
+            onClick={() => setPerfSummary("")}
+            aria-label={t("common.close", "Close")}
+            className="p-0.5 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] shrink-0"
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
 

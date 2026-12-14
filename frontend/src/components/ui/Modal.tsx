@@ -51,18 +51,13 @@ export function Modal({
 }: ModalProps) {
   const { t } = useTranslation();
   return (
-    <DialogRoot
-      open={open}
-      onOpenChange={(o) => {
-        if (!o && disableBackdropClose) return;
-        onOpenChange(o);
-      }}
-    >
+    <DialogRoot open={open} onOpenChange={onOpenChange}>
       <DialogPortal>
         <DialogOverlay
           className="fixed inset-0 z-50 bg-[var(--bg-overlay)] backdrop-blur-sm data-[state=open]:animate-fade-in"
         />
         <DialogContent
+          onInteractOutside={disableBackdropClose ? (e) => e.preventDefault() : undefined}
           className={cn(
             "fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2",
             "w-[calc(100%-2rem)] outline-none",

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { TaskInfo, TaskStatus } from "./AgentRunBoard.types";
 
@@ -12,6 +13,12 @@ interface Props {
 
 export function TaskCard({ task, onClick }: Props) {
   const { t } = useTranslation();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (task.status !== "running") return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [task.status]);
   const statusConfig: Record<TaskStatus, { border: string; bg: string; badge: string; label: string }> = {
     running: { border: "var(--accent-2)", bg: "var(--accent-2-bg)", badge: "var(--accent-2)", label: t("taskBoard.inProgress") },
     done: { border: "var(--success)", bg: "var(--success-bg)", badge: "var(--success)", label: t("taskBoard.completed") },
@@ -59,7 +66,7 @@ export function TaskCard({ task, onClick }: Props) {
         {task.status === "running" && (
           <>
             {task.toolCalls > 0 && <span>⚡ {task.toolCalls} tools</span>}
-            <span>⏱ {Math.round((Date.now() - task.startedAt) / 1000)}s</span>
+            <span>⏱ {Math.max(0, Math.round((now - task.startedAt) / 1000))}s</span>
           </>
         )}
         {task.status === "done" && (

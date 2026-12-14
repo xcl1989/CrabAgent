@@ -741,14 +741,20 @@ async def download_file(
     db: AsyncSession = Depends(get_db),
 ):
     """Download a file with token auth (for direct browser download)."""
+    from crabagent.serve.api.event import _check_device_not_revoked
     from crabagent.serve.services.auth import decode_access_token, get_user_by_id
 
     payload = decode_access_token(token)
-    user_id = payload.get("sub")
-    if not user_id:
+    if not payload or not payload.get("sub"):
         raise HTTPException(status_code=401, detail="Invalid token")
-    user = await get_user_by_id(db, int(user_id))
-    if not user:
+    try:
+        user_id = int(payload["sub"])
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid token")
+    if not await _check_device_not_revoked(db, payload, user_id):
+        raise HTTPException(status_code=401, detail="Device revoked")
+    user = await get_user_by_id(db, user_id)
+    if not user or not user.enabled:
         raise HTTPException(status_code=401, detail="User not found")
 
     target = _resolve_file_path(path, absolute)
@@ -804,9 +810,14 @@ async def upload_file(
 
         dest = uploads_dir / f"{stem}_{int(_time.time())}{suffix}"
 
+    def _write_upload_bytes(target: Path, data: bytes) -> None:
+        with target.open("xb") as stream:
+            stream.write(data)
+
     try:
-        with dest.open("xb") as stream:
-            stream.write(content)
+        import asyncio as _asyncio
+
+        await _asyncio.to_thread(_write_upload_bytes, dest, content)
     except FileExistsError:
         raise HTTPException(status_code=409, detail="Upload name already exists; retry")
 

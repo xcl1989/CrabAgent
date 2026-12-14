@@ -67,9 +67,10 @@ export function WorkStatusProvider({ children }: { children: React.ReactNode }) 
     const onFocus = () => refresh();
     window.addEventListener("focus", onFocus);
 
-    // Live updates: task domain events arrive over the global SSE stream.
+    // Live updates: single shared global SSE stream for task events & system notifications.
     let debounce: number | null = null;
     const es = connectGlobalSSE((event) => {
+      window.dispatchEvent(new CustomEvent("crab:global-sse", { detail: event }));
       if (event.type !== "task_created" && event.type !== "task_updated") return;
       if (debounce !== null) window.clearTimeout(debounce);
       debounce = window.setTimeout(() => {

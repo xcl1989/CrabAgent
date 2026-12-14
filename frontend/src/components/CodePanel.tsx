@@ -1,5 +1,5 @@
 import { FileCollaboration } from "./FileCollaboration";
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Save, Code, AlertTriangle } from "lucide-react";
 import { cn } from "../lib/cn";
@@ -20,6 +20,7 @@ interface CodeTabState {
 interface Props {
   initialPath?: string;
   initialContent?: string;
+  absolute?: boolean;
   className?: string;
   workMode?: boolean;
   sessionId?: string;
@@ -41,7 +42,7 @@ function detectLanguage(name: string): string {
   return langMap[ext] || "text";
 }
 
-export function CodePanel({ initialPath, initialContent, className, workMode, sessionId, collaborationEnabled, collaborationBranch }: Props) {
+export function CodePanel({ initialPath, initialContent, absolute = false, className, workMode, sessionId, collaborationEnabled, collaborationBranch }: Props) {
   const { t } = useTranslation();
   const [tabs, setTabs] = useState<CodeTabState[]>(() => initialPath && initialContent !== undefined
     ? [{ path: initialPath, name: initialPath.split("/").pop() || initialPath, content: initialContent, originalContent: initialContent, version: "", modified: false, language: detectLanguage(initialPath) }]
@@ -51,38 +52,41 @@ export function CodePanel({ initialPath, initialContent, className, workMode, se
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
 
   const activeTab = tabs.find((t) => t.path === activePath);
-  const externalChange = useExternalFileVersion(activeTab?.path ?? null, activeTab?.version ?? "");
+  const externalChange = useExternalFileVersion(activeTab?.path ?? null, activeTab?.version ?? "", absolute);
   useEffect(() => {
     if (externalChange) setError("文件已被其他程序修改；保存时会检查冲突，请先比较或重新读取。");
   }, [externalChange]);
 
   const openFile = useCallback(async (path: string) => {
+    setActivePath(path);
     try {
-      const result = await filesApi.readFile(path);
+      const result = await filesApi.readFile(path, absolute);
       const name = path.split("/").pop() || path;
       setTabs((prev) => {
-        if (prev.some((t) => t.path === path)) return prev;
+        const existing = prev.find((t) => t.path === path);
+        if (existing) {
+          if (existing.modified) return prev;
+          return prev.map((t) =>
+            t.path === path
+              ? { ...t, content: result.content, originalContent: result.content, version: result.version }
+              : t,
+          );
+        }
         return [...prev, { path, name, content: result.content, originalContent: result.content, version: result.version, modified: false, language: detectLanguage(path) }];
       });
-      setActivePath(path);
       setError(null);
     } catch (e: any) {
       setError(e?.message || "Failed to open file");
     }
-  }, []);
+  }, [absolute]);
 
   useEffect(() => {
     if (!initialPath) return;
-    let cancelled = false;
-    filesApi.readFile(initialPath).then((result) => {
-      if (cancelled) return;
-      setTabs((prev) => prev.map((tab) => tab.path === initialPath && !tab.modified
-        ? { ...tab, content: result.content, originalContent: result.content, version: result.version } : tab));
-    }).catch((e) => { if (!cancelled) setError(e?.message || "Failed to open file"); });
-    return () => { cancelled = true; };
-  }, [initialPath]);
+    void openFile(initialPath);
+  }, [initialPath, openFile]);
 
   const closeTab = useCallback((path: string) => {
     setTabs((prev) => {
@@ -104,7 +108,7 @@ export function CodePanel({ initialPath, initialContent, className, workMode, se
     if (!activeTab || !activeTab.modified) return;
     setSaving(true);
     try {
-      const result = await filesApi.saveFile(activeTab.path, activeTab.content, false, activeTab.version, sessionId);
+      const result = await filesApi.saveFile(activeTab.path, activeTab.content, absolute, activeTab.version, sessionId);
       setTabs((prev) => prev.map((t) => t.path === activePath ? { ...t, originalContent: activeTab.content, version: result.version, modified: t.content !== activeTab.content } : t));
       setError(null);
     } catch (e: any) {
@@ -112,7 +116,7 @@ export function CodePanel({ initialPath, initialContent, className, workMode, se
     } finally {
       setSaving(false);
     }
-  }, [activeTab, activePath, sessionId]);
+  }, [activeTab, activePath, absolute, sessionId]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -138,7 +142,11 @@ export function CodePanel({ initialPath, initialContent, className, workMode, se
     return () => window.removeEventListener("keydown", handler);
   }, [handleSave, handleEdit]);
 
-  const lineCount = activeTab?.content.split("\n").length || 1;
+  const lineCount = useMemo(() => activeTab?.content.split("\n").length || 1, [activeTab?.content]);
+  const lineNumbers = useMemo(
+    () => Array.from({ length: lineCount }, (_, i) => i + 1).join("\n"),
+    [lineCount],
+  );
 
   return (
     <div className={cn("flex flex-col h-full bg-[var(--bg-primary)]", className)}>
@@ -154,11 +162,13 @@ export function CodePanel({ initialPath, initialContent, className, workMode, se
       {/* Editor */}
       {activeTab ? (
         <div className="flex-1 flex min-h-0">
-          {/* Line numbers */}
-          <div className="select-none text-right px-2 py-3 text-[12px] leading-[1.6] font-mono text-[var(--text-tertiary)] bg-[var(--bg-secondary)] border-r border-[var(--border)] shrink-0 overflow-hidden">
-            {Array.from({ length: lineCount }, (_, i) => (
-              <div key={i}>{i + 1}</div>
-            ))}
+          {/* Line numbers (scroll-synced with textarea) */}
+          <div
+            ref={gutterRef}
+            aria-hidden="true"
+            className="select-none text-right px-2 py-3 text-[12px] leading-[1.6] font-mono text-[var(--text-tertiary)] bg-[var(--bg-secondary)] border-r border-[var(--border)] shrink-0 overflow-hidden whitespace-pre"
+          >
+            {lineNumbers}
           </div>
 
           {/* Textarea editor */}
@@ -166,6 +176,9 @@ export function CodePanel({ initialPath, initialContent, className, workMode, se
             ref={textareaRef}
             value={activeTab.content}
             onChange={(e) => handleEdit(e.target.value)}
+            onScroll={(e) => {
+              if (gutterRef.current) gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+            }}
             className="flex-1 bg-transparent text-[var(--text-primary)] text-[12px] leading-[1.6] font-mono p-3 border-0 resize-none outline-none"
             style={{ tabSize: 4, whiteSpace: "pre", overflowWrap: "normal", overflowX: "auto" }}
             spellCheck={false}

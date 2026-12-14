@@ -2,9 +2,9 @@ import { MessageSquare, Users, Brain, Settings, Sun, Moon, LogOut, Globe, Coins,
 import { useTheme } from "../lib/theme";
 import { cn } from "../lib/cn";
 import { useState } from "react";
-import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { Modal, Button } from "./ui";
+import { toast } from "./ui/Toast";
 import type { PageId } from "../App";
 import { SUPPORTED_LANGUAGES, type LanguageCode } from "../i18n";
 
@@ -158,11 +158,14 @@ export function NavBar({
   return (
     <header
       className={cn(
-        "sticky top-0 z-30 flex items-center gap-1 px-2 sm:px-6 h-12 min-w-0",
+        "sticky top-0 z-30 flex items-center gap-1 px-2 sm:px-6 min-h-12 min-w-0",
         "backdrop-blur-md bg-[var(--bg-secondary)]/80",
         "border-b border-[var(--border)]",
       )}
-      style={{ paddingTop: "env(safe-area-inset-top, 0px)" }}
+      style={{
+        paddingTop: "env(safe-area-inset-top, 0px)",
+        height: "calc(3rem + env(safe-area-inset-top, 0px))",
+      }}
     >
       <button
         onClick={() => onNavigate("chat")}
@@ -189,6 +192,7 @@ export function NavBar({
             <button
               key={item.id}
               onClick={() => onNavigate(item.id)}
+              title={t(item.labelKey)}
               aria-label={t(item.labelKey)}
               aria-current={isActive ? "page" : undefined}
               className={cn(

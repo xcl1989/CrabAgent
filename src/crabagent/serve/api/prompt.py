@@ -244,6 +244,12 @@ async def prompt_async(
 
 
 async def _start_prompt(session_id, req, request, user, db, *, automatic=False):
+    lock = _session_locks.setdefault(session_id, asyncio.Lock())
+    async with lock:
+        return await _start_prompt_locked(session_id, req, request, user, db, automatic=automatic)
+
+
+async def _start_prompt_locked(session_id, req, request, user, db, *, automatic=False):
     conv = await get_owned_conversation(db, session_id, user)
 
     if session_id in _tasks and not _tasks[session_id].done():
@@ -750,6 +756,7 @@ Use ordinary Markdown when a visualization is not helpful.
 
 
     queues = request.app.state.event_queues
+    context.metadata["_app_state"] = request.app.state
 
     _fwd_count = 0
     _fwd_last_log = time.time()
@@ -771,7 +778,38 @@ Use ordinary Markdown when a visualization is not helpful.
     }
     _last_stale_cleanup = time.time()
 
-    _CRITICAL_EVENT_TYPES = {EventType.TOOL_CONFIRM_REQUEST, EventType.USER_INPUT_REQUEST, EventType.MEMORY_REFERENCES}
+    _CRITICAL_EVENT_TYPES = {
+        EventType.AGENT_START,
+        EventType.AGENT_END,
+        EventType.AGENT_ERROR,
+        EventType.AGENT_INFO,
+        EventType.TOOL_CALL,
+        EventType.TOOL_RESULT,
+        EventType.TEXT_DONE,
+        EventType.THINKING_DONE,
+        EventType.MESSAGE_CREATED,
+        EventType.MEMORY_REFERENCES,
+        EventType.TOOL_CONFIRM_REQUEST,
+        EventType.USER_INPUT_REQUEST,
+        EventType.REQUEST_RESOLVED,
+        EventType.CONTEXT_COMPRESSED,
+        EventType.COMPRESS_START,
+        EventType.SUB_AGENT_START,
+        EventType.SUB_AGENT_END,
+        EventType.SUB_AGENT_ERROR,
+        EventType.SUB_AGENT_TOOL_CALL,
+        EventType.SUB_AGENT_TOOL_RESULT,
+        EventType.TASK_CREATED,
+        EventType.TASK_UPDATED,
+        EventType.GOAL_CREATED,
+        EventType.GOAL_UPDATED,
+        EventType.GOAL_CHECKPOINT,
+        EventType.GOAL_STATUS_CHANGED,
+        EventType.DOC_OP_START,
+        EventType.DOC_OP_DONE,
+        EventType.LLM_RETRY,
+        EventType.SESSION_UPDATED,
+    }
     # Keep short tool calls visible long enough for the desktop pet to receive
     # and render their specialized animation after SSE debounce.
     _PET_TOOL_MINIMUM_SECONDS = 1.25
@@ -880,6 +918,7 @@ Use ordinary Markdown when a visualization is not helpful.
                 )
                 try:
                     gq.put_nowait(global_event)
+                    global_queues[gqid] = (gq, now)
                 except asyncio.QueueFull:
                     pass
             for gqid in gstale:
@@ -1019,20 +1058,27 @@ Use ordinary Markdown when a visualization is not helpful.
     # without a confirm_callback, so they do not need the global flag at all.
     # Checking it here caused a race condition where the desktop UI lost its
     # authorization cards whenever a background task was running.
-    from crabagent.serve.api.confirm import request_confirmation
+    from crabagent.serve.api.confirm import expire_pending_confirm, request_confirmation
 
     async def _serve_confirm(tool_name: str, args: dict, origin: dict | None = None) -> bool:
         future = await request_confirmation(
             context.event_bus, session_id, tool_name, args, user_id=user.id, origin=origin
         )
+        confirm_id = getattr(future, "_confirm_id", None)
         try:
             return await asyncio.wait_for(future, timeout=120.0)
         except TimeoutError:
+            if confirm_id:
+                await expire_pending_confirm(confirm_id, session_id, context.event_bus)
             return False
+        except asyncio.CancelledError:
+            if confirm_id and not future.done():
+                await expire_pending_confirm(confirm_id, session_id, context.event_bus)
+            raise
 
     context.confirm_callback = _serve_confirm
 
-    from crabagent.serve.api.input import request_user_input
+    from crabagent.serve.api.input import expire_pending_input, request_user_input
 
     async def _serve_ask(
         question: str,
@@ -1053,10 +1099,17 @@ Use ordinary Markdown when a visualization is not helpful.
             header=header,
             origin=origin,
         )
+        input_id = getattr(future, "_input_id", None)
         try:
             return await asyncio.wait_for(future, timeout=300.0)
         except TimeoutError:
+            if input_id:
+                await expire_pending_input(input_id, session_id, context.event_bus)
             return ""
+        except asyncio.CancelledError:
+            if input_id and not future.done():
+                await expire_pending_input(input_id, session_id, context.event_bus)
+            raise
 
     context.ask_callback = _serve_ask
 
@@ -1137,7 +1190,9 @@ Use ordinary Markdown when a visualization is not helpful.
                 try:
                     async with async_session_factory() as title_db:
                         title = req.message[:50] + ("..." if len(req.message) > 50 else "")
-                        await conv_svc.update_conversation(title_db, session_id, title=title)
+                        await conv_svc.update_conversation(
+                            title_db, session_id, title=title, title_source="fallback"
+                        )
                 except Exception:
                     pass
             agent_query: str | list[dict] = content_blocks if req.images or local_images else req.message
@@ -1269,6 +1324,11 @@ Use ordinary Markdown when a visualization is not helpful.
                 except Exception:
                     logger.debug("Failed to write token_usage", exc_info=True)
 
+            # Flush all buffered messages (including stats and any cancelled partial
+            # reply) BEFORE emitting AGENT_END so the frontend's post-run DB sync
+            # immediately sees the complete, authoritative history without racing.
+            await persistence.finalize()
+
             try:
                 await context.event_bus.emit(
                     AgentEvent(
@@ -1281,8 +1341,6 @@ Use ordinary Markdown when a visualization is not helpful.
                 )
             except Exception:
                 logger.warning("Failed to emit AGENT_END event", exc_info=True)
-
-            await persistence.finalize()
 
             # Compression persistence is now handled inline by compress.py
             # (persist_compression), so no post-run batch persist is needed.

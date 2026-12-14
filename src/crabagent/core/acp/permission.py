@@ -167,12 +167,22 @@ async def handle_permission_request(
 
     allowed = False
     if confirm is not None:
-        args = {
+        args: dict[str, Any] = {
             "kind": kind,
             "summary": summary,
             "tool_call_id": tool_call.get("toolCallId"),
         }
-        if isinstance(tool_call.get("content"), dict) and tool_call["content"].get("path"):
+        if isinstance(tool_call.get("rawInput"), dict):
+            raw_in = tool_call["rawInput"]
+            for key in ("CommandLine", "command", "Command"):
+                if raw_in.get(key):
+                    args["command"] = str(raw_in[key]).strip()[:1000]
+                    break
+            for key in ("TargetFile", "path", "Path", "AbsolutePath"):
+                if raw_in.get(key):
+                    args["path"] = str(raw_in[key]).strip()[:500]
+                    break
+        if "path" not in args and isinstance(tool_call.get("content"), dict) and tool_call["content"].get("path"):
             args["path"] = tool_call["content"]["path"]
         try:
             allowed = bool(await _call_confirm(confirm, args, origin))

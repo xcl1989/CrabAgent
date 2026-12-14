@@ -1,6 +1,7 @@
 import {
   forwardRef,
   useEffect,
+  useId,
   useRef,
   useState,
   type InputHTMLAttributes,
@@ -30,7 +31,8 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   { label, error, hint, leftIcon, rightSlot, className, id, ...rest },
   ref,
 ) {
-  const inputId = id || rest.name || undefined;
+  const autoId = useId();
+  const inputId = id || rest.name || (label ? autoId : undefined);
   return (
     <div className="flex flex-col gap-1.5 w-full">
       {label && (
@@ -123,13 +125,30 @@ export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
 
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
   function Textarea(
-    { label, error, hint, className, wrapperClassName, id, autoGrow, minRows = 1, maxRows = 8, onInput, ...rest },
+    { label, error, hint, className, wrapperClassName, id, autoGrow, minRows = 1, maxRows = 8, onInput, style, ...rest },
     ref,
   ) {
-    const inputId = id || rest.name || undefined;
+    const autoId = useId();
+    const inputId = id || rest.name || (label ? autoId : undefined);
+    const internalRef = useRef<HTMLTextAreaElement | null>(null);
     const resizeRafRef = useRef<number | null>(null);
     const lastLenRef = useRef<number>(typeof rest.value === "string" ? rest.value.length : 0);
     const pendingShrinkRef = useRef(false);
+
+    const setMergedRef = (el: HTMLTextAreaElement | null) => {
+      internalRef.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) (ref as React.MutableRefObject<HTMLTextAreaElement | null>).current = el;
+    };
+
+    useEffect(() => {
+      if (!autoGrow || !internalRef.current) return;
+      const val = typeof rest.value === "string" ? rest.value : "";
+      if (val === "") {
+        internalRef.current.style.height = "";
+        lastLenRef.current = 0;
+      }
+    }, [autoGrow, rest.value]);
 
     useEffect(() => {
       return () => {
@@ -151,8 +170,12 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
           </label>
         )}
         <textarea
-          ref={ref}
+          ref={setMergedRef}
           id={inputId}
+          style={{
+            ...(minRows > 1 ? { minHeight: `${minRows * 24}px` } : {}),
+            ...style,
+          }}
           onInput={(e) => {
             if (autoGrow) {
               const el = e.currentTarget;
@@ -179,7 +202,6 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
           className={cn(
             baseField,
             "px-3 py-2 text-sm resize-none",
-            `min-h-[${minRows * 24}px]`,
             error &&
               "border-[var(--danger)] focus:border-[var(--danger)] focus:ring-[var(--danger)]/30",
             className,

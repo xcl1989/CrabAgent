@@ -3,6 +3,7 @@
  * Replaces the raw JSON Arguments/Result dump with human-readable visualizations.
  */
 import { useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -227,6 +228,7 @@ function computeDiff(oldStr: string, newStr: string): { oldLines: DiffLine[]; ne
 // ---------------------------------------------------------------------------
 
 function EditRender({ args, result, accentVar }: { args: Record<string, unknown>; result: string; accentVar: string }) {
+  const { t } = useTranslation();
   const filePath = str(args.file_path) || str(args.path) || "";
   const oldStr = str(args.old_string) || "";
   const newStr = str(args.new_string) || "";
@@ -242,12 +244,12 @@ function EditRender({ args, result, accentVar }: { args: Record<string, unknown>
 
   return (
     <Container accentVar={accentVar}>
-      <Header icon={<Pencil size={13} />} title={_t("toolResult.edit")} subtitle={filePath} />
-      <div className="flex text-[12px] font-mono leading-[1.5]">
-        {/* Left: Original */}
-        <div className="flex-1 min-w-0 border-r border-[var(--border)]">
+      <Header icon={<Pencil size={13} />} title={t("toolResult.edit")} subtitle={filePath} />
+      <div className="flex flex-col sm:flex-row text-[12px] font-mono leading-[1.5]">
+        {/* Left / Top: Original */}
+        <div className="flex-1 min-w-0 border-b sm:border-b-0 sm:border-r border-[var(--border)]">
           <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)] bg-[var(--bg-tertiary)] border-b border-[var(--border-subtle)] sticky top-0">
-            {_t("toolResult.original")}
+            {t("toolResult.original")}
           </div>
           {hasOld ? oldLines.map((line, i) => (
             <div key={i} className="flex px-1" style={{ background: "var(--danger-bg)" }}>
@@ -260,10 +262,10 @@ function EditRender({ args, result, accentVar }: { args: Record<string, unknown>
             <div className="px-2 py-4 text-center text-[var(--text-tertiary)] text-[11px]">—</div>
           )}
         </div>
-        {/* Right: New */}
+        {/* Right / Bottom: New */}
         <div className="flex-1 min-w-0">
           <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)] bg-[var(--bg-tertiary)] border-b border-[var(--border-subtle)] sticky top-0">
-            {_t("toolResult.new")}
+            {t("toolResult.new")}
           </div>
           {newLines.map((line, i) => (
             <div key={i} className="flex px-1" style={{ background: "var(--success-bg)" }}>
@@ -392,8 +394,8 @@ function BashRender({ args, result, accentVar }: { args: Record<string, unknown>
   const err = isError(result);
   const exitCode = err ? 1 : 0;
 
-  // Extract exit code from result if present
-  const exitMatch = result.match(/exit code[:\s]+(\d+)/i);
+  // Extract trailing exit code line from result if present (avoid matching stdout text)
+  const exitMatch = result.match(/(?:^|\n)\[?exit code[:\s]+(\d+)\]?\s*$/i);
   const detectedExit = exitMatch ? parseInt(exitMatch[1]) : exitCode;
 
   const [expanded, setExpanded] = useState(false);
@@ -619,10 +621,11 @@ function MemoryRender({ name, args, result, accentVar }: { name: string; args: R
       </div>
       {!err && content && (
         <div className="px-3 py-2 border-t border-[var(--border-subtle)]">
-          <div className="text-[12px] text-[var(--text-primary)] whitespace-pre-wrap break-words max-h-32 overflow-auto"
-            style={{ borderLeft: `2px solid ${typeColor}`, paddingLeft: 8 }}>
-            {content.slice(0, 500)}
-            {content.length > 500 ? "…" : ""}
+          <div
+            className="text-[12px] text-[var(--text-primary)] whitespace-pre-wrap break-words"
+            style={{ borderLeft: `2px solid ${typeColor}`, paddingLeft: 8 }}
+          >
+            <ExpandableText text={content} limit={500} />
           </div>
         </div>
       )}
@@ -646,9 +649,8 @@ function WebRender({ name, args, result, accentVar }: { name: string; args: Reco
         {err ? (
           <div className="text-[12px] text-[var(--danger)]">{result}</div>
         ) : (
-          <div className="text-[12px] text-[var(--text-secondary)] whitespace-pre-wrap break-words max-h-48 overflow-auto">
-            {result.slice(0, 1000)}
-            {result.length > 1000 ? "…" : ""}
+          <div className="text-[12px] text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+            <ExpandableText text={result} limit={1000} />
           </div>
         )}
       </div>
@@ -958,8 +960,8 @@ function GenericRender({ name, args, result, images, onPreviewImage, accentVar }
           <div className="text-[12px] text-[var(--danger)]">{result}</div>
         ) : (
           <>
-            <pre className="text-[12px] whitespace-pre-wrap break-all leading-relaxed font-mono text-[var(--text-secondary)] m-0 bg-transparent! p-0! border-0! max-h-48 overflow-auto">
-              {resultShort ? result : result.slice(0, 500) + "\n…"}
+            <pre className="text-[12px] whitespace-pre-wrap break-all leading-relaxed font-mono text-[var(--text-secondary)] m-0 bg-transparent! p-0! border-0!">
+              <ExpandableText text={result} limit={500} />
             </pre>
             {images && images.length > 0 && (
               <div className="mt-2 flex flex-wrap gap-2">
@@ -985,6 +987,24 @@ function GenericRender({ name, args, result, images, onPreviewImage, accentVar }
 // ---------------------------------------------------------------------------
 // Shared micro-components
 // ---------------------------------------------------------------------------
+
+function ExpandableText({ text, limit }: { text: string; limit: number }) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  if (text.length <= limit) return <>{text}</>;
+  return (
+    <>
+      {expanded ? text : `${text.slice(0, limit)}…`}
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="mt-1 block text-[11px] font-sans text-[var(--brand)] hover:underline"
+      >
+        {expanded ? t("codeBlock.collapse", "Collapse") : t("common.showMore", "Show more")}
+      </button>
+    </>
+  );
+}
 
 function KVRow({ label, value }: { label: string; value: string }) {
   const displayVal = value.length > 120 ? value.slice(0, 120) + "…" : value;

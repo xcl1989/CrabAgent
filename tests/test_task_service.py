@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from crabagent.core.database import Base
+from crabagent.core.database import Base, Task
 from crabagent.core.task import service as task_service
 from crabagent.core.task import store as task_store
 from crabagent.core.task.recovery import recover_interrupted_state
@@ -152,6 +152,54 @@ async def test_recovery_with_partial_result_marks_partial(db):
     assert summary["partial_tasks"] == 1
     task_after = await task_store.get_task(db, task["id"], 1)
     assert task_after["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_recovery_borrows_completed_sibling_summary_instead_of_failing(db):
+    """Mobile handoff: outer tracking task (source=mobile) has no own summary,
+    but the agent's child task in the same source_session finished. Recovery
+    must not mislabel the outer task as failed (it did before 2026-12-14)."""
+    outer = await task_store.add_task(
+        db, user_id=1, title="帮我生成宣传视频", source="mobile", source_session="sess-handoff"
+    )
+    child = await task_store.add_task(
+        db, user_id=1, title="制作 NEON RUSH 宣传片", source="agent", source_session="sess-handoff"
+    )
+    await task_store.update_task(db, child["id"], 1, result_summary="宣传片已导出 4K60 + 手机版")
+    await db.execute(
+        Task.__table__.update().where(Task.__table__.c.id == child["id"]).values(status="done")
+    )
+    await db.commit()
+    await task_service.start_agent_run(db, outer["id"], 1)
+
+    summary = await recover_interrupted_state(db)
+
+    assert summary["partial_tasks"] == 1
+    assert summary["failed_tasks"] == 0
+    outer_after = await task_store.get_task(db, outer["id"], 1)
+    assert outer_after["status"] == "partial"
+    assert "制作 NEON RUSH 宣传片" in (outer_after["result_summary"] or "")
+    assert "宣传片已导出" in (outer_after["result_summary"] or "")
+
+
+@pytest.mark.asyncio
+async def test_recovery_without_completed_sibling_still_fails(db):
+    """Guard: the sibling rule must not rescue a task whose session produced
+    nothing usable (sibling still open / no summary)."""
+    outer = await task_store.add_task(
+        db, user_id=1, title="帮我生成宣传视频", source="mobile", source_session="sess-empty"
+    )
+    await task_store.add_task(
+        db, user_id=1, title="未完成的子任务", source="agent", source_session="sess-empty"
+    )
+    await task_service.start_agent_run(db, outer["id"], 1)
+
+    summary = await recover_interrupted_state(db)
+
+    assert summary["failed_tasks"] == 1
+    assert summary["partial_tasks"] == 0
+    outer_after = await task_store.get_task(db, outer["id"], 1)
+    assert outer_after["status"] == "failed"
 
 
 @pytest.mark.asyncio

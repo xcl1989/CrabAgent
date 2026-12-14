@@ -1,5 +1,6 @@
 import AgentCore
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// "桌面" tab: compact connection header, urgent approvals on top (only when
@@ -23,13 +24,13 @@ struct DesktopView: View {
         var id: Self { self }
     }
 
-    private struct SessionTarget: Identifiable {
+    private struct SessionTarget: Identifiable, Hashable {
         let desktopID: UUID?
         let session: DesktopSessionSummary
         var id: String { "\(desktopID?.uuidString ?? "legacy")-\(session.sessionID)" }
     }
 
-    private struct DetailTarget: Identifiable {
+    private struct DetailTarget: Identifiable, Hashable {
         let desktopID: UUID?
         let task: DesktopTask
         var id: String { "\(desktopID?.uuidString ?? "legacy")-\(task.id)" }
@@ -113,10 +114,10 @@ struct DesktopView: View {
                     _Concurrency.Task { await link.refresh() }
                 }
             }
-            .sheet(item: $detailTarget) { target in
+            .navigationDestination(item: $detailTarget) { target in
                 DesktopTaskView(task: target.task, desktopID: target.desktopID)
             }
-            .sheet(item: $sessionTarget) { target in
+            .navigationDestination(item: $sessionTarget) { target in
                 DesktopSessionView(session: target.session, desktopID: target.desktopID)
             }
             .sheet(item: $confirmTarget) { target in
@@ -358,9 +359,25 @@ struct DesktopView: View {
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                if let ws = session.workspace, !ws.isEmpty {
-                                    Text((ws as NSString).lastPathComponent)
-                                        .font(.caption2).foregroundStyle(.secondary)
+                                HStack(spacing: 6) {
+                                    if let ws = session.workspace, !ws.isEmpty {
+                                        Text((ws as NSString).lastPathComponent)
+                                            .font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    if let agent = session.agent, !agent.isEmpty, agent != "default", agent != "main" {
+                                        Text(agent)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.teal)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Color.teal.opacity(0.12), in: Capsule())
+                                    }
+                                    if let modelName = session.model, !modelName.isEmpty {
+                                        Text(modelName)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                             Spacer()
@@ -380,7 +397,7 @@ struct DesktopView: View {
         do {
             for try await event in stream {
                 switch event {
-                case .taskUpdated, .confirmRequest, .inputRequest:
+                case .taskUpdated, .confirmRequest, .inputRequest, .requestResolved:
                     await link.refresh()
                 default:
                     break
@@ -448,21 +465,86 @@ private struct RequestRow: View {
     let request: DesktopRequest
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let detail = request.parsedDetail
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(request.kindLabel).font(.caption.weight(.semibold))
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background((request.isHighRisk ? Color.red : Color.accentColor).opacity(0.15), in: Capsule())
+                Text(request.kindLabel)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background((request.isHighRisk ? Color.red : Color.teal).opacity(0.15), in: Capsule())
+                    .foregroundStyle(request.isHighRisk ? .red : .teal)
                 if request.isHighRisk {
-                    Text("高风险").font(.caption.weight(.semibold)).foregroundStyle(.red)
+                    Label(request.riskLabel, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+                if let badge = detail.actionBadge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if let expires = request.expiresDate {
+                    RequestCountdownPill(expiresAt: expires, compact: true)
                 }
             }
-            Text(request.title).font(.body).lineLimit(2)
+            Text(detail.actionHeadline)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            if let preview = detail.codePreview, !preview.isEmpty {
+                Text(preview)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if let q = request.question, !q.isEmpty {
+                Text(q)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
             if let taskID = request.taskID {
-                Text("任务 #\(taskID)").font(.caption2).foregroundStyle(.secondary)
+                Text("任务 #\(taskID)").font(.caption2).foregroundStyle(.tertiary)
             }
         }
+        .padding(.vertical, 2)
         .contentShape(Rectangle())
+    }
+}
+
+private struct RequestCountdownPill: View {
+    let expiresAt: Date
+    var compact = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let remaining = Int(expiresAt.timeIntervalSince(ctx.date).rounded(.down))
+            if remaining <= 0 {
+                Text("可能已超时")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, compact ? 0 : 8)
+                    .padding(.vertical, compact ? 0 : 3)
+                    .background(compact ? Color.clear : Color.red.opacity(0.14), in: Capsule())
+            } else {
+                let urgent = remaining <= 25
+                HStack(spacing: 3) {
+                    Image(systemName: "clock")
+                    Text("\(remaining)s")
+                        .monospacedDigit()
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(urgent ? .orange : .secondary)
+                .padding(.horizontal, compact ? 0 : 8)
+                .padding(.vertical, compact ? 0 : 3)
+                .background(compact ? Color.clear : (urgent ? Color.orange.opacity(0.14) : Color(uiColor: .tertiarySystemFill)), in: Capsule())
+            }
+        }
     }
 }
 
@@ -492,8 +574,8 @@ private struct TaskRow: View {
 
 // MARK: - Decision sheet
 
-/// High-risk requests require a second explicit tap. Nothing is approved by
-/// opening the sheet.
+/// Modern card-based approval / input / choice sheet.
+/// High-risk requests require a second explicit tap; nothing is approved by opening.
 struct RequestDecisionSheet: View {
     let request: DesktopRequest
     let onDecide: (DesktopLink.Decision, String) -> Void
@@ -501,67 +583,414 @@ struct RequestDecisionSheet: View {
     @State private var answer = ""
     @State private var confirmHighRisk = false
     @State private var working = false
+    @State private var copiedPreview = false
+
+    private var detail: DesktopRequestDetail { request.parsedDetail }
+
+    private var accentColor: Color {
+        if request.isHighRisk { return .red }
+        if request.riskLevel == "medium" { return .orange }
+        return .teal
+    }
+
+    private var headerIcon: String {
+        switch request.requestType {
+        case "approval":
+            return request.isHighRisk ? "exclamationmark.shield.fill" : "checkmark.shield.fill"
+        case "choice":
+            return "list.bullet.circle.fill"
+        case "input":
+            return "text.bubble.fill"
+        case "human_step":
+            return "hand.raised.fill"
+        default:
+            return "bell.badge.fill"
+        }
+    }
+
+    private var meaningfulQuestion: String? {
+        guard let q = request.question?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty else {
+            return nil
+        }
+        if request.requestType == "approval", q == "是否允许执行该操作？", detail.codePreview != nil {
+            return nil
+        }
+        return q
+    }
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 6) {
-                        Text(request.kindLabel).font(.caption.weight(.semibold))
-                        if request.isHighRisk {
-                            Text("高风险").font(.caption.weight(.semibold)).foregroundStyle(.red)
-                        }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    headerCard
+                    if detail.targetPath != nil || detail.codePreview != nil || !detail.fields.isEmpty {
+                        payloadCard
                     }
-                    Text(request.title).font(.headline)
-                    if let description = request.description, !description.isEmpty {
-                        Text(description).font(.system(.footnote, design: .monospaced))
-                            .textSelection(.enabled)
+                    if let q = meaningfulQuestion {
+                        questionCard(q)
                     }
-                    if let question = request.question, !question.isEmpty {
-                        Text(question).font(.body)
+                    if let options = request.options, !options.isEmpty {
+                        optionsCard(options)
+                    } else if request.requestType == "input" {
+                        inputCard
                     }
-                }
-                if let options = request.options, !options.isEmpty {
-                    Section("选项") {
-                        ForEach(options) { option in
-                            Button {
-                                submit(.approve, option.id)
-                            } label: { Text(option.label).frame(maxWidth: .infinity, alignment: .leading) }
-                                .disabled(working)
-                        }
-                    }
-                } else if request.requestType == "input" {
-                    Section("你的回答") {
-                        TextField("输入回答", text: $answer, axis: .vertical).lineLimit(2...6)
-                        Button("提交回答") { submit(.answer, answer) }
-                            .disabled(working || answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if request.requestType == "approval" && confirmHighRisk {
+                        highRiskBanner
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 20)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle(request.kindLabel)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }.disabled(working)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 if request.requestType == "approval" {
-                    Section {
-                        if request.isHighRisk {
-                            if !confirmHighRisk {
-                                Button("这是高风险操作，我要再看一次") { confirmHighRisk = true }
-                                    .foregroundStyle(.red)
-                            } else {
-                                Button(role: .destructive) { submit(.approve, "") } label: { Text("确认批准高风险操作") }
+                    approvalFooter
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .animation(.easeInOut(duration: 0.18), value: confirmHighRisk)
+    }
+
+    private var headerCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: headerIcon)
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(accentColor)
+                    .frame(width: 44, height: 44)
+                    .background(accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(detail.actionHeadline)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if detail.actionHeadline != request.title && !request.title.isEmpty {
+                        Text(request.title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+
+            // Metadata badges
+            HStack(spacing: 6) {
+                Text(request.riskLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(accentColor.opacity(0.14), in: Capsule())
+
+                if let badge = detail.actionBadge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                        .lineLimit(1)
+                }
+
+                if let origin = request.originDisplayName, !origin.isEmpty {
+                    Label(origin, systemImage: "cpu")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.teal)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.teal.opacity(0.12), in: Capsule())
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+
+                if let expires = request.expiresDate {
+                    RequestCountdownPill(expiresAt: expires, compact: false)
+                }
+            }
+
+            if let taskID = request.taskID {
+                HStack(spacing: 4) {
+                    Image(systemName: "checklist")
+                    Text("关联任务 #\(taskID)")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .themeCard(inset: 14)
+    }
+
+    private var payloadCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let path = detail.targetPath, !path.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label("目标路径", systemImage: "folder")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(path)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+
+            if let preview = detail.codePreview, !preview.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("操作详情", systemImage: "terminal")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            UIPasteboard.general.string = preview
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            copiedPreview = true
+                            _Concurrency.Task {
+                                try? await _Concurrency.Task.sleep(for: .seconds(1.5))
+                                copiedPreview = false
                             }
-                        } else {
-                            Button("批准") { submit(.approve, "") }
+                        } label: {
+                            Label(copiedPreview ? "已复制" : "复制", systemImage: copiedPreview ? "checkmark" : "doc.on.doc")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(copiedPreview ? .teal : .secondary)
                         }
-                        Button("拒绝", role: .cancel) { submit(.reject, "") }
-                    } footer: {
-                        Text("批准后桌面会立即继续执行；拒绝会把决定交还给 Agent。")
+                        .buttonStyle(.plain)
+                    }
+
+                    ScrollView(.vertical) {
+                        Text(preview)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .frame(maxHeight: 200)
+                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    )
+                }
+            }
+
+            if !detail.fields.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("附加参数")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(detail.fields) { field in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(field.label)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text(field.value)
+                                .font(field.isMonospaced ? .system(.caption, design: .monospaced) : .caption)
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 }
             }
-            .navigationTitle("处理请求")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(working) } }
+        }
+        .themeCard(inset: 14)
+    }
+
+    private func questionCard(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("说明")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .themeCard(inset: 14)
+    }
+
+    private func optionsCard(_ options: [DesktopRequest.DesktopChoice]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("请选择一项")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(options) { option in
+                Button {
+                    submit(.approve, option.id)
+                } label: {
+                    HStack {
+                        Text(option.label)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(working)
+            }
+        }
+        .themeCard(inset: 14)
+    }
+
+    private var inputCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("你的回答")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            TextField("输入回答…", text: $answer, axis: .vertical)
+                .lineLimit(2...6)
+                .padding(12)
+                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Button {
+                submit(.answer, answer)
+            } label: {
+                Text("提交回答")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .disabled(working || answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .themeCard(inset: 14)
+    }
+
+    private var highRiskBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+                .padding(.top, 1)
+            Text("这是高风险操作，批准后将在 Mac 上立即执行。请核对上方命令或目标路径无误后再确认。")
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.28), lineWidth: 0.75)
+        )
+    }
+
+    private var approvalFooter: some View {
+        VStack(spacing: 10) {
+            Text(confirmHighRisk ? "再次点击右侧按钮即可批准执行" : "批准后桌面会立即继续执行；拒绝会把决定交还给 Agent。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            HStack(spacing: 12) {
+                Button {
+                    if confirmHighRisk {
+                        confirmHighRisk = false
+                    } else {
+                        submit(.reject, "")
+                    }
+                } label: {
+                    Text(confirmHighRisk ? "取消" : "拒绝")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(working)
+
+                if request.isHighRisk {
+                    if !confirmHighRisk {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            confirmHighRisk = true
+                        } label: {
+                            Text("批准（需二次确认）")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.red)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 48)
+                                .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(Color.red.opacity(0.35), lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(working)
+                    } else {
+                        Button {
+                            submit(.approve, "")
+                        } label: {
+                            Text("确认批准高风险操作")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 48)
+                                .background(Color.red, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(working)
+                    }
+                } else {
+                    Button {
+                        submit(.approve, "")
+                    } label: {
+                        Text("批准")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .background(Color.teal, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(working)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(.bar)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
         }
     }
 
     private func submit(_ decision: DesktopLink.Decision, _ value: String) {
+        UIImpactFeedbackGenerator(style: decision == .approve ? .medium : .light).impactOccurred()
         working = true
         onDecide(decision, value)
         dismiss()

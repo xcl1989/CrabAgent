@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from crabagent.core.event import AgentEvent, EventType
 from crabagent.serve.scheduler import SchedulerService
 
 
@@ -194,6 +195,106 @@ async def test_run_agent_uses_default_model_override(monkeypatch: pytest.MonkeyP
     for row in recorded["usage"]:
         assert (row["user_id"], row["session_id"], row["branch_id"]) == (1, "sess-1", "main")
         assert (row["model"], row["provider"]) == ("resolved", "provider")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel"])
+async def test_run_agent_emits_terminal_event_so_run_recorder_finalises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
+):
+    """Regression: scheduled runs used to stay ``running`` in agent_runs forever.
+
+    The chat entrypoint emits AGENT_END after run_agent; the scheduler path
+    never did, so every scheduled run left a zombie record that only the next
+    restart flagged as ``interrupted`` (surfacing as phantom "正在处理" items).
+    The scheduler must emit AGENT_END / AGENT_ERROR / cancelled AGENT_END so a
+    real RunRecorder finalises the run in the same process.
+    """
+    service = SchedulerService()
+    task = SimpleNamespace(id=11, user_id=1, name="digest", prompt="do work", model="")
+    finalized: list[dict] = []
+
+    class FakeAsyncSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def execute(self, statement):
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+    class FakeFactory:
+        def __call__(self):
+            return FakeAsyncSession()
+
+    class FakePersistence:
+        def __init__(self, conversation_id, branch_id):
+            pass
+
+        async def on_event(self, event):
+            return None
+
+    async def fake_run_record_create(**kwargs):
+        return 777
+
+    async def fake_run_record_finalize(**kwargs):
+        finalized.append(kwargs)
+
+    async def fake_run_agent(context, prompt):
+        await context.event_bus.emit(AgentEvent(type=EventType.AGENT_START, data={"model": "gpt-4o", "query": prompt}))
+        if outcome == "error":
+            raise RuntimeError("agent failed")
+        if outcome == "cancel":
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        return []
+
+    async def fake_commit(task_id, conversation_id, error):
+        return None
+
+    async def fake_notification(user_id, title, body, conversation_id, category=""):
+        return None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("crabagent.serve.scheduler.async_session_factory", FakeFactory())
+    monkeypatch.setattr("crabagent.core.database.async_session_factory", FakeFactory())
+    monkeypatch.setattr("crabagent.serve.scheduler._generate_session_id", lambda: "sess-fin")
+    monkeypatch.setattr("crabagent.serve.scheduler._create_conversation", lambda *a, **k: _async_value(321))
+    monkeypatch.setattr("crabagent.serve.services.persistence.PersistenceListener", FakePersistence)
+    # Real RunRecorder: it is the listener that must finalise the agent_runs row.
+    monkeypatch.setattr("crabagent.core.database.run_record_create", fake_run_record_create)
+    monkeypatch.setattr("crabagent.core.database.run_record_finalize", fake_run_record_finalize)
+    monkeypatch.setattr("crabagent.core.agent.loop.run_agent", fake_run_agent)
+    monkeypatch.setattr(service, "_commit_task_status", fake_commit)
+    monkeypatch.setattr(service, "_create_notification", fake_notification)
+    monkeypatch.setattr("crabagent.core.tool_loader.discover_and_register_tools", lambda registry, workspace: None)
+    monkeypatch.setattr("crabagent.core.agent.skill.loader.discover_skills", lambda dirs: {})
+    monkeypatch.setattr("crabagent.core.agent.skill.loader.register_skill_tool", lambda registry, skills: None)
+    monkeypatch.setattr("crabagent.core.molt.tools.register_molt_tools", lambda registry: None)
+    monkeypatch.setattr("crabagent.core.todo.tools.register_todo_tools", lambda registry: None)
+    monkeypatch.setattr("crabagent.core.task.tools.register_task_tools", lambda registry: None)
+    monkeypatch.setattr("crabagent.core.meeting.tools.register_meeting_tools", lambda registry: None)
+    monkeypatch.setattr("crabagent.core.mail.tools.register_mail_tools", lambda registry: None)
+    monkeypatch.setattr("crabagent.core.calendar.tools.register_calendar_tools", lambda registry: None)
+    monkeypatch.setattr("crabagent.core.mcp.client.MCPClientManager", lambda: SimpleNamespace(start_all=_async_noop, stop_all=_async_noop))
+    monkeypatch.setattr("crabagent.core.mcp.tools.register_mcp_tools", lambda registry, manager: None)
+    monkeypatch.setattr("crabagent.core.config.settings", SimpleNamespace(default_model="gpt-4o", max_iterations=5, auto_approve_tools=False, skill_discovery_dirs=lambda: []))
+
+    if outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await service._run_agent(task)
+    else:
+        await service._run_agent(task)
+
+    expected = {"success": "completed", "error": "failed", "cancel": "cancelled"}[outcome]
+    statuses = [call["status"] for call in finalized]
+    assert expected in statuses, f"RunRecorder never finalised run as {expected!r}: {statuses}"
+    assert all(s in {"completed", "failed", "cancelled"} for s in statuses), statuses
+
+
+async def _async_value(value):
+    return value
 
 
 @pytest.mark.asyncio

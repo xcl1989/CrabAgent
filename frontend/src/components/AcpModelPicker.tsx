@@ -123,9 +123,10 @@ export default function AcpModelPicker({
       <button
         aria-expanded={open}
         onClick={() => onOpenChange(!open)}
-        className="flex items-center gap-1 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
+        title={current?.name || t("chatPage.acpAgentDefault")}
+        className="flex items-center gap-1 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors max-w-[160px] sm:max-w-[220px]"
       >
-        <span>{current?.name || t("chatPage.acpAgentDefault")}</span>
+        <span className="truncate">{current?.name || t("chatPage.acpAgentDefault")}</span>
         {lowest !== null && (
           <span
             className={cn(

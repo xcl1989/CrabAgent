@@ -23,7 +23,7 @@ from pydantic import BaseModel, ValidationError
 
 from crabagent.core.database import User, get_db
 from crabagent.core.task.status import TaskStatus
-from crabagent.serve.api.pairing import load_link_config
+from crabagent.serve.api.pairing import load_link_config, resolve_mobile_workspaces
 from crabagent.serve.api.prompt import PromptRequest, _start_prompt
 from crabagent.serve.deps import get_current_user
 
@@ -53,6 +53,8 @@ class HandoffJSON(BaseModel):
     workspace: str = ""
     agent_name: str = ""
     model: str = ""
+    provider: str = ""
+    reasoning_effort: str = ""
 
 
 def _safe_name(name: str) -> str:
@@ -62,10 +64,6 @@ def _safe_name(name: str) -> str:
 
 
 async def _resolve_workspace(db, user: User, requested: str = "") -> str:
-    from sqlalchemy import select
-
-    from crabagent.core.database import Conversation
-
     cfg = await load_link_config(db)
     requested = (requested or "").strip()
     if requested:
@@ -73,24 +71,8 @@ async def _resolve_workspace(db, user: User, requested: str = "") -> str:
         if not candidate.is_dir():
             raise HTTPException(status_code=400, detail=f"指定的工作区不存在：{requested}")
         resolved = str(candidate.resolve())
-        allowed: set[str] = set()
-        if cfg.default_workspace:
-            dp = Path(cfg.default_workspace).expanduser()
-            if dp.is_dir():
-                allowed.add(str(dp.resolve()))
-        rows = (
-            await db.execute(
-                select(Conversation.workspace)
-                .where(Conversation.user_id == user.id, Conversation.workspace != "")
-                .distinct()
-            )
-        ).scalars().all()
-        for ws in rows:
-            if ws:
-                p = Path(ws).expanduser()
-                if p.is_dir():
-                    allowed.add(str(p.resolve()))
-        if resolved not in allowed:
+        _, allowed_list = await resolve_mobile_workspaces(db, user.id)
+        if resolved not in set(allowed_list):
             raise HTTPException(status_code=403, detail="该目录不在允许的桌面工作区列表中")
         return resolved
 
@@ -120,19 +102,14 @@ async def _resolve_agent(db, user: User, requested: str = "") -> str:
     if not profile or not profile.enabled:
         raise HTTPException(status_code=400, detail=f"桌面 Agent「{name}」不可用或未启用")
     if (profile.runtime or "llm") == "acp":
-        try:
-            from crabagent.core.acp.setup import evaluate_availability
+        from crabagent.core.acp.setup import evaluate_availability
 
-            avail = evaluate_availability(profile)
-            if avail != "ready":
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"外部 Agent「{profile.display_name}」尚未就绪（状态：{avail}），请先在桌面端完成连接检查。",
-                )
-        except HTTPException:
-            raise
-        except Exception:
-            pass
+        avail = evaluate_availability(profile)
+        if avail != "ready":
+            raise HTTPException(
+                status_code=400,
+                detail=f"外部 Agent「{profile.display_name}」尚未就绪（状态：{avail}），请先在桌面端完成连接检查。",
+            )
     return profile.name
 
 
@@ -148,6 +125,8 @@ async def _run_handoff(
     workspace: str = "",
     agent_name: str = "",
     model: str = "",
+    provider: str = "",
+    reasoning_effort: str = "",
 ) -> HandoffResponse:
     from crabagent.core.task import service as task_service
     from crabagent.core.task.store import add_task
@@ -219,6 +198,8 @@ async def _run_handoff(
         work_mode=True,
         agent=(None if resolved_agent == "main" else resolved_agent),
         model=(model.strip() or None),
+        provider=(provider.strip() or None),
+        reasoning_effort=(reasoning_effort.strip() or None),
     )
     try:
         await _start_prompt(conv.session_id, req, request, user, db)
@@ -272,6 +253,8 @@ async def create_handoff(
             workspace=body.workspace,
             agent_name=body.agent_name,
             model=body.model,
+            provider=body.provider,
+            reasoning_effort=body.reasoning_effort,
         )
     if content_type.startswith("multipart/form-data"):
         form = await request.form()
@@ -285,6 +268,8 @@ async def create_handoff(
         workspace = str(form.get("workspace") or "")
         agent_name = str(form.get("agent_name") or "")
         model = str(form.get("model") or "")
+        provider = str(form.get("provider") or "")
+        reasoning_effort = str(form.get("reasoning_effort") or "")
         return await _run_handoff(
             request=request,
             message=message,
@@ -296,5 +281,7 @@ async def create_handoff(
             workspace=workspace,
             agent_name=agent_name,
             model=model,
+            provider=provider,
+            reasoning_effort=reasoning_effort,
         )
     raise HTTPException(status_code=415, detail="请使用 application/json 或 multipart/form-data")

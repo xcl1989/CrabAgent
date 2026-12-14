@@ -54,12 +54,29 @@ class ApiClient {
       throw new Error("Unauthorized");
     }
     if (res.status === 204) return undefined as T;
-    const data = await res.json();
+    const contentType = res.headers.get("content-type") || "";
+    let data: any = null;
+    if (contentType.includes("application/json")) {
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+    } else {
+      const text = await res.text();
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = { detail: text.slice(0, 300) };
+        }
+      }
+    }
     if (!res.ok) {
-      const detail = data.detail || `HTTP ${res.status}`;
+      const detail = data?.detail || data?.message || `HTTP ${res.status} ${res.statusText || ""}`.trim();
       throw new ApiError(typeof detail === "string" ? detail : JSON.stringify(detail), res.status, data);
     }
-    return data;
+    return data as T;
   }
 
   get<T>(path: string, params?: Record<string, string>, signal?: AbortSignal) {

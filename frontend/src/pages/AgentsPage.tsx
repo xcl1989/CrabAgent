@@ -834,6 +834,8 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
                       <Button
                         size="xs"
                         variant="ghost"
+                        title={tr("common.edit", "Edit")}
+                        aria-label={tr("common.edit", "Edit")}
                         onClick={() => startEdit()}
                       >
                         <Pencil size={12} />
@@ -859,6 +861,8 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
                         <Button
                           size="xs"
                           variant="ghost"
+                          title={tr("common.delete", "Delete")}
+                          aria-label={tr("common.delete", "Delete")}
                           onClick={() => setDeleteTarget(selected)}
                           className="text-[var(--danger)] hover:text-[var(--danger)] hover:bg-[var(--danger-bg)]"
                         >

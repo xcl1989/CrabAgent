@@ -88,7 +88,7 @@ class TitleMiddleware:
                 # it happens to look like a default/first-message title.
                 if title_source == "manual":
                     return
-                if current_title and not _is_default_title(current_title):
+                if current_title and title_source != "fallback" and not _is_default_title(current_title):
                     return
         except Exception:
             logger.debug("TitleMiddleware DB check failed", exc_info=True)
@@ -102,6 +102,7 @@ class TitleMiddleware:
                 assistant_msg=assistant_msg,
                 model=model,
                 provider_name=provider_name,
+                app_state=context.metadata.get("_app_state"),
             )
         )
 
@@ -112,6 +113,7 @@ class TitleMiddleware:
         assistant_msg: str,
         model: str,
         provider_name: str | None,
+        app_state=None,
     ):
         """Background: generate and persist conversation title."""
         try:
@@ -154,14 +156,43 @@ class TitleMiddleware:
 
             from crabagent.core.database import Conversation, async_session_factory
 
+            final_title = title[:200]
             async with async_session_factory() as db:
                 await db.execute(
                     update(Conversation)
-                    .where(Conversation.session_id == session_id)
-                    .values(title=title[:200], auto_titled=True)
+                    .where(
+                        Conversation.session_id == session_id,
+                        Conversation.title_source != "manual",
+                    )
+                    .values(title=final_title, auto_titled=True, title_source="auto")
                 )
                 await db.commit()
-            logger.info("Auto-titled conversation %s: %r", session_id, title)
+            logger.info("Auto-titled conversation %s: %r", session_id, final_title)
+            if app_state is not None:
+                try:
+                    import time as _time
+
+                    from crabagent.core.event import AgentEvent, EventType
+
+                    evt = AgentEvent(
+                        type=EventType.SESSION_UPDATED,
+                        data={"session_id": session_id, "title": final_title, "title_source": "auto"},
+                    )
+                    now = _time.time()
+                    for qid, entry in list(getattr(app_state, "event_queues", {}).items()):
+                        if isinstance(entry, tuple) and len(entry) >= 4 and entry[0] == session_id:
+                            sid, critical_q, stream_q, _ts = entry
+                            critical_q.put_nowait(evt)
+                            app_state.event_queues[qid] = (sid, critical_q, stream_q, now)
+                    gqueues = getattr(app_state, "global_event_queues", {})
+                    for gqid, (gq, _gts) in list(gqueues.items()):
+                        try:
+                            gq.put_nowait(evt)
+                            gqueues[gqid] = (gq, now)
+                        except asyncio.QueueFull:
+                            pass
+                except Exception:
+                    logger.debug("Failed to broadcast session title update", exc_info=True)
         except Exception:
             logger.debug("TitleMiddleware background task failed", exc_info=True)
 

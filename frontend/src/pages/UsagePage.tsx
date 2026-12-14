@@ -53,6 +53,7 @@ export default function UsagePage() {
   const [workspaces, setWorkspaces] = useState<WorkspaceUsage[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SessionSort>("total");
   const [trendMode, setTrendMode] = useState<TrendMode>("total");
@@ -62,6 +63,7 @@ export default function UsagePage() {
 
   const fetchData = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     setExpandedSession(null);
     setSessionDetail(null);
     try {
@@ -72,10 +74,12 @@ export default function UsagePage() {
       setOverview(ov);
       setSessions(sess.sessions);
       setSessionsTotal(sess.total);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : t("common.loadFailed", "Failed to load usage data"));
     } finally {
       setLoading(false);
     }
-  }, [days, workspace]);
+  }, [days, workspace, t]);
 
   useEffect(() => { void fetchData(); }, [fetchData]);
   useEffect(() => { getWorkspacesUsage().then(setWorkspaces).catch(() => {}); }, []);
@@ -85,6 +89,8 @@ export default function UsagePage() {
     try {
       const result = await getSessionsUsage(PAGE_SIZE, sessions.length, days, workspace);
       setSessions((current) => [...current, ...result.sessions]);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : t("common.loadFailed", "Failed to load more sessions"));
     } finally {
       setLoadingMore(false);
     }
@@ -149,7 +155,20 @@ export default function UsagePage() {
           {rangeOptions.map((option) => <button key={option.days} onClick={() => setDays(option.days)} className={cn("flex-1 sm:flex-none px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors", days === option.days ? "bg-[var(--bg-secondary)] text-[var(--text-primary)] shadow-sm" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]")}>{option.label}</button>)}
         </div>
 
-        {loading ? <PageState label={t("common.loading")} /> : !overview || overview.total_calls === 0 ? <PageState label={t("usage.noData")} /> : <>
+        {loading ? (
+          <PageState label={t("common.loading")} />
+        ) : loadError ? (
+          <div className="flex flex-col items-center justify-center gap-3 py-16 text-sm text-[var(--danger)]">
+            <span>{loadError}</span>
+            <button
+              type="button"
+              onClick={() => void fetchData()}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-primary)] hover:border-[var(--brand)] transition-colors"
+            >
+              {t("common.retry", "Retry")}
+            </button>
+          </div>
+        ) : !overview || overview.total_calls === 0 ? <PageState label={t("usage.noData")} /> : <>
           <section className="grid grid-cols-2 xl:grid-cols-4 gap-3">
             <MetricCard icon={<Coins size={16} />} label={t("usage.periodUsage")} value={formatTokens(overview.total_tokens)} detail={`${formatTokens(overview.prompt_tokens)} ${t("usage.inputAndOutput")} ${formatTokens(overview.completion_tokens)}`} emphasis />
             <MetricCard icon={<Zap size={16} />} label={t("usage.calls")} value={String(overview.total_calls)} detail={`${formatTokens(Math.round(overview.total_tokens / overview.total_calls))} ${t("usage.perCall")}`} />

@@ -475,3 +475,74 @@ private let tasksJSON = """
     #expect(link.reachability == .reachable)
     #expect(link.config?.serverURL == tsURL)
 }
+
+@Test func requestDecodesDisplayPayloadAndParsesACPDetail() throws {
+    // Legacy server format: only display_payload.args_summary JSON string, empty description.
+    let raw = """
+    {
+      "id": 9,
+      "request_key": "abc123",
+      "task_id": 42,
+      "session_id": "sess-1",
+      "request_type": "approval",
+      "operation": "tool:antigravity_delegate",
+      "title": "确认执行 antigravity_delegate",
+      "question": "是否允许执行该操作？",
+      "risk_level": "high",
+      "description": "",
+      "display_payload": {
+        "args_summary": "{\\"kind\\":\\"execute\\",\\"summary\\":\\"[execute] Run tests pytest tests/\\",\\"path\\":\\"/tmp/app.py\\"}",
+        "origin": {"agent_name": "antigravity", "display_name": "Antigravity"}
+      },
+      "expires_at": "2026-12-11T17:35:00"
+    }
+    """
+    let req = try JSONDecoder().decode(DesktopRequest.self, from: Data(raw.utf8))
+    #expect(req.sessionID == "sess-1")
+    #expect(req.toolName == "antigravity_delegate")
+    #expect(req.originDisplayName == "Antigravity")
+    #expect(req.expiresDate != nil)
+    let detail = req.parsedDetail
+    #expect(detail.actionHeadline == "执行终端命令")
+    #expect(detail.actionBadge == "Antigravity · 执行终端命令")
+    #expect(detail.codePreview == "[execute] Run tests pytest tests/")
+    #expect(detail.targetPath == "/tmp/app.py")
+}
+
+@Test @MainActor func sendPromptCarriesModelProviderAgentAndThinking() async throws {
+    let t = StubTransport()
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/sessions/s1/prompt", 202, #"{"status":"started"}"#),
+        ("/api/providers", 200, #"[{"name":"deepseek","display_name":"DeepSeek","type":"deepseek","is_default":true,"enabled":true,"extra_models":[]}]"#),
+        ("/api/providers/deepseek/models", 200, #"[{"id":"deepseek-reasoner","owned_by":"deepseek"}]"#),
+        ("/api/agents/acp/models", 200, #"{"available":true,"models":[{"id":"gemini-4-neon","name":"Gemini 4 Neon"}],"thinking_levels":["low","high"],"default_model":"gemini-4-neon","default_thinking_level":"high"}"#),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+
+    try await link.sendPrompt(
+        sessionID: "s1",
+        message: "继续",
+        agentName: "main",
+        model: "deepseek-reasoner",
+        provider: "deepseek",
+        reasoningEffort: "high"
+    )
+    let sent = try #require(t.calls.last { $0.path.hasSuffix("/api/sessions/s1/prompt") }?.body)
+    let json = try #require(JSONSerialization.jsonObject(with: sent) as? [String: Any])
+    #expect(json["agent"] as? String == "default")
+    #expect(json["model"] as? String == "deepseek-reasoner")
+    #expect(json["provider"] as? String == "deepseek")
+    #expect(json["reasoning_effort"] as? String == "high")
+
+    let providers = try await link.listProviders()
+    #expect(providers.map(\.name) == ["deepseek"])
+    let models = try await link.listProviderModels(providerName: "deepseek")
+    #expect(models.map(\.id) == ["deepseek-reasoner"])
+    let acp = try await link.fetchACPModels(agent: "antigravity")
+    #expect(acp.available)
+    #expect(acp.models.map(\.id) == ["gemini-4-neon"])
+    #expect(acp.thinkingLevels == ["low", "high"])
+}

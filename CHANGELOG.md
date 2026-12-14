@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.8] — Web UI/UX & streaming reliability overhaul, mobile workspace controls & iOS desktop session upgrades (2026-12-14)
+
+### Added
+
+- **Mobile Link allowed-workspace whitelist and extended handoff controls.**
+  - Added `allowed_workspaces` configuration to `/api/pairing/config`, shared workspace resolution (`resolve_mobile_workspaces`) across `/api/mobile/capabilities` and `/api/handoff`, and a management UI in `MobileLinkPanel.tsx`.
+  - Extended `/api/handoff` (JSON and multipart) to accept `provider` and `reasoning_effort`, and aligned mobile ACP agent availability checks with desktop via `core/acp/setup.py` (`evaluate_availability`).
+- **iOS (`ios/`, source only): desktop session Agent/Model/Thinking controls and inline approvals.**
+  - Upgraded `DesktopSessionView`, `DesktopView`, `DesktopHandoffSheet`, `DesktopTaskView`, `DesktopLink`, and `DesktopEventStream` to support switching desktop agents (including ACP), models, and thinking levels directly inside a session, along with live inline banners for pending tool confirmations and user input prompts.
+
+### Improved
+
+- **Frontend chat rendering, interaction ergonomics & workspace panels.**
+  - Scoped assistant message action bars (`Copy` / `Retry` / `Branch`) strictly to the end of each completed turn (with `Retry` on the latest turn and errors), localized labels, and moved the Jump-to-bottom button out of scroll flow.
+  - Replaced raw character counts on thinking blocks with script-aware unit counting (`textMetrics.ts`: CJK characters vs. Latin words with explicit units) and distinguished live `Thinking…` (streaming spinner) from completed `Thought process` blocks.
+  - Enhanced `CodeBlock` (long-block collapse & double-`<code>` fix), `RichMarkdown` (scrollable tables & image lightbox), `ToolResultRender` (vertical mobile diffs & expandable truncation), `ChatInput` (attachment-only send, per-session drafts, IME composition guards), `SessionList` (search/IME/touch-menu fixes), `ModelSelector` / `AcpModelPicker`, and `MessageItem` (tool/thinking status indicators & chevrons).
+  - Consolidated global SSE into a single `WorkStatusProvider` stream, added SSE error/reconnect catch-up (`useSSE`), and refreshed titles live via `session_updated`.
+  - Upgraded workspace & settings UI: resizable Work-mode chat sidebar, multi-tab `CodePanel` without remounting, in-place `FileTree` refresh & `ConfirmDialog`, deduped `DocumentPanel` Work-mode header & busy-pause polling, URL hash navigation sync, removal of retired `gemini-subscription` OAuth UI from `ProviderPanel`, and modal/error-state polish across `SettingsPage`, `AgentsPage`, `MemoryPage`, `UsagePage`, `CalendarPage`, `PetsSettingsPanel`, and `MobileConsole`.
+- **ACP permission details and GPT-6 model catalogue updates.**
+  - Extracted `CommandLine` / `path` from ACP `rawInput` in `core/acp/permission.py` so approval prompts display exact commands and target files.
+  - Updated ChatGPT Plus fallback model slugs (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`) and 872K context limits in `core/provider_store.py` and `core/agent/token_limits.py`.
+
+### Fixed
+
+- **Backend SSE delivery, abort persistence, scheduler finalization & API edge cases.**
+  - Fixed `/events/global` 120s active-stream eviction, expanded critical SSE event types so structural/lifecycle events are never dropped, and stopped evicting live queues on overflow.
+  - Serialized concurrent prompt startups with `_session_locks`, finalized message persistence before emitting `AGENT_END`, preserved partial assistant text/reasoning on `asyncio.CancelledError`, expired timed-out confirm/input requests via `REQUEST_RESOLVED` with full `USER_INPUT_REQUEST` metadata, upgraded fallback session titles cleanly, and moved FTS indexing out of the flush hot path.
+  - Fixed `SchedulerService` never emitting terminal `AGENT_END` / `AGENT_ERROR` events (including 600s timeouts) so scheduled runs no longer linger as phantom `running` rows; improved `recover_interrupted_state()` to borrow completed sibling task summaries for mobile handoff outer tracking tasks instead of mislabeling delivered work as failed.
+  - Fixed `PATCH /providers/{name}` early-return bug, `POST /sessions/{id}/compress` SSE/session_id handling, `/files/download` null-payload & revoked-device checks with threaded uploads, and added `limit`/`offset` pagination to `GET /sessions`.
+
+---
+
 ## [0.20.7] — Fix event-loop stalls & HTTP connection starvation, plus iOS UX overhaul (2026-12-10)
 
 ### Fixed

@@ -87,6 +87,7 @@ export default function ModelSelector({
     if (!open) return;
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.stopPropagation();
         if (searchQuery) {
           setSearchQuery("");
         } else {
@@ -108,8 +109,9 @@ export default function ModelSelector({
   }, [open]);
 
   useEffect(() => {
-    if (!open || !listRef.current || highlightSource.current === "mouse") return;
-    const el = listRef.current.querySelector(`[data-key="${highlighted}"]`) as HTMLElement | null;
+    if (!open || !listRef.current || highlightSource.current === "mouse" || !highlighted) return;
+    const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(highlighted) : highlighted.replace(/"/g, '\\"');
+    const el = listRef.current.querySelector(`[data-key="${escaped}"]`) as HTMLElement | null;
     if (el) {
       const container = listRef.current;
       const containerRect = container.getBoundingClientRect();
@@ -155,14 +157,18 @@ export default function ModelSelector({
 
       if (e.key === "ArrowDown") {
         e.preventDefault();
+        if (filteredFlat.length === 0) return;
         const idx = filteredFlat.findIndex((x) => `${x.provider}/${x.id}` === highlighted);
         const next = filteredFlat[idx + 1] ?? filteredFlat[0];
+        if (!next) return;
         highlightSource.current = "keyboard";
         setHighlighted(`${next.provider}/${next.id}`);
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
+        if (filteredFlat.length === 0) return;
         const idx = filteredFlat.findIndex((x) => `${x.provider}/${x.id}` === highlighted);
         const prev = filteredFlat[idx - 1] ?? filteredFlat[filteredFlat.length - 1];
+        if (!prev) return;
         highlightSource.current = "keyboard";
         setHighlighted(`${prev.provider}/${prev.id}`);
       } else if (e.key === "Enter") {
@@ -205,6 +211,7 @@ export default function ModelSelector({
         aria-expanded={open}
         onKeyDown={handleKeyDown}
         disabled={disabled}
+        title={selectedLabel}
         className={cn(
           "flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md",
           "bg-[var(--bg-tertiary)] border border-[var(--border)]",

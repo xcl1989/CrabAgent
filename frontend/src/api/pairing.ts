@@ -6,6 +6,8 @@ export interface LinkConfig {
   /** Additional addresses the phone may try, e.g. the LAN IP. */
   extra_urls: string[];
   default_workspace: string;
+  /** Explicit whitelist of workspaces mobile may see and hand off to. Empty = auto. */
+  allowed_workspaces: string[];
 }
 
 export interface PairResponse {

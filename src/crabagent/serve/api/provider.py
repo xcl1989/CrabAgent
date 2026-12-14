@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 
 import httpx
@@ -20,6 +21,8 @@ from crabagent.core.provider_store import (
     update_provider,
 )
 from crabagent.serve.deps import get_current_user
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/providers", tags=["providers"])
 
@@ -217,8 +220,10 @@ async def update_provider_endpoint(name: str, req: UpdateProviderRequest, user: 
     if req.is_default:
         await set_default_provider(name)
 
-    # Handle extra_models — store into extra JSON
-    # Also handle proxy_enabled / proxy_url
+    # Handle extra_models / proxy_enabled / proxy_url — merge into extra JSON
+    # without early-returning so other PATCH fields (api_key, base_url, etc.)
+    # in the same request are also applied and response uses decrypted ProviderInfo.
+    updated_extra = dict(existing.extra or {})
     if req.extra_models is not None or req.proxy_enabled is not None or req.proxy_url is not None:
         import json as _json
 
@@ -238,9 +243,7 @@ async def update_provider_endpoint(name: str, req: UpdateProviderRequest, user: 
                     extra["proxy_url"] = req.proxy_url
                 row.extra = _json.dumps(extra)
                 await session.commit()
-                await session.refresh(row)
-                _invalidate_provider_models_cache(name)
-                return _to_response(row)
+                updated_extra = extra
 
     updates = {
         k: v
@@ -250,13 +253,11 @@ async def update_provider_endpoint(name: str, req: UpdateProviderRequest, user: 
     if req.is_default:
         updates.pop("is_default", None)
 
-    p = await update_provider(name, **updates)
+    p = await update_provider(name, **updates) if updates else await get_provider(name)
     if not p:
         raise HTTPException(status_code=404, detail="Provider not found")
     _invalidate_provider_models_cache(name)
-    # _to_response expects a ProviderConfig row, but update_provider returns ProviderInfo
-    # Reconstruct response manually
-    extra = existing.extra or {}
+    extra = p.extra or updated_extra
     extra_models = extra.get("extra_models", []) if req.extra_models is None else req.extra_models
     proxy_enabled = extra.get("proxy_enabled", False) if req.proxy_enabled is None else req.proxy_enabled
     proxy_url = extra.get("proxy_url", "") if req.proxy_url is None else req.proxy_url
@@ -297,7 +298,11 @@ async def get_provider_models(name: str, user: User = Depends(get_current_user))
 
         try:
             dynamic = await get_codex_model_slugs()
-        except Exception:
+        except Exception as e:
+            # Fall back to the static registry, but say so: a silent fallback
+            # makes a partial picker (missing the newest slugs, no
+            # reasoning_efforts) indistinguishable from the real list.
+            logger.warning("Failed to fetch live ChatGPT models for %s: %s", name, e)
             dynamic = []
         ordered = list(dict.fromkeys(dynamic + list(CHATGPT_MODELS)))
         models = [
@@ -371,9 +376,23 @@ async def get_provider_models(name: str, user: User = Depends(get_current_user))
                 if mid:
                     fetched.append({"id": mid, "owned_by": m.get("owned_by", "")})
         except Exception as e:
-            # If API fails but we have extra_models, still return those
+            # If API fails but we have extra_models, still return those.
+            # Log it: this branch used to swallow the error silently, so a
+            # stale hand-typed extra_models list looked like "the provider
+            # only offers these models" with no hint that the live list
+            # never loaded.
+            logger.warning("Failed to fetch models for provider %s (%s): %s", name, p.base_url, e)
             if not extra_models:
                 raise HTTPException(status_code=502, detail=f"Failed to fetch models: {e}")
+            # Do not cache a fallback-only result: otherwise one transient
+            # network error pins the picker to the stale extra_models for
+            # the whole cache TTL.
+            seen = {m["id"] for m in fetched}
+            for mid in extra_models:
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    fetched.append({"id": mid, "owned_by": "custom"})
+            return fetched
 
         # Merge extra_models (user-defined, not returned by API)
         existing_ids = {m["id"] for m in fetched}

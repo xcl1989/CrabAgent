@@ -13,6 +13,7 @@ public enum DesktopSSEEvent: Sendable, Equatable {
     case subAgentDone(id: String, name: String)
     case confirmRequest(key: String, title: String, description: String, riskLevel: String)
     case inputRequest(key: String, title: String, question: String)
+    case requestResolved(key: String, decision: String)
     case taskUpdated(taskID: Int, status: String, summary: String)
     case messageCreated
     case turnDone
@@ -69,7 +70,7 @@ public enum DesktopEventParser: Sendable {
         case "tool_confirm_request":
             let key = (json["request_key"] as? String) ?? (json["confirm_id"] as? String) ?? ""
             let title = (json["title"] as? String) ?? (json["tool_name"] as? String) ?? "需要批准"
-            let desc = (json["description"] as? String) ?? (json["command"] as? String) ?? ""
+            let desc = (json["description"] as? String) ?? (json["args_summary"] as? String) ?? (json["command"] as? String) ?? ""
             let risk = (json["risk_level"] as? String) ?? "medium"
             return .confirmRequest(key: key, title: title, description: desc, riskLevel: risk)
         case "user_input_request":
@@ -77,6 +78,10 @@ public enum DesktopEventParser: Sendable {
             let title = (json["title"] as? String) ?? "需要回答"
             let question = (json["question"] as? String) ?? ""
             return .inputRequest(key: key, title: title, question: question)
+        case "request_resolved":
+            let key = (json["request_key"] as? String) ?? (json["input_id"] as? String) ?? ""
+            let decision = (json["decision"] as? String) ?? ""
+            return .requestResolved(key: key, decision: decision)
         case "task_updated", "task_created":
             let taskID = (json["task_id"] as? Int) ?? (json["id"] as? Int) ?? 0
             let status = (json["status"] as? String) ?? ""

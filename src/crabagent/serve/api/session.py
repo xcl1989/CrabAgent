@@ -5,7 +5,7 @@ import json
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 from sqlalchemy import select, text
@@ -106,11 +106,13 @@ async def list_sessions(
     workspace: str | None = Query(None, description="Filter by workspace path"),
     browser_only: bool = Query(False, description="Only sessions with collaboration browser tasks"),
     include_archived: bool = Query(False, description="Include archived sessions in the list"),
+    limit: int = Query(50, ge=1, le=200, description="Max sessions to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     convs = await conv_svc.list_conversations(
-        db, user.id, workspace=workspace, include_archived=include_archived
+        db, user.id, limit=limit, offset=offset, workspace=workspace, include_archived=include_archived
     )
     if browser_only:
         task_sessions = await db.execute(
@@ -135,6 +137,7 @@ async def compress_session(
     req: CompressSessionRequest,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,  # type: ignore[assignment]
 ):
     """Persist a user-triggered compression using the normal compression pipeline."""
     if session_id in _tasks and not _tasks[session_id].done():
@@ -182,7 +185,34 @@ async def compress_session(
     context.metadata["_persistence"] = persistence
     # compress_context dispatches on resolved_provider_type (gemini bypasses litellm).
     context.metadata["resolved_provider_type"] = provider.provider_type
-    context.metadata["session_id"] = str(conv.id)
+    context.metadata["session_id"] = session_id
+
+    # Forward manual compression events (COMPRESS_START / COMPRESS_DELTA /
+    # CONTEXT_COMPRESSED) to live session SSE subscribers so the UI shows progress.
+    import time as _time
+
+    from crabagent.core.event import EventType
+
+    async def _forward_compress_event(event):
+        if request is None:
+            return
+        queues = getattr(request.app.state, "event_queues", {})
+        now = _time.time()
+        is_crit = event.type in (EventType.COMPRESS_START, EventType.CONTEXT_COMPRESSED, EventType.AGENT_ERROR)
+        for qid, entry in list(queues.items()):
+            if not isinstance(entry, tuple) or len(entry) < 4 or entry[0] != session_id:
+                continue
+            sid, critical_q, stream_q, _ts = entry
+            if is_crit:
+                critical_q.put_nowait(event)
+            else:
+                try:
+                    stream_q.put_nowait(event)
+                except asyncio.QueueFull:
+                    pass
+            queues[qid] = (sid, critical_q, stream_q, now)
+
+    context.event_bus.subscribe(_forward_compress_event)
     await compress_context(context, _litellm_params(provider, proxy), model)
 
     summary_message = next((msg for msg in context.messages if msg.get("role") == "compress"), None)

@@ -271,7 +271,10 @@ export default function TaskPanel({ onClose, onSwitchSession }: Props) {
                 >
                   {/* Checkbox */}
                   <button
-                    onClick={() => handleToggleDone(task)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleDone(task);
+                    }}
                     className={cn(
                       "mt-0.5 w-4 h-4 rounded border-2 flex items-center justify-center flex-shrink-0 transition-colors",
                       task.status === "done"
@@ -368,6 +371,7 @@ export default function TaskPanel({ onClose, onSwitchSession }: Props) {
                           onClick={(e) => {
                             e.stopPropagation();
                             onSwitchSession(task.source_session);
+                            onClose();
                           }}
                           className="text-[10px] flex items-center gap-0.5 text-[var(--brand)] hover:underline ml-auto"
                         >
@@ -380,8 +384,11 @@ export default function TaskPanel({ onClose, onSwitchSession }: Props) {
 
                   {/* Delete button */}
                   <button
-                    onClick={() => setConfirmDelete(task.id)}
-                    className="opacity-0 group-hover:opacity-100 p-1 rounded text-[var(--text-tertiary)] hover:text-red-500 hover:bg-red-500/10 transition-all"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmDelete(task.id);
+                    }}
+                    className="opacity-100 md:opacity-0 md:group-hover:opacity-100 p-1 rounded text-[var(--text-tertiary)] hover:text-red-500 hover:bg-red-500/10 transition-all"
                   >
                     <Trash2 size={12} />
                   </button>

@@ -43,6 +43,7 @@ async def list_conversations(
     limit: int = 30,
     workspace: str | None = None,
     *,
+    offset: int = 0,
     include_archived: bool = False,
 ) -> list[Conversation]:
     """Pinned sessions first, then most recently updated.
@@ -56,9 +57,10 @@ async def list_conversations(
         q = q.where(Conversation.workspace == workspace)
     if not include_archived:
         q = q.where(Conversation.archived.is_(False))
-    result = await db.execute(
-        q.order_by(Conversation.pinned.desc(), Conversation.updated_at.desc()).limit(limit)
-    )
+    stmt = q.order_by(Conversation.pinned.desc(), Conversation.updated_at.desc()).limit(limit)
+    if offset:
+        stmt = stmt.offset(offset)
+    result = await db.execute(stmt)
     return list(result.scalars().all())
 
 

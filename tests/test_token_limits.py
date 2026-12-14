@@ -32,12 +32,17 @@ class TestTokenLimits:
     def test_unknown_model_fallback(self):
         assert get_model_token_limit("totally-unknown-model") == 1_000_000
 
-    def test_gpt_61_sol_context(self):
-        assert get_model_token_limit("gpt-6.1-sol") == 1_000_000
-        assert get_model_token_limit("chatgpt/gpt-6.1-sol") == 1_000_000
+    def test_gpt_6_family_context(self):
+        # Live GET /codex/models reports 872_000 for the whole GPT-6 family
+        # (2026-12), including gpt-6.1-sol which was previously 1_000_000.
+        assert get_model_token_limit("gpt-6.1-sol") == 872_000
+        assert get_model_token_limit("chatgpt/gpt-6.1-sol") == 872_000
+        assert get_model_token_limit("gpt-6.3-astra") == 872_000
+        assert get_model_token_limit("gpt-6.2-sol") == 872_000
+        assert get_model_token_limit("gpt-5.6-luna") == 872_000
 
     def test_future_model_fallback(self):
-        assert get_model_token_limit("chatgpt/gpt-6.2-sol") == 1_000_000
+        assert get_model_token_limit("chatgpt/gpt-9-future") == 1_000_000
         assert get_model_token_limit("openai/new-model") == 1_000_000
 
     def test_new_model_custom_override(self, monkeypatch):

@@ -29,9 +29,8 @@ export function CodeBlock({
 
   const lines = code.split("\n");
   const shouldCollapse = lines.length > collapseAfter + 2;
-  const visibleCode = shouldCollapse && !expanded
-    ? lines.slice(0, collapseAfter).join("\n")
-    : code;
+  const isCollapsed = shouldCollapse && !expanded;
+  const collapsedMaxHeight = collapseAfter * 21 + 24;
 
   const handleCopy = async () => {
     try {
@@ -46,7 +45,7 @@ export function CodeBlock({
   return (
     <div
       className={cn(
-        "group relative my-3 rounded-xl overflow-hidden",
+        "crab-codeblock group relative my-3 rounded-xl overflow-hidden",
         "bg-[var(--code-bg)] border border-[var(--code-border)]",
         className,
       )}
@@ -81,16 +80,33 @@ export function CodeBlock({
           )}
         </div>
       )}
-      <pre className="m-0 bg-transparent! border-0! p-0!">
-        <code
-          className={cn(
-            "block px-4 py-3 text-[13px] leading-[1.6] overflow-x-auto",
-            "bg-transparent! border-0!",
+      <div
+        className="relative overflow-hidden"
+        style={isCollapsed ? { maxHeight: `${collapsedMaxHeight}px` } : undefined}
+      >
+        <pre className="m-0 bg-transparent! border-0! p-0!">
+          {children ? (
+            children
+          ) : (
+            <code
+              className={cn(
+                "block px-4 py-3 text-[13px] leading-[1.6] overflow-x-auto",
+                "bg-transparent! border-0!",
+              )}
+            >
+              {code}
+            </code>
           )}
-        >
-          {children ?? visibleCode}
-        </code>
-      </pre>
+        </pre>
+        {isCollapsed && (
+          <div
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-12"
+            style={{
+              background: "linear-gradient(to bottom, transparent, var(--code-bg))",
+            }}
+          />
+        )}
+      </div>
       {shouldCollapse && (
         <button
           onClick={() => setExpanded((v) => !v)}
@@ -103,11 +119,15 @@ export function CodeBlock({
         >
           {expanded ? (
             <>
-              <ChevronUp size={12} /> Collapse
+              <ChevronUp size={12} /> {t("codeBlock.collapse", "Collapse")}
             </>
           ) : (
             <>
-              <ChevronDown size={12} /> Show {lines.length - collapseAfter} more lines
+              <ChevronDown size={12} />{" "}
+              {t("codeBlock.showMore", {
+                count: lines.length - collapseAfter,
+                defaultValue: `Show ${lines.length - collapseAfter} more lines`,
+              })}
             </>
           )}
         </button>

@@ -105,6 +105,8 @@ export default function SessionList({
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const renameComposingRef = useRef(false);
+  const searchSeqRef = useRef(0);
 
   // Archived sessions are loaded on demand when the user expands the section.
   const [showArchived, setShowArchived] = useState(false);
@@ -195,23 +197,31 @@ export default function SessionList({
 
   // ── Debounced full-text search via API ────────────────
   useEffect(() => {
-    if (!query.trim()) {
+    const trimmed = query.trim();
+    if (!trimmed) {
       setSearchResults(null);
       setSearchLoading(false);
       return;
     }
+    const seq = ++searchSeqRef.current;
     setSearchLoading(true);
     const timer = setTimeout(async () => {
       try {
-        const results = await searchSessions(query.trim(), workspace);
+        const results = await searchSessions(trimmed, workspace);
+        if (seq !== searchSeqRef.current) return;
         setSearchResults(results);
       } catch {
+        if (seq !== searchSeqRef.current) return;
         setSearchResults([]);
+      } finally {
+        if (seq === searchSeqRef.current) setSearchLoading(false);
       }
-      setSearchLoading(false);
     }, 300);
-    return () => { clearTimeout(timer); setSearchLoading(false); };
-  }, [query]);
+    return () => {
+      clearTimeout(timer);
+      if (seq === searchSeqRef.current) setSearchLoading(false);
+    };
+  }, [query, workspace]);
 
   const filtered = useMemo(() => query.trim()
     ? sessions.filter((s) =>
@@ -230,7 +240,11 @@ export default function SessionList({
   };
 
   const handleDelete = () => {
-    if (deleteTarget) onDelete(deleteTarget.session_id);
+    if (deleteTarget) {
+      const targetId = deleteTarget.session_id;
+      onDelete(targetId);
+      setArchivedSessions((prev) => prev.filter((s) => s.session_id !== targetId));
+    }
     setDeleteTarget(null);
   };
 
@@ -292,7 +306,10 @@ export default function SessionList({
     }
   };
 
-  const unarchive = (s: Session) => applyPatch(s, { archived: false });
+  const unarchive = async (s: Session) => {
+    await applyPatch(s, { archived: false });
+    setArchivedSessions((prev) => prev.filter((item) => item.session_id !== s.session_id));
+  };
 
   if (collapsed) {
     const ToolButton = ({
@@ -398,19 +415,36 @@ export default function SessionList({
       </div>
 
       {/* Search */}
-      {sessions.length > 2 && (
+      {(sessions.length > 2 || query.length > 0 || showArchived) && (
         <div className="p-2 border-b border-[var(--border-subtle)]">
           <div className="relative">
-            <Search
-              size={13}
-              className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)]"
-            />
+            {searchLoading ? (
+              <Loader2
+                size={13}
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--brand)] animate-spin"
+              />
+            ) : (
+              <Search
+                size={13}
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)]"
+              />
+            )}
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t("session.searchPlaceholder")}
-              className="w-full h-7 pl-7 pr-2 text-xs rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30"
+              className="w-full h-7 pl-7 pr-6 text-xs rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30"
             />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                aria-label={t("common.clear", "Clear")}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+              >
+                <XIcon size={12} />
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -517,7 +551,10 @@ export default function SessionList({
                       ref={renameInputRef}
                       value={renameDraft}
                       onChange={(e) => setRenameDraft(e.target.value)}
+                      onCompositionStart={() => { renameComposingRef.current = true; }}
+                      onCompositionEnd={() => { renameComposingRef.current = false; }}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || renameComposingRef.current || e.nativeEvent.keyCode === 229) return;
                         if (e.key === "Enter") void commitRename();
                         else if (e.key === "Escape") cancelRename();
                       }}
@@ -601,7 +638,7 @@ export default function SessionList({
                         "shrink-0 p-1 rounded transition-all",
                         menuSession?.session_id === s.session_id
                           ? "opacity-100 text-[var(--text-primary)] bg-[var(--bg-tertiary)]"
-                          : "opacity-0 group-hover:opacity-100 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
+                          : "opacity-100 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
                       )}
                     >
                       <MoreHorizontal size={13} />

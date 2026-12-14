@@ -13,6 +13,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
   const [activeSession, setActiveSession] = useState<Session | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [sending, setSending] = useState(false);
+  const [loadingMessages, setLoadingMessages] = useState(false);
   const [activeBranch, setActiveBranch] = useState<string>("main");
   const [replaying, setReplaying] = useState(false);
   const [replayProgress, setReplayProgress] = useState({ current: 0, total: 0 });
@@ -28,6 +29,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
   // leaving the chat area blank until the user clicked the session again.
   const loadSeqRef = useRef(0);
   const viewRequestRef = useRef<AbortController | null>(null);
+  const replayEsRef = useRef<EventSource | null>(null);
   const imageQueueRef = useRef(new ImageLoadQueue());
   // True once the user manually picks a session, so the workspace auto-loader
   // cannot override that choice when its slower response arrives.
@@ -49,6 +51,10 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
     if (subFlushTimerRef.current) clearTimeout(subFlushTimerRef.current);
     subFlushTimerRef.current = null;
     subAgentContents.current.clear();
+    if (replayEsRef.current) {
+      replayEsRef.current.close();
+      replayEsRef.current = null;
+    }
     setSending(false);
     setReplaying(false);
     return viewRequestRef.current.signal;
@@ -141,23 +147,29 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
   //      user re-clicks the session.
   const loadSessionMessages = useCallback(
     async (sessionId: string, seq: number) => {
+      setLoadingMessages(true);
       const apply = (msgs: Message[]) => {
         const chatMsgs = dbMessagesToChat(msgs);
         populateSubAgentContents(chatMsgs);
         setMessages((prev) => preserveLiveInteractions(chatMsgs, prev));
-
       };
       const signal = viewRequestRef.current?.signal;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        if (signal?.aborted || seq !== loadSeqRef.current) return;
-        try {
-          const msgs = await sessionsApi.getMessages(sessionId, 1000, true, signal);
-          if (seq !== loadSeqRef.current || activeSessionRef.current?.session_id !== sessionId) return;
-          apply(msgs);
-          return;
-        } catch {
-          if (signal?.aborted) return;
-          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 400));
+      try {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (signal?.aborted || seq !== loadSeqRef.current) return;
+          try {
+            const msgs = await sessionsApi.getMessages(sessionId, 1000, true, signal);
+            if (seq !== loadSeqRef.current || activeSessionRef.current?.session_id !== sessionId) return;
+            apply(msgs);
+            return;
+          } catch {
+            if (signal?.aborted) return;
+            if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 400));
+          }
+        }
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoadingMessages(false);
         }
       }
     },
@@ -167,6 +179,10 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
   useEffect(() => {
     return () => {
       if (subFlushTimerRef.current) clearTimeout(subFlushTimerRef.current);
+      if (replayEsRef.current) {
+        replayEsRef.current.close();
+        replayEsRef.current = null;
+      }
       imageQueueRef.current.cancel();
       viewRequestRef.current?.abort();
     };
@@ -244,6 +260,28 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
         setSending(event.data.running === true);
         return;
       }
+      if (event.type === "session_updated") {
+        const updatedSid = event.data.session_id as string | undefined;
+        const updatedTitle = event.data.title as string | undefined;
+        const updatedSource = event.data.title_source as string | undefined;
+        if (updatedSid && updatedTitle) {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.session_id === updatedSid
+                ? { ...s, title: updatedTitle, title_source: updatedSource ?? s.title_source }
+                : s,
+            ),
+          );
+          if (activeSessionRef.current?.session_id === updatedSid) {
+            setActiveSession((prev) =>
+              prev && prev.session_id === updatedSid
+                ? { ...prev, title: updatedTitle, title_source: updatedSource ?? prev.title_source }
+                : prev,
+            );
+          }
+        }
+        return;
+      }
       if (event.type === "agent_start" && !event.data.replay) setSending(true);
       if (event.type === "tool_result") {
         const name = event.data.name as string;
@@ -266,6 +304,10 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
         return;
       }
       if (event.type === "agent_end" && event.data.replay) {
+        if (replayEsRef.current) {
+          replayEsRef.current.close();
+          replayEsRef.current = null;
+        }
         setReplaying(false);
         setReplayProgress({ current: 0, total: 0 });
         setTimeout(() => {
@@ -288,7 +330,10 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
           totalCompletion: (event.data.total_completion as number) || undefined,
           totalConsumed: (event.data.total_consumed as number) || undefined,
         };
-        setMessages((prev) => [...prev, { id: `stats-${Date.now()}`, role: "stats", content: "", stats }]);
+        setMessages((prev) => [
+          ...prev.map((m) => (m.role === "thinking" && m.isStreaming ? { ...m, isStreaming: false } : m)),
+          { id: `stats-${Date.now()}`, role: "stats", content: "", stats },
+        ]);
         setTimeout(() => {
           sessionsApi.listSessions(workspaceRef.current).then(setSessions);
         }, 500);
@@ -352,7 +397,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
               return merged;
             });
 
-          }, 800);
+          }, 150);
         }
       }
       if (event.type.startsWith("sub_agent_")) {
@@ -371,7 +416,14 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
     [populateSubAgentContents]  // stable — no more workspace/onEvent deps
   );
 
-  const { connected } = useSSE(activeSession?.session_id || null, handleSSEEvent);
+  const handleSSEReconnect = useCallback(() => {
+    const sid = activeSessionRef.current?.session_id;
+    if (!sid) return;
+    const seq = loadSeqRef.current;
+    void loadSessionMessages(sid, seq);
+  }, [loadSessionMessages]);
+
+  const { connected } = useSSE(activeSession?.session_id || null, handleSSEEvent, handleSSEReconnect);
 
   const selectSession = useCallback(
     async (session: Session, selectedModel: string, models: { id: string }[]) => {
@@ -554,7 +606,11 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       const sid = activeSession.session_id;
       const token = localStorage.getItem("crab_token") || "";
       const url = `/api/sessions/${encodeURIComponent(sid)}/replay?branch=${encodeURIComponent(branchId)}&token=${encodeURIComponent(token)}&speed=1`;
+      if (replayEsRef.current) {
+        replayEsRef.current.close();
+      }
       const es = new EventSource(url);
+      replayEsRef.current = es;
       es.onmessage = (e) => {
         try {
           const event = JSON.parse(e.data) as SSEEvent;
@@ -566,6 +622,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       es.onerror = () => {
         setReplaying(false);
         es.close();
+        if (replayEsRef.current === es) replayEsRef.current = null;
       };
       setReplaying(true);
     },
@@ -605,22 +662,40 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
 
   const handleAbort = useCallback(async () => {
     if (activeSession) {
-      await sessionsApi.abortSession(activeSession.session_id);
-      setSending(false);
+      try {
+        await sessionsApi.abortSession(activeSession.session_id);
+      } catch {
+        // 404 when the run already finished right before clicking Stop
+      } finally {
+        setSending(false);
+      }
     }
   }, [activeSession]);
 
   const handleDeleteSession = useCallback(
     async (sessionId: string) => {
       await sessionsApi.deleteSession(sessionId);
-      setSessions((prev) => prev.filter((s) => s.session_id !== sessionId));
+      const remaining = sessions.filter((s) => s.session_id !== sessionId);
+      setSessions(remaining);
       if (activeSession?.session_id === sessionId) {
-        activeSessionRef.current = null;
-        setActiveSession(null);
-        setMessages([]);
+        if (remaining.length > 0) {
+          const next = remaining[0];
+          const seq = ++loadSeqRef.current;
+          resetViewRequests();
+          activeSessionRef.current = next;
+          setActiveSession(next);
+          setActiveBranch(next.active_branch || "main");
+          onAutoLoadSession?.(next);
+          setMessages([]);
+          void loadSessionMessages(next.session_id, seq);
+        } else {
+          activeSessionRef.current = null;
+          setActiveSession(null);
+          setMessages([]);
+        }
       }
     },
-    [activeSession]
+    [activeSession, sessions, resetViewRequests, onAutoLoadSession, loadSessionMessages]
   );
 
   const getSubAgentContent = useCallback((subId: string) => {
@@ -636,6 +711,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
     setMessages,
     sending,
     setSending,
+    loadingMessages,
     connected,
     activeBranch,
     replaying,

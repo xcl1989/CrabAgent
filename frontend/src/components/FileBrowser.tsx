@@ -223,10 +223,15 @@ function SearchResults({
   selectedPath: string | null;
   onOpenDoc?: (path: string, name: string) => void;
 }) {
-  const OFFICE_EXTS = [".xlsx", ".docx", ".pptx", ".html", ".md"];
-  const isOffice = (name: string) => {
+  const WORKSPACE_EXTS = new Set([
+    ".xlsx", ".docx", ".pptx", ".html", ".md",
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".go", ".rs", ".java",
+    ".c", ".cpp", ".h", ".css", ".scss", ".vue", ".svelte", ".sh", ".bash",
+    ".yaml", ".yml", ".toml", ".sql", ".txt", ".xml",
+  ]);
+  const isWorkspaceFile = (name: string) => {
     const ext = name.split(".").pop()?.toLowerCase();
-    return ext ? OFFICE_EXTS.includes("." + ext) : false;
+    return ext ? WORKSPACE_EXTS.has("." + ext) : false;
   };
 
   if (busy) {
@@ -281,13 +286,13 @@ function SearchResults({
                 {entry.path.includes("/") ? entry.path.substring(0, entry.path.lastIndexOf("/")) : ""}
               </span>
             </span>
-            {!isDir && onOpenDoc && isOffice(entry.name) && (
+            {!isDir && onOpenDoc && isWorkspaceFile(entry.name) && (
               <button
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenDoc(entry.path, entry.name);
                 }}
-                className="opacity-0 group-hover:opacity-100 shrink-0 p-0.5 rounded text-[var(--accent)] hover:bg-[var(--accent-bg)] transition-all mr-1"
+                className="opacity-100 md:opacity-0 md:group-hover:opacity-100 shrink-0 p-0.5 rounded text-[var(--accent)] hover:bg-[var(--accent-bg)] transition-all mr-1"
               >
                 <FileText size={12} />
               </button>

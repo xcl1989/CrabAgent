@@ -73,6 +73,9 @@ class EventType(StrEnum):
     TASK_CREATED = "task_created"
     TASK_UPDATED = "task_updated"
 
+    # Session metadata updates (e.g., auto-generated title)
+    SESSION_UPDATED = "session_updated"
+
 
 @dataclass
 class AgentEvent:

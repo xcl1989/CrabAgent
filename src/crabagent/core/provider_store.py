@@ -90,12 +90,16 @@ class ProviderInfo:
 
 
 CHATGPT_MODELS = [
-    # Current generation (verified on Plus 2026-09 via GET /codex/models)
+    # Current generation (verified on Plus 2026-12 via GET /codex/models)
     # GPT-6 family reports max_context_window = 872_000.
     # Mirror every *visible* slug returned by GET /codex/models here, in its
     # reported priority order: this list is the fallback shown whenever the live
     # call fails (a startup network blip is enough), so a slug missing here is
     # invisible to the user until the live list comes back.
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
     "gpt-6.1-sol",
     "gpt-6-astra",
     "gpt-6.1-terra",

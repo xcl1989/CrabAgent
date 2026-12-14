@@ -8,7 +8,6 @@ import UniformTypeIdentifiers
 /// desktop OfficeCLI HTML preview (upgrade design Phase 2.3 & 2.4).
 struct DesktopTaskView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
     let task: DesktopTask
     let desktopID: UUID?
 
@@ -47,32 +46,30 @@ struct DesktopTaskView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                summarySection
-                if !liveStep.isEmpty || !liveText.isEmpty { liveSection }
-                if hasActions { actionsSection }
-                if let detail, !detail.events.isEmpty { timelineSection(detail.events) }
-                artifactsSection
-                if let sessionID = current.sourceSession, !sessionID.isEmpty {
-                    followUpSection(sessionID: sessionID)
-                }
+        List {
+            summarySection
+            if !liveStep.isEmpty || !liveText.isEmpty { liveSection }
+            if hasActions { actionsSection }
+            if let detail, !detail.events.isEmpty { timelineSection(detail.events) }
+            artifactsSection
+            if let sessionID = current.sourceSession, !sessionID.isEmpty {
+                followUpSection(sessionID: sessionID)
             }
-            .navigationTitle("任务 #\(current.id)")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-            .task { await load() }
-            .task(id: current.sourceSession) { await subscribeLiveIfOpen() }
-            .refreshable { await load() }
-            .sheet(item: Binding(get: { exportURL.map { ShareItem(url: $0) } }, set: { if $0 == nil { exportURL = nil } })) { item in
-                ShareLink(item: item.url)
-            }
-            .sheet(item: Binding(get: { quickLookURL.map { ShareItem(url: $0) } }, set: { if $0 == nil { quickLookURL = nil } })) { item in
-                QuickLookPreview(url: item.url)
-            }
-            .sheet(item: $officePreview) { item in
-                OfficePreviewSheet(title: item.title, html: item.html)
-            }
+        }
+        .navigationTitle("任务 #\(current.id)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .task { await load() }
+        .task(id: current.sourceSession) { await subscribeLiveIfOpen() }
+        .refreshable { await load() }
+        .sheet(item: Binding(get: { exportURL.map { ShareItem(url: $0) } }, set: { if $0 == nil { exportURL = nil } })) { item in
+            ShareLink(item: item.url)
+        }
+        .sheet(item: Binding(get: { quickLookURL.map { ShareItem(url: $0) } }, set: { if $0 == nil { quickLookURL = nil } })) { item in
+            QuickLookPreview(url: item.url)
+        }
+        .sheet(item: $officePreview) { item in
+            OfficePreviewSheet(title: item.title, html: item.html)
         }
     }
 
@@ -251,6 +248,25 @@ struct DesktopTaskView: View {
 
     private func followUpSection(sessionID: String) -> some View {
         Section("继续追问") {
+            NavigationLink {
+                DesktopSessionView(
+                    session: link.sessions.first(where: { $0.sessionID == sessionID })
+                        ?? DesktopSessionSummary(
+                            sessionID: sessionID,
+                            title: current.title,
+                            workspace: current.workspace,
+                            model: nil,
+                            provider: nil,
+                            agent: current.ownerName,
+                            updatedAt: current.updatedAt
+                        ),
+                    desktopID: desktopID
+                )
+            } label: {
+                Label("进入完整会话（可切换模型 / Agent）", systemImage: "bubble.left.and.bubble.right")
+                    .foregroundStyle(.teal)
+            }
+
             HStack(spacing: 8) {
                 TextField("补充要求或追问桌面 Agent…", text: $followUpDraft, axis: .vertical).lineLimit(1...4)
                 Button {

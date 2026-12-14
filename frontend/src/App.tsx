@@ -10,7 +10,6 @@ import CalendarPage from "./pages/CalendarPage";
 import CollaborationPage from "./pages/CollaborationPage";
 import { NavBar } from "./components/NavBar";
 import { cn } from "./lib/cn";
-import { connectGlobalSSE } from "./api/monitor";
 import { WorkStatusProvider } from "./hooks/useWorkStatus";
 import { toast } from "./components/ui/Toast";
 import { FtsStatusBar } from "./components/FtsStatusBar";
@@ -23,7 +22,7 @@ export type PageId = "chat" | "browser" | "agents" | "memory" | "usage" | "calen
 const pageIds: readonly PageId[] = ["chat", "browser", "agents", "memory", "usage", "calendar", "collaboration", "settings"];
 
 function pageFromHash(): PageId | null {
-  const page = window.location.hash.replace(/^#\/?/, "");
+  const page = window.location.hash.replace(/^#\/?/, "").split("/")[0];
   return pageIds.includes(page as PageId) ? page as PageId : null;
 }
 
@@ -34,12 +33,16 @@ interface FtsRebuild {
 }
 
 function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
-  const [page, setPage] = useState<PageId>(() => pageFromHash() ?? "chat");
+  const [page, setPage] = useState<PageId>(() => {
+    const initial = pageFromHash();
+    return initial === "browser" ? "chat" : (initial ?? "chat");
+  });
+  const [browserTabActive, setBrowserTabActive] = useState(() => pageFromHash() === "browser");
   const [agentToOpen, setAgentToOpen] = useState<string>();
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [collaborationEnabled, setCollaborationEnabled] = useState(false);
   const [activeBranch, setActiveBranch] = useState<string | undefined>();
-  const [enterBrowser, setEnterBrowser] = useState(0);
+  const [enterBrowser, setEnterBrowser] = useState(() => (pageFromHash() === "browser" ? 1 : 0));
   const [ftsStatus, setFtsStatus] = useState<FtsRebuild | null>(null);
 
   // Lightweight health poll — only for FTS progress, never blocks the UI.
@@ -107,20 +110,37 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
 
   const handleNavigate = useCallback((target: PageId) => {
     setAgentToOpen(undefined);
+    const nextHash = target === "chat" ? "#/chat" : `#/${target}`;
+    if (window.location.hash !== nextHash) {
+      window.location.hash = nextHash;
+    }
     if (target === "browser") {
       setPage("chat");
+      setBrowserTabActive(true);
       setEnterBrowser((n) => n + 1);
     } else {
+      setBrowserTabActive(false);
       setPage(target);
     }
   }, []);
   useEffect(() => {
-    return window.electronAPI?.onOpenSession?.(() => setPage("chat"));
+    return window.electronAPI?.onOpenSession?.(() => {
+      setBrowserTabActive(false);
+      setPage("chat");
+    });
   }, []);
   useEffect(() => {
     const handleHashChange = () => {
       const targetPage = pageFromHash();
-      if (targetPage) setPage(targetPage);
+      if (!targetPage) return;
+      if (targetPage === "browser") {
+        setPage("chat");
+        setBrowserTabActive(true);
+        setEnterBrowser((n) => n + 1);
+      } else {
+        setBrowserTabActive(false);
+        setPage(targetPage);
+      }
     };
     window.addEventListener("hashchange", handleHashChange);
     return () => window.removeEventListener("hashchange", handleHashChange);
@@ -166,22 +186,24 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
     return () => { active = false; clearInterval(timer); };
   }, [activeSessionId, activeBranch, collaborationEnabled]);
 
-  // Connect to global SSE for system notifications
+  // Subscribe to system notifications via the single shared global SSE stream
+  // (managed by WorkStatusProvider) so we do not open two global SSE connections.
   useEffect(() => {
-    const es = connectGlobalSSE((event) => {
-      if (event.type === "notification") {
-        const d = event.data as Record<string, string>;
-        const text = d.text || "";
-        toast.info(text);
+    const handler = (e: Event) => {
+      const event = (e as CustomEvent<{ type: string; data?: Record<string, string> }>).detail;
+      if (event?.type === "notification") {
+        const text = event.data?.text || "";
+        if (text) toast.info(text);
       }
-    });
-    return () => es?.close();
+    };
+    window.addEventListener("crab:global-sse", handler);
+    return () => window.removeEventListener("crab:global-sse", handler);
   }, []);
 
   return (
     <WorkStatusProvider>
     <div className="flex flex-col h-dvh overflow-hidden">
-      <NavBar currentPage={page} onNavigate={handleNavigate} onLogout={onLogout} sessionId={activeSessionId} />
+      <NavBar currentPage={browserTabActive ? "browser" : page} onNavigate={handleNavigate} onLogout={onLogout} sessionId={activeSessionId} />
       {page === "chat" && activeSessionId && <BackgroundTasks key={`${activeSessionId}:${activeBranch}`} sessionId={activeSessionId} activeBranch={activeBranch} />}
       <div className="flex-1 relative overflow-hidden">
         <div className={cn("absolute inset-0", page !== "chat" && "hidden")}>
@@ -237,8 +259,15 @@ function MainApp() {
 }
 
 export default function App() {
+  const [isMobileRoute, setIsMobileRoute] = useState(() => window.location.hash.startsWith("#/m"));
+  useEffect(() => {
+    const onHash = () => setIsMobileRoute(window.location.hash.startsWith("#/m"));
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
   // 移动控制台路由：#/m* 由 MobileConsole 独立接管（PWA standalone 入口）
-  if (window.location.hash.startsWith("#/m")) {
+  if (isMobileRoute) {
     // 延迟 import 会引入异步闪烁，/m 组件很轻，直接同步引入（见文件头部 import）
     return <MobileConsole />;
   }

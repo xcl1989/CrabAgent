@@ -126,8 +126,23 @@ export function useSettingsData() {
   const [settings, setSettings] = useState<SettingsValues | null>(() => _settingsCache);
   const [providerModels, setProviderModels] = useState<ProviderModels[]>(() => _providersCache ?? []);
   const [settingsLoading, setSettingsLoading] = useState<boolean>(() => !_settingsCache);
+  const [settingsError, setSettingsError] = useState<boolean>(false);
   const [providersLoading, setProvidersLoading] = useState<boolean>(() => !_providersCache);
   const [providersError, setProvidersError] = useState(false);
+
+  const loadSettings = useCallback(() => {
+    setSettingsLoading(true);
+    setSettingsError(false);
+    return getOrStartSettingsFetch()
+      .then((s) => {
+        setSettings(s);
+        setSettingsLoading(false);
+      })
+      .catch(() => {
+        setSettingsError(true);
+        setSettingsLoading(false);
+      });
+  }, []);
 
   // Load settings (fast).
   useEffect(() => {
@@ -138,6 +153,7 @@ export function useSettingsData() {
       return;
     }
     setSettingsLoading(true);
+    setSettingsError(false);
     getOrStartSettingsFetch()
       .then((s) => {
         if (mounted) {
@@ -146,7 +162,10 @@ export function useSettingsData() {
         }
       })
       .catch(() => {
-        if (mounted) setSettingsLoading(false);
+        if (mounted) {
+          setSettingsError(true);
+          setSettingsLoading(false);
+        }
       });
     return () => {
       mounted = false;
@@ -216,6 +235,8 @@ export function useSettingsData() {
     settings,
     providerModels,
     settingsLoading,
+    settingsError,
+    retrySettings: loadSettings,
     providersLoading,
     providersError,
     updateSettings,

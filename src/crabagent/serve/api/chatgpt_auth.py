@@ -178,7 +178,9 @@ async def _fetch_codex_models() -> None:
                     if isinstance(max_ctx, int) and max_ctx > 0:
                         context[slug] = max_ctx
     except Exception as e:
-        logger.debug("Failed to fetch Codex model list, using fallback: %s", e)
+        # warning (not debug): this decides whether the picker shows the real
+        # model list or a stale static fallback, so the cause must be visible.
+        logger.warning("Failed to fetch live Codex model list, using static fallback: %s", e)
 
     used_fallback = False
     if not slugs:

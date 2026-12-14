@@ -323,15 +323,54 @@ class SchedulerService:
         context.event_bus.subscribe(run_recorder.on_event)
 
         agent_error = None
+        cancelled = False
         try:
             logger.info("[ST] calling run_agent, prompt=%.100s", task.prompt[:100])
             await run_agent(context, task.prompt)
             logger.info("[ST] run_agent finished, iterations=%d", context.iteration)
+        except asyncio.CancelledError:
+            # ``_execute`` wraps this coroutine in ``wait_for(timeout=600)``.
+            # Mark the run cancelled so RunRecorder finalises its agent_runs
+            # row instead of leaving a zombie ``running`` record behind.
+            cancelled = True
+            logger.warning("[ST] Task #%s run cancelled (timeout or shutdown)", task.id)
         except Exception as e:
             logger.error("[ST] run_agent error: %s", e)
             agent_error = e
         finally:
+            # The chat entrypoint (prompt.py) emits AGENT_END after run_agent;
+            # the scheduler path never did, so every scheduled run stayed
+            # ``running`` in agent_runs until the next restart flagged it as
+            # ``interrupted`` — surfacing as phantom "正在处理" items in the
+            # attention summary. Emit the terminal event here so listeners
+            # (RunRecorder, TaskLifecycleListener) can finalise the run.
+            try:
+                from crabagent.core.event import AgentEvent, EventType
+
+                if agent_error is not None and not isinstance(agent_error, asyncio.CancelledError):
+                    await context.event_bus.emit(
+                        AgentEvent(type=EventType.AGENT_ERROR, data={"error": str(agent_error)[:500]})
+                    )
+                else:
+                    await context.event_bus.emit(
+                        AgentEvent(
+                            type=EventType.AGENT_END,
+                            data={
+                                "tokens": context.accumulated_prompt + context.accumulated_completion,
+                                "iterations": context.iteration,
+                                "cancelled": cancelled,
+                            },
+                        )
+                    )
+            except Exception:
+                logger.exception("[ST] failed to emit terminal agent event")
             await usage.flush()
+
+        # Cancellation (600s timeout / shutdown) must still propagate to the
+        # caller after the terminal event has been emitted, otherwise the
+        # outer ``wait_for`` would treat the run as a normal return.
+        if cancelled:
+            raise asyncio.CancelledError
 
         await self._commit_task_status(task.id, ctx_conv_id, agent_error)
 

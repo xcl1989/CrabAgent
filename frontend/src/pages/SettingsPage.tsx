@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { useState, useEffect } from "react";
-import { Save, FlaskConical, Search, Check, Smartphone, SlidersHorizontal, Globe, Wifi, Cat, ShieldCheck, MonitorSmartphone, Bell, TabletSmartphone } from "lucide-react";
-import { Input, Button } from "../components/ui";
+import { Save, FlaskConical, Search, Check, Smartphone, SlidersHorizontal, Palette, Globe, Wifi, Cat, ShieldCheck, MonitorSmartphone, Bell, TabletSmartphone } from "lucide-react";
+import { Input, Button, ErrorState } from "../components/ui";
 import { toast } from "../components/ui/Toast";
 import { cn } from "../lib/cn";
 import * as settingsApi from "../api/settings";
@@ -17,15 +17,30 @@ import { useSettingsData } from "../hooks/useSettingsData";
 
 type SettingsTab = "appearance" | "general" | "search" | "privacy" | "network" | "wechat" | "push" | "mobilelink" | "pets" | "macos";
 
+const SETTINGS_TABS: readonly SettingsTab[] = ["appearance", "general", "search", "privacy", "network", "pets", "wechat", "push", "mobilelink", "macos"];
+
+function settingsTabFromHash(): SettingsTab {
+  const parts = window.location.hash.replace(/^#\/?/, "").split("/");
+  if (parts[0] === "settings" && parts[1] && SETTINGS_TABS.includes(parts[1] as SettingsTab)) {
+    return parts[1] as SettingsTab;
+  }
+  return "general";
+}
+
 export default function SettingsPage() {
   const { t } = useTranslation();
-  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [activeTab, setActiveTabState] = useState<SettingsTab>(settingsTabFromHash);
+  const setActiveTab = (tab: SettingsTab) => {
+    setActiveTabState(tab);
+    const nextHash = `#/settings/${tab}`;
+    if (window.location.hash !== nextHash) window.location.hash = nextHash;
+  };
 
   // Cached store — survives tab switches (no reload flash on re-mount).
   // settings (fast) and providerModels (slow) load independently so the
   // SearXNG / proxy fields render immediately; only the ModelSelector
   // dropdowns wait for providers.
-  const { settings, providerModels, settingsLoading, providersLoading, updateSettings } = useSettingsData();
+  const { settings, providerModels, settingsLoading, settingsError, retrySettings, providersLoading, updateSettings } = useSettingsData();
 
   // Local edit state — seeded from cache, updated as the user types.
   const [defaultModel, setDefaultModel] = useState("");
@@ -162,6 +177,21 @@ export default function SettingsPage() {
     }
   };
 
+  if (settingsError && !settings) {
+    return (
+      <div className="flex items-center justify-center h-full p-6">
+        <ErrorState
+          title={t("common.loadFailed", "Failed to load settings")}
+          action={
+            <Button variant="brand" size="sm" onClick={() => void retrySettings()}>
+              {t("common.retry", "Retry")}
+            </Button>
+          }
+        />
+      </div>
+    );
+  }
+
   // Only block on the fast settings track. Providers (model lists) load in
   // the background; the ModelSelector shows an inline placeholder until then.
   if (settingsLoading || !seeded || !settings) {
@@ -175,7 +205,7 @@ export default function SettingsPage() {
   }
 
   const tabs: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
-    { id: "appearance", label: "外观", icon: <SlidersHorizontal size={14} /> },
+    { id: "appearance", label: "外观", icon: <Palette size={14} /> },
     { id: "general", label: t("settingsPage.sectionGeneral"), icon: <SlidersHorizontal size={14} /> },
     { id: "search", label: t("settingsPage.sectionSearch"), icon: <Search size={14} /> },
     { id: "privacy", label: "隐私", icon: <ShieldCheck size={14} /> },

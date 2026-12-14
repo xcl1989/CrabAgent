@@ -77,6 +77,9 @@ class LinkConfig(BaseModel):
     """Additional addresses (LAN when Tailscale is primary). `server_url` stays
     first so older clients keep working."""
     extra_urls: list[str] = []
+    """Optional explicit whitelist of workspaces the phone may see and hand off to.
+    When empty, falls back to ``default_workspace`` + recent conversation workspaces."""
+    allowed_workspaces: list[str] = []
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +148,70 @@ async def get_link_config(user: User = Depends(get_current_user), db: AsyncSessi
     return await load_link_config(db)
 
 
+def _normalize_workspace_path(raw: str, *, require_exists: bool = False) -> str:
+    from pathlib import Path
+
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    p = Path(cleaned).expanduser()
+    if require_exists and not p.is_dir():
+        raise HTTPException(status_code=400, detail=f"工作区目录不存在：{cleaned}")
+    return str(p.resolve()) if p.is_dir() else cleaned
+
+
+async def resolve_mobile_workspaces(db: AsyncSession, user_id: int) -> tuple[str, list[str]]:
+    """Return ``(default_workspace, workspaces)`` exposed to and allowed for mobile.
+
+    - If ``cfg.allowed_workspaces`` is configured (non-empty), mobile strictly sees
+      those configured directories (with ``default_workspace`` placed first if set),
+      instead of pulling historical conversation directories.
+    - If ``cfg.allowed_workspaces`` is empty, falls back to ``default_workspace``
+      plus up to 30 recent non-empty conversation workspaces.
+    """
+    from pathlib import Path
+
+    from crabagent.core.database import Conversation
+
+    cfg = await load_link_config(db)
+    seen: set[str] = set()
+    workspaces: list[str] = []
+
+    def _add(raw: str | None) -> None:
+        if not raw:
+            return
+        p = Path(raw).expanduser()
+        if not p.is_dir():
+            return
+        resolved = str(p.resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            workspaces.append(resolved)
+
+    _add(cfg.default_workspace)
+    if cfg.allowed_workspaces:
+        for ws in cfg.allowed_workspaces:
+            _add(ws)
+    else:
+        rows = (
+            await db.execute(
+                select(Conversation.workspace)
+                .where(Conversation.user_id == user_id, Conversation.workspace != "")
+                .order_by(Conversation.updated_at.desc())
+                .limit(30)
+            )
+        ).scalars().all()
+        for ws in rows:
+            _add(ws)
+
+    default_ws = cfg.default_workspace
+    if default_ws:
+        dp = Path(default_ws).expanduser()
+        if dp.is_dir():
+            default_ws = str(dp.resolve())
+    return default_ws, workspaces
+
+
 @router.put("/config", response_model=LinkConfig)
 async def update_link_config(
     req: LinkConfig, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
@@ -152,6 +219,14 @@ async def update_link_config(
     req.server_url = _normalize_server_url(req.server_url)
     req.extra_urls = [_normalize_server_url(u) for u in req.extra_urls if u]
     req.default_workspace = req.default_workspace.strip()
+    normalized_allowed: list[str] = []
+    for raw_ws in req.allowed_workspaces:
+        if not (raw_ws or "").strip():
+            continue
+        resolved = _normalize_workspace_path(raw_ws, require_exists=True)
+        if resolved and resolved not in normalized_allowed:
+            normalized_allowed.append(resolved)
+    req.allowed_workspaces = normalized_allowed
     await save_link_config(db, req)
     return req
 

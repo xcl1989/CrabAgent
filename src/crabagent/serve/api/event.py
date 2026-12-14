@@ -275,6 +275,9 @@ async def global_event_stream(
                     break
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=30.0)
+                    gqueues = getattr(request.app.state, "global_event_queues", {})
+                    if queue_id in gqueues:
+                        gqueues[queue_id] = (queue, time.time())
                     yield event.to_sse()
                 except TimeoutError:
                     # Refresh liveness timestamp: forwarders GC global entries

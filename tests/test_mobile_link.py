@@ -346,6 +346,53 @@ async def test_handoff_workspace_whitelist_blocks_arbitrary_directories(db, tmp_
 
 
 @pytest.mark.asyncio
+async def test_manual_allowed_workspaces_overrides_recent_conversations(db, tmp_path):
+    from crabagent.core.database import Conversation
+    from crabagent.serve.api import mobile_proxy
+
+    user = await _user(db)
+    ws_default = tmp_path / "default_ws"
+    ws_manual = tmp_path / "manual_only"
+    ws_history = tmp_path / "old_history"
+    ws_missing = tmp_path / "does_not_exist"
+    for p in (ws_default, ws_manual, ws_history):
+        p.mkdir()
+
+    db.add(Conversation(session_id="s-hist", user_id=user.id, title="old", workspace=str(ws_history)))
+    await db.commit()
+
+    # Non-existent workspace is rejected when saving config.
+    with pytest.raises(HTTPException) as bad_exc:
+        await pairing.update_link_config(
+            pairing.LinkConfig(default_workspace=str(ws_default), allowed_workspaces=[str(ws_missing)]),
+            user=user,
+            db=db,
+        )
+    assert bad_exc.value.status_code == 400
+
+    # Save an explicit allowed list containing default + a brand-new folder never used in chat.
+    saved = await pairing.update_link_config(
+        pairing.LinkConfig(
+            default_workspace=str(ws_default),
+            allowed_workspaces=[str(ws_manual), str(ws_manual)],
+        ),
+        user=user,
+        db=db,
+    )
+    assert saved.allowed_workspaces == [str(ws_manual.resolve())]
+
+    caps = await mobile_proxy.get_mobile_capabilities(user=user, db=db)
+    assert caps.recent_workspaces == [str(ws_default.resolve()), str(ws_manual.resolve())]
+    assert str(ws_history.resolve()) not in caps.recent_workspaces
+
+    # Handoff accepts the manually allowed workspace and blocks the unlisted historical one.
+    assert await handoff._resolve_workspace(db, user, requested=str(ws_manual)) == str(ws_manual.resolve())
+    with pytest.raises(HTTPException) as blocked_exc:
+        await handoff._resolve_workspace(db, user, requested=str(ws_history))
+    assert blocked_exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_sse_device_revocation_check_blocks_revoked_device(db):
     from crabagent.serve.api import event as event_api
 
@@ -392,6 +439,69 @@ async def test_mobile_capabilities_lists_workspaces_agents_and_features(db, tmp_
     names = [a.name for a in caps.agents]
     assert "main" in names and "coder" in names and "disabled_one" not in names
     assert caps.features.searxng is True
+
+
+@pytest.mark.asyncio
+async def test_mobile_capabilities_reports_acp_readiness_accurately(db, tmp_path):
+    import json
+    import stat
+
+    from crabagent.core.acp.setup import launch_identity
+    from crabagent.core.database import AgentProfile
+    from crabagent.serve.api import mobile_proxy
+
+    fake_bin = tmp_path / "fake-acp"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+    cfg = {"command": str(fake_bin), "args": ["--acp"]}
+    launch = launch_identity("antigravity", cfg)
+    assert launch is not None
+    _, identity = launch
+
+    user = await _user(db)
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    await pairing.save_link_config(db, pairing.LinkConfig(default_workspace=str(ws)))
+    db.add(
+        AgentProfile(
+            user_id=user.id,
+            name="antigravity",
+            display_name="Antigravity",
+            role="ext",
+            goal="code",
+            enabled=True,
+            icon="🛰️",
+            runtime="acp",
+            runtime_config=json.dumps(cfg),
+            acp_check=f"ready:{identity}",
+        )
+    )
+    db.add(
+        AgentProfile(
+            user_id=user.id,
+            name="unchecked_acp",
+            display_name="Unchecked",
+            role="ext",
+            goal="code",
+            enabled=True,
+            runtime="acp",
+            runtime_config=json.dumps(cfg),
+            acp_check="",
+        )
+    )
+    await db.commit()
+
+    caps = await mobile_proxy.get_mobile_capabilities(user=user, db=db)
+    by_name = {a.name: a for a in caps.agents}
+    assert by_name["antigravity"].availability == "ready"
+    assert by_name["unchecked_acp"].availability == "unchecked"
+
+    # Handoff also accepts the ready ACP agent and rejects the unchecked one.
+    assert await handoff._resolve_agent(db, user, requested="antigravity") == "antigravity"
+    with pytest.raises(HTTPException) as exc:
+        await handoff._resolve_agent(db, user, requested="unchecked_acp")
+    assert exc.value.status_code == 400
 
 
 @pytest.mark.asyncio

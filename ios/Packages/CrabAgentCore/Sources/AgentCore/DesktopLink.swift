@@ -92,7 +92,7 @@ public enum Reachability: Equatable, Sendable {
 
 // MARK: - Wire models (only the fields the phone shows or sends)
 
-public struct DesktopTask: Codable, Equatable, Sendable, Identifiable {
+public struct DesktopTask: Codable, Equatable, Hashable, Sendable, Identifiable {
     public let id: Int
     public let title: String
     public let status: String
@@ -148,24 +148,58 @@ public struct DesktopArtifact: Codable, Equatable, Sendable, Identifiable {
     public var isAvailable: Bool { status == "available" }
 }
 
+public struct DesktopRequestDetail: Equatable, Sendable {
+    public struct Field: Equatable, Sendable, Identifiable {
+        public var id: String { label + ":" + value }
+        public let label: String
+        public let value: String
+        public let isMonospaced: Bool
+        public init(label: String, value: String, isMonospaced: Bool = false) {
+            self.label = label
+            self.value = value
+            self.isMonospaced = isMonospaced
+        }
+    }
+
+    /// Human-friendly headline replacing raw tool names like `antigravity_delegate`.
+    public let actionHeadline: String
+    /// Short operation badge such as "执行命令", "编辑文件", or tool name.
+    public let actionBadge: String?
+    /// Primary code / command / summary block to display prominently.
+    public let codePreview: String?
+    /// Target file path when present.
+    public let targetPath: String?
+    /// Additional structured parameters for inspection.
+    public let fields: [Field]
+}
+
 public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
     public let id: Int
     public let requestKey: String
     public let taskID: Int?
+    public let sessionID: String?
     public let requestType: String
+    public let operation: String?
     public let title: String
     public let question: String?
     public let options: [DesktopChoice]?
     public let riskLevel: String
     public let description: String?
+    public let argsSummary: String?
+    public let argsFields: [String: String]
+    public let originDisplayName: String?
+    public let expiresAt: String?
     public let createdAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, question, options, description
+        case id, title, question, options, description, operation
         case requestKey = "request_key"
         case taskID = "task_id"
+        case sessionID = "session_id"
         case requestType = "request_type"
         case riskLevel = "risk_level"
+        case displayPayload = "display_payload"
+        case expiresAt = "expires_at"
         case createdAt = "created_at"
     }
 
@@ -175,7 +209,60 @@ public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
         public init(id: String, label: String) { self.id = id; self.label = label }
     }
 
+    private struct RawDisplayPayload: Decodable {
+        let argsSummary: String?
+        let argsDetail: String?
+        let args: [String: AnyStringValue]?
+        let origin: RawOrigin?
+
+        enum CodingKeys: String, CodingKey {
+            case args, origin
+            case argsSummary = "args_summary"
+            case argsDetail = "args_detail"
+        }
+    }
+
+    private struct RawOrigin: Decodable {
+        let agentName: String?
+        let displayName: String?
+
+        enum CodingKeys: String, CodingKey {
+            case agentName = "agent_name"
+            case displayName = "display_name"
+        }
+    }
+
+    /// Decodes heterogeneous JSON values (string / number / bool / nested JSON) into strings.
+    private struct AnyStringValue: Decodable {
+        let stringValue: String
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            if let s = try? c.decode(String.self) { stringValue = s; return }
+            if let b = try? c.decode(Bool.self) { stringValue = b ? "true" : "false"; return }
+            if let i = try? c.decode(Int.self) { stringValue = String(i); return }
+            if let d = try? c.decode(Double.self) { stringValue = String(d); return }
+            if let arr = try? c.decode([AnyStringValue].self) {
+                stringValue = arr.map(\.stringValue).joined(separator: ", ")
+                return
+            }
+            if let dict = try? c.decode([String: AnyStringValue].self) {
+                let pairs = dict.sorted(by: { $0.key < $1.key }).map { "\($0.key): \($0.value.stringValue)" }
+                stringValue = pairs.joined(separator: "\n")
+                return
+            }
+            stringValue = ""
+        }
+    }
+
     public var isHighRisk: Bool { riskLevel == "high" || riskLevel == "critical" }
+    public var riskLabel: String {
+        switch riskLevel {
+        case "critical": return "极高风险"
+        case "high": return "高风险"
+        case "medium": return "中风险"
+        default: return "低风险"
+        }
+    }
     public var kindLabel: String {
         switch requestType {
         case "approval": return "需要批准"
@@ -186,18 +273,155 @@ public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
         default: return "需要处理"
         }
     }
+
+    public var toolName: String? {
+        guard let op = operation, !op.isEmpty else { return nil }
+        if op.hasPrefix("tool:") { return String(op.dropFirst(5)) }
+        return op
+    }
+
+    public var expiresDate: Date? {
+        guard let raw = expiresAt, !raw.isEmpty else { return nil }
+        return Self.parseServerDate(raw)
+    }
+
+    /// Structured, human-readable breakdown of the approval payload (works with
+    /// both new servers returning `display_payload.args` and older servers that
+    /// only send a JSON string inside `display_payload.args_summary`).
+    public var parsedDetail: DesktopRequestDetail {
+        var merged = argsFields
+        if merged.isEmpty, let raw = argsSummary,
+           let data = raw.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in obj {
+                if let s = v as? String {
+                    merged[k] = s
+                } else if let n = v as? NSNumber {
+                    merged[k] = n.stringValue
+                } else if let nested = try? JSONSerialization.data(withJSONObject: v),
+                          let str = String(data: nested, encoding: .utf8) {
+                    merged[k] = str
+                }
+            }
+        }
+
+        let tool = toolName ?? ""
+        let kind = (merged["kind"] ?? "").lowercased()
+        let path = merged["path"] ?? merged["file_path"] ?? merged["TargetFile"] ?? merged["AbsolutePath"]
+        let command = merged["command"] ?? merged["CommandLine"] ?? merged["cmd"]
+        let summary = merged["summary"]
+
+        var actionBadge: String? = tool.isEmpty ? nil : tool
+        var headline = title
+
+        if tool == "antigravity_delegate" || title.contains("antigravity_delegate") {
+            let kindText: String
+            switch kind {
+            case "execute": kindText = "执行终端命令"
+            case "edit": kindText = "编辑文件"
+            case "delete": kindText = "删除文件"
+            case "write": kindText = "写入文件"
+            default: kindText = kind.isEmpty ? "外部 Agent 操作" : "执行 \(kind)"
+            }
+            actionBadge = "Antigravity · \(kindText)"
+            headline = kindText
+        } else if tool == "bash" || tool == "shell" || tool == "run_command" {
+            actionBadge = "终端命令"
+            headline = "执行终端命令"
+        } else if ["write", "write_file", "edit", "edit_file"].contains(tool) {
+            actionBadge = "文件修改"
+            headline = tool.contains("write") ? "写入文件" : "编辑文件"
+        } else if tool.hasPrefix("macos_") || tool.hasPrefix("computer_") {
+            actionBadge = "桌面控制 · \(tool)"
+        }
+
+        // Choose the most informative primary preview.
+        let primaryPreview: String?
+        if let command, !command.isEmpty {
+            primaryPreview = command
+        } else if let summary, !summary.isEmpty {
+            primaryPreview = summary
+        } else if let description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            primaryPreview = description
+        } else if let argsSummary, !argsSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  argsSummary != "{}" {
+            primaryPreview = argsSummary
+        } else {
+            primaryPreview = nil
+        }
+
+        let skipKeys: Set<String> = [
+            "kind", "summary", "command", "CommandLine", "cmd",
+            "path", "file_path", "TargetFile", "AbsolutePath", "tool_call_id"
+        ]
+        var fields: [DesktopRequestDetail.Field] = []
+        if let summary, !summary.isEmpty, primaryPreview != summary {
+            fields.append(.init(label: "摘要", value: summary, isMonospaced: false))
+        }
+        for key in merged.keys.sorted() where !skipKeys.contains(key) {
+            let val = merged[key] ?? ""
+            guard !val.isEmpty else { continue }
+            fields.append(.init(label: key, value: val, isMonospaced: val.contains("/") || val.contains("{")))
+        }
+
+        return DesktopRequestDetail(
+            actionHeadline: headline,
+            actionBadge: actionBadge,
+            codePreview: primaryPreview,
+            targetPath: path,
+            fields: fields
+        )
+    }
+
+    private static func parseServerDate(_ raw: String) -> Date? {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso.date(from: raw) { return d }
+        iso.formatOptions = [.withInternetDateTime]
+        if let d = iso.date(from: raw) { return d }
+        // Python's datetime.now().isoformat() emits local wall-clock time without a timezone suffix.
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = .current
+        for fmt in ["yyyy-MM-dd'T'HH:mm:ss.SSSSSS", "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss"] {
+            df.dateFormat = fmt
+            if let d = df.date(from: raw) { return d }
+        }
+        return nil
+    }
+
     /// Choices may arrive as `[{"id","label"}]` or `["A", "B"]`.
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
         requestKey = try c.decode(String.self, forKey: .requestKey)
         taskID = try c.decodeIfPresent(Int.self, forKey: .taskID)
+        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
         requestType = try c.decode(String.self, forKey: .requestType)
+        operation = try c.decodeIfPresent(String.self, forKey: .operation)
         title = try c.decode(String.self, forKey: .title)
         question = try c.decodeIfPresent(String.self, forKey: .question)
         riskLevel = try c.decodeIfPresent(String.self, forKey: .riskLevel) ?? "low"
         description = try c.decodeIfPresent(String.self, forKey: .description)
+        expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+
+        if let payload = try? c.decodeIfPresent(RawDisplayPayload.self, forKey: .displayPayload) {
+            argsSummary = payload.argsDetail ?? payload.argsSummary
+            var map: [String: String] = [:]
+            if let rawArgs = payload.args {
+                for (k, v) in rawArgs where !v.stringValue.isEmpty {
+                    map[k] = v.stringValue
+                }
+            }
+            argsFields = map
+            originDisplayName = payload.origin?.displayName ?? payload.origin?.agentName
+        } else {
+            argsSummary = nil
+            argsFields = [:]
+            originDisplayName = nil
+        }
+
         if c.contains(.options) {
             // Choices arrive as [{"id","label"}] or ["A","B"]; accept both.
             if let objects = try? c.decode([DesktopChoice].self, forKey: .options) {
@@ -210,6 +434,23 @@ public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
         } else {
             options = nil
         }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(requestKey, forKey: .requestKey)
+        try c.encodeIfPresent(taskID, forKey: .taskID)
+        try c.encodeIfPresent(sessionID, forKey: .sessionID)
+        try c.encode(requestType, forKey: .requestType)
+        try c.encodeIfPresent(operation, forKey: .operation)
+        try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(question, forKey: .question)
+        try c.encodeIfPresent(options, forKey: .options)
+        try c.encode(riskLevel, forKey: .riskLevel)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(expiresAt, forKey: .expiresAt)
+        try c.encodeIfPresent(createdAt, forKey: .createdAt)
     }
 }
 
@@ -229,6 +470,22 @@ public struct DesktopAgentCapability: Codable, Equatable, Sendable, Identifiable
 
     public var isReady: Bool {
         enabled && (availability == nil || availability == "ready")
+    }
+
+    public init(
+        name: String,
+        displayName: String,
+        icon: String,
+        runtime: String,
+        enabled: Bool,
+        availability: String? = nil
+    ) {
+        self.name = name
+        self.displayName = displayName
+        self.icon = icon
+        self.runtime = runtime
+        self.enabled = enabled
+        self.availability = availability
     }
 }
 
@@ -336,17 +593,117 @@ public struct DesktopTaskDetail: Codable, Equatable, Sendable {
     public let events: [DesktopTaskEvent]
 }
 
-public struct DesktopSessionSummary: Codable, Equatable, Sendable, Identifiable {
+public struct DesktopSessionSummary: Codable, Equatable, Hashable, Sendable, Identifiable {
     public var id: String { sessionID }
     public let sessionID: String
     public let title: String
     public let workspace: String?
+    public let model: String?
+    public let provider: String?
+    public let agent: String?
     public let updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case title, workspace
+        case title, workspace, model, provider, agent
         case sessionID = "session_id"
         case updatedAt = "updated_at"
+    }
+
+    public init(
+        sessionID: String,
+        title: String,
+        workspace: String? = nil,
+        model: String? = nil,
+        provider: String? = nil,
+        agent: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.sessionID = sessionID
+        self.title = title
+        self.workspace = workspace
+        self.model = model
+        self.provider = provider
+        self.agent = agent
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct DesktopProviderInfo: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let displayName: String
+    public let type: String
+    public let isDefault: Bool
+    public let enabled: Bool
+    public let extraModels: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case name, type, enabled
+        case displayName = "display_name"
+        case isDefault = "is_default"
+        case extraModels = "extra_models"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? name
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
+        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        extraModels = try c.decodeIfPresent([String].self, forKey: .extraModels) ?? []
+    }
+}
+
+public struct DesktopModelEntry: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let ownedBy: String?
+    public let reasoningEfforts: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case ownedBy = "owned_by"
+        case reasoningEfforts = "reasoning_efforts"
+    }
+
+    public init(id: String, ownedBy: String? = nil, reasoningEfforts: [String]? = nil) {
+        self.id = id
+        self.ownedBy = ownedBy
+        self.reasoningEfforts = reasoningEfforts
+    }
+}
+
+public struct DesktopACPModelOption: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+public struct DesktopACPModels: Codable, Equatable, Sendable {
+    public let available: Bool
+    public let models: [DesktopACPModelOption]
+    public let thinkingLevels: [String]
+    public let defaultModel: String
+    public let defaultThinkingLevel: String
+
+    enum CodingKeys: String, CodingKey {
+        case available, models
+        case thinkingLevels = "thinking_levels"
+        case defaultModel = "default_model"
+        case defaultThinkingLevel = "default_thinking_level"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        models = try c.decodeIfPresent([DesktopACPModelOption].self, forKey: .models) ?? []
+        thinkingLevels = try c.decodeIfPresent([String].self, forKey: .thinkingLevels) ?? []
+        defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
+        defaultThinkingLevel = try c.decodeIfPresent(String.self, forKey: .defaultThinkingLevel) ?? ""
     }
 }
 
@@ -691,7 +1048,8 @@ public final class DesktopLink {
     /// start a new one.
     public func handOff(
         message: String, title: String = "", attachments: [HandoffAttachment] = [],
-        sessionID: String = "", workspace: String = "", agentName: String = "", model: String = ""
+        sessionID: String = "", workspace: String = "", agentName: String = "",
+        model: String = "", provider: String = "", reasoningEffort: String = ""
     ) async throws -> HandoffResult {
         guard let cfg = config else { throw DesktopLinkError.notPaired }
         let request: URLRequest
@@ -701,12 +1059,15 @@ public final class DesktopLink {
             if !workspace.isEmpty { object["workspace"] = workspace }
             if !agentName.isEmpty { object["agent_name"] = agentName }
             if !model.isEmpty { object["model"] = model }
+            if !provider.isEmpty { object["provider"] = provider }
+            if !reasoningEffort.isEmpty { object["reasoning_effort"] = reasoningEffort }
             let body = try JSONSerialization.data(withJSONObject: object)
             request = try makeRequest(path: "/api/handoff", method: "POST", body: body, base: cfg.serverURL)
         } else {
             let (req, boundary) = try makeUploadRequest(
                 path: "/api/handoff", message: message, title: title, files: attachments, base: cfg.serverURL,
-                sessionID: sessionID, workspace: workspace, agentName: agentName, model: model
+                sessionID: sessionID, workspace: workspace, agentName: agentName,
+                model: model, provider: provider, reasoningEffort: reasoningEffort
             )
             _ = boundary
             request = req
@@ -754,15 +1115,70 @@ public final class DesktopLink {
         return try decode(RetryResp.self, from: data).task
     }
 
-    public func sendPrompt(sessionID: String, message: String, agentName: String? = nil) async throws {
+    public func sendPrompt(
+        sessionID: String,
+        message: String,
+        agentName: String? = nil,
+        model: String? = nil,
+        provider: String? = nil,
+        reasoningEffort: String? = nil
+    ) async throws {
         guard let cfg = config else { throw DesktopLinkError.notPaired }
         var payload: [String: Any] = ["message": message, "work_mode": true]
-        if let agentName, !agentName.isEmpty, agentName != "main" { payload["agent"] = agentName }
+        if let agentName, !agentName.isEmpty {
+            // Backend uses "default" for the main assistant; sending "default"
+            // explicitly lets the user switch back from a sub-agent or ACP agent.
+            payload["agent"] = (agentName == "main") ? "default" : agentName
+        }
+        if let model, !model.isEmpty {
+            payload["model"] = model
+        }
+        if let provider, !provider.isEmpty {
+            payload["provider"] = provider
+        }
+        if let reasoningEffort, !reasoningEffort.isEmpty {
+            payload["reasoning_effort"] = reasoningEffort
+        }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let (data, status) = try await transport.send(try makeRequest(
             path: "/api/sessions/\(sessionID)/prompt", method: "POST", body: body, base: cfg.serverURL
         ))
         guard (200...299).contains(status) else { throw mapFailure(status, data) }
+    }
+
+    public func fetchPendingRequests(sessionID: String? = nil) async throws -> [DesktopRequest] {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        var path = "/api/task-requests?status=pending"
+        if let sessionID, !sessionID.isEmpty {
+            path += "&session_id=" + percentEncode(sessionID)
+        }
+        let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL))
+        guard status == 200 else { throw mapFailure(status, data) }
+        struct Wrapper: Codable { let requests: [DesktopRequest] }
+        return try decode(Wrapper.self, from: data).requests
+    }
+
+    public func listProviders() async throws -> [DesktopProviderInfo] {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(try makeRequest(path: "/api/providers", method: "GET", body: nil, base: cfg.serverURL))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode([DesktopProviderInfo].self, from: data)
+    }
+
+    public func listProviderModels(providerName: String) async throws -> [DesktopModelEntry] {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let path = "/api/providers/\(percentEncode(providerName))/models"
+        let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: 15))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode([DesktopModelEntry].self, from: data)
+    }
+
+    public func fetchACPModels(agent: String) async throws -> DesktopACPModels {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let path = "/api/agents/acp/models?agent=" + percentEncode(agent)
+        let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: 25))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(DesktopACPModels.self, from: data)
     }
 
     public func officePreviewHTML(path: String) async throws -> String {
@@ -959,7 +1375,8 @@ public final class DesktopLink {
 
     private func makeUploadRequest(
         path: String, message: String, title: String, files: [HandoffAttachment], base: URL,
-        sessionID: String = "", workspace: String = "", agentName: String = "", model: String = ""
+        sessionID: String = "", workspace: String = "", agentName: String = "",
+        model: String = "", provider: String = "", reasoningEffort: String = ""
     ) throws -> (URLRequest, String) {
         let boundary = "crab-" + UUID().uuidString
         var request = try makeRequest(path: path, method: "POST", body: nil, base: base)
@@ -985,6 +1402,14 @@ public final class DesktopLink {
         if !model.isEmpty {
             append("--\(boundary)\r\n")
             append("Content-Disposition: form-data; name=\"model\"\r\n\r\n\(model)\r\n")
+        }
+        if !provider.isEmpty {
+            append("--\(boundary)\r\n")
+            append("Content-Disposition: form-data; name=\"provider\"\r\n\r\n\(provider)\r\n")
+        }
+        if !reasoningEffort.isEmpty {
+            append("--\(boundary)\r\n")
+            append("Content-Disposition: form-data; name=\"reasoning_effort\"\r\n\r\n\(reasoningEffort)\r\n")
         }
         for file in files {
             append("--\(boundary)\r\n")

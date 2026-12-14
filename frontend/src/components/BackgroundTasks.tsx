@@ -209,7 +209,7 @@ export function BackgroundTasks({ sessionId, activeBranch, mobile = false }: { s
               <p>供应商：{provider?.name}（{provider?.type}）；模型：{provider?.model}；端点：{provider?.endpoint}；当前代理：{provider?.proxy}</p>
               <p>摘要请求与你日常对话使用完全相同的供应商、模型和网络路径（代理跟随全局配置）；供应商或模型配置变化后需重新确认。</p>
               <label><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /> 我明确同意发送上述数据以生成语义汇总</label>
-              <label className="block">输入账户密码以确认 <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className="text-black" /></label>
+              <label className="block">输入账户密码以确认 <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className="ml-2 h-7 px-2 rounded bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] text-xs" /></label>
               <button disabled={busy || !consent || !password || !provider} onClick={() => void summaryAction("start")} className="underline">确认发送并生成</button>{" "}
               <button onClick={() => { setConsentOpen(false); setPassword(""); setConsent(false); }} className="underline">返回</button>
             </div>}

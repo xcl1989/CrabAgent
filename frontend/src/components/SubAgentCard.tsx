@@ -315,6 +315,21 @@ export const SubAgentCard = memo(function SubAgentCard({
         {/* Expanded timeline */}
         {isExpanded && (
           <div className="px-3 pb-2 border-t border-[var(--border)]">
+            {(task || model || elapsed !== undefined) && (
+              <div className="pt-2 pb-1 flex flex-wrap items-center gap-1.5 md:hidden text-[11px] text-[var(--text-secondary)]">
+                {task && <span className="w-full break-words">{task}</span>}
+                {iterations !== undefined && status === "completed" && (
+                  <StatBadge icon={<Layers size={9} />} label={`${iterations}`} />
+                )}
+                {elapsed !== undefined && status === "completed" && (
+                  <StatBadge icon={<Clock size={9} />} label={`${elapsed}s`} />
+                )}
+                {tokens !== undefined && status === "completed" && tokens > 0 && (
+                  <StatBadge label={tokens > 999 ? `${(tokens / 1000).toFixed(1)}k` : `${tokens}`} />
+                )}
+                {model && <StatBadge icon={<Cpu size={9} />} label={model} kind="model" />}
+              </div>
+            )}
             <TimelineBody content={content} />
           </div>
         )}

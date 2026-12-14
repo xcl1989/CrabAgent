@@ -1,6 +1,7 @@
 import { parseApproval, shouldCollapse } from "../lib/toolApproval";
 import { terminalOutput } from "../lib/terminalOutput";
 import { getToolSummary, toolDisplayName } from "../lib/toolSummary";
+import { countTextUnits, formatCompactCount } from "../lib/textMetrics";
 /**
  * MessageItem — Extracted, memoized message rendering for ChatPanel.
  *
@@ -36,6 +37,9 @@ import {
   ClipboardCheck,
   BadgeCheck,
   PackageOpen,
+  ChevronRight,
+  Copy,
+  RotateCcw,
 } from "lucide-react";
 import { RichMarkdown } from "./rich-content/RichMarkdown";
 import type { WebCitations } from "./rich-content/webCitations";
@@ -184,6 +188,10 @@ const ToolCallPairItem = memo(function ToolCallPairItem({
     ? name.replace(/^mcp__/, "").replace(/__/g, ": ")
     : toolDisplayName(name);
   const accentVar = isMcp ? "var(--accent-2)" : "var(--accent)";
+  const resultText = resultMsg.content || "";
+  const hasError =
+    /^error[:\s]/i.test(resultText.trim()) ||
+    /\bexit code[:\s]+[1-9]\d*/i.test(resultText);
 
   return (
     <details
@@ -213,10 +221,21 @@ const ToolCallPairItem = memo(function ToolCallPairItem({
           </span>
         )}
         {summary && (
-          <span className="text-[var(--text-tertiary)] text-[11px] truncate" title={summary}>
+          <span className="text-[var(--text-tertiary)] text-[11px] truncate flex-1 min-w-0" title={summary}>
             {summary}
           </span>
         )}
+        <span className="ml-auto flex items-center gap-1.5 shrink-0">
+          {hasError ? (
+            <XCircle size={12} className="text-[var(--danger)]" />
+          ) : (
+            <CheckCircle2 size={12} className="text-[var(--success)] opacity-80" />
+          )}
+          <ChevronRight
+            size={12}
+            className="text-[var(--text-tertiary)] transition-transform group-open:rotate-90"
+          />
+        </span>
       </summary>
 
       <ToolResultRender
@@ -246,12 +265,20 @@ const ToolCallItem = memo(function ToolCallItem({
     : toolDisplayName(name);
   const accentVar = isMcp ? "var(--accent-2)" : "var(--accent)";
   const bashStream = msg.bashStream;
-  const isBashStreaming = name === "bash" && bashStream;
+  const isBashStreaming = name === "bash" && Boolean(bashStream);
+  const [userCollapsed, setUserCollapsed] = useState(false);
 
   return (
     <details
-      className="mb-3 ml-3 rounded-lg overflow-hidden"
-      open={isBashStreaming ? true : undefined}
+      className="mb-3 group ml-3 rounded-lg overflow-hidden"
+      open={isBashStreaming && !userCollapsed ? true : undefined}
+      onToggle={(e) => {
+        if (isBashStreaming && !e.currentTarget.open) setUserCollapsed(true);
+        else if (e.currentTarget.open) {
+          setUserCollapsed(false);
+          onToggle?.();
+        }
+      }}
     >
       <summary className="flex items-center gap-2 cursor-pointer py-1.5 px-3 text-xs select-none list-none bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg hover:border-[var(--border-strong)] transition-colors">
         <span
@@ -269,17 +296,21 @@ const ToolCallItem = memo(function ToolCallItem({
           </span>
         )}
         {summary && (
-          <span className="text-[var(--text-tertiary)] text-[11px] truncate" title={summary}>
+          <span className="text-[var(--text-tertiary)] text-[11px] truncate flex-1 min-w-0" title={summary}>
             {summary}
           </span>
         )}
-        {isBashStreaming && (
-          <span className="inline-block w-1.5 h-1.5 rounded-full bg-green-400 animate-pulse shrink-0" />
-        )}
+        <span className="ml-auto flex items-center gap-1.5 shrink-0">
+          <Loader2 size={12} className="animate-spin text-[var(--brand)]" />
+          <ChevronRight
+            size={12}
+            className="text-[var(--text-tertiary)] transition-transform group-open:rotate-90"
+          />
+        </span>
       </summary>
-      {isBashStreaming && (
-        <div className="mt-1 p-2 rounded-b-lg bg-[#1e1e1e] border border-t-0 border-[var(--border)]">
-          <pre className="whitespace-pre-wrap font-mono text-[11px] text-green-300 leading-relaxed m-0 max-h-64 overflow-y-auto">
+      {isBashStreaming && bashStream && (
+        <div className="mt-1 p-2 rounded-b-lg bg-[var(--code-bg)] border border-t-0 border-[var(--code-border)]">
+          <pre className="whitespace-pre-wrap font-mono text-[11px] text-[var(--text-primary)] leading-relaxed m-0 max-h-64 overflow-y-auto">
             {terminalOutput(bashStream)}
           </pre>
         </div>
@@ -297,16 +328,42 @@ const ThinkingItem = memo(function ThinkingItem({
   onToggle?: () => void;
 }) {
   const { t } = useTranslation();
+  const metrics = countTextUnits(msg.content || "");
+  const countLabel = metrics.count > 0
+    ? t(
+        metrics.kind === "chars"
+          ? "chatPanel.thinkingChars"
+          : metrics.count === 1
+            ? "chatPanel.thinkingWord"
+            : "chatPanel.thinkingWords",
+        { count: formatCompactCount(metrics.count) },
+      )
+    : "";
   return (
     <details
-      className="mb-3 ml-3 rounded-lg overflow-hidden"
+      className="mb-3 group ml-3 rounded-lg overflow-hidden"
       onToggle={(e) => { if (e.currentTarget.open) onToggle?.(); }}
     >
       <summary className="cursor-pointer py-1.5 px-3 text-xs rounded-lg select-none list-none bg-[var(--bg-secondary)] border border-[var(--border)] hover:border-[var(--border-strong)] transition-colors text-[var(--text-secondary)] flex items-center gap-2">
-        <span className="text-[var(--accent-2)]">💭</span>
-        <span>{t("chatPanel.thinking")}</span>
+        {msg.isStreaming ? (
+          <Loader2 size={12} className="animate-spin text-[var(--accent-2)] shrink-0" />
+        ) : (
+          <span className="text-[var(--accent-2)]">💭</span>
+        )}
+        <span className="font-medium">
+          {msg.isStreaming ? t("chatPanel.thinking") : t("chatPanel.thoughtProcess")}
+        </span>
+        {countLabel && (
+          <span className="text-[10px] text-[var(--text-tertiary)] tabular-nums">
+            {countLabel}
+          </span>
+        )}
+        <ChevronRight
+          size={12}
+          className="ml-auto text-[var(--text-tertiary)] transition-transform group-open:rotate-90 shrink-0"
+        />
       </summary>
-      <div className="mt-1.5 p-3 rounded-lg text-xs leading-relaxed bg-[var(--bg-secondary)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent-2)]">
+      <div className="mt-1.5 p-3 rounded-lg text-xs leading-relaxed bg-[var(--bg-secondary)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent-2)] max-h-72 overflow-y-auto">
         <pre className="whitespace-pre-wrap font-mono text-[12px] text-[var(--text-secondary)] m-0 bg-transparent! p-0! border-0!">
           {msg.content}
         </pre>
@@ -377,10 +434,10 @@ const ToolConfirmItem = memo(function ToolConfirmItem({
   onToolConfirm?: (confirmId: string, approved: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
-  if (!msg.confirm_id) return null;
-  const resolved = msg.confirmed !== undefined;
   const [expanded, setExpanded] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
+  if (!msg.confirm_id) return null;
+  const resolved = msg.confirmed !== undefined;
 
   // Surface the command itself; the raw payload's bookkeeping stays out of the way.
   const view = parseApproval(msg.tool_name, msg.args_summary, i18n.language);
@@ -441,7 +498,7 @@ const ToolConfirmItem = memo(function ToolConfirmItem({
           </pre>
         )}
 
-        {(long || view.extra.length > 0) && !resolved && (
+        {(long || view.extra.length > 0) && (
           <div className="flex items-center gap-3 mb-2 text-[11px]">
             {long && (
               <button
@@ -607,13 +664,20 @@ const UserInputItem = memo(function UserInputItem({
 });
 
 /** Error message */
-const ErrorItem = memo(function ErrorItem({ msg }: { msg: ChatMessage }) {
+const ErrorItem = memo(function ErrorItem({
+  msg,
+  onRetry,
+}: {
+  msg: ChatMessage;
+  onRetry?: () => void;
+}) {
+  const { t } = useTranslation();
   const info = msg.error_info;
   return (
     <div className="mb-3">
       <div className="flex items-start gap-3 px-4 py-3 rounded-xl text-sm bg-[var(--danger-bg)] border border-[var(--danger-border)] text-[var(--danger)]">
         <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="font-semibold">{info?.title || "请求失败"}</div>
           <div className="mt-1 whitespace-pre-wrap break-words text-[var(--text-primary)]">
             {info?.message || msg.content}
@@ -621,6 +685,16 @@ const ErrorItem = memo(function ErrorItem({ msg }: { msg: ChatMessage }) {
           {info?.action ? (
             <div className="mt-2 text-xs leading-5 text-[var(--text-secondary)]">{info.action}</div>
           ) : null}
+          {onRetry && info?.retryable !== false && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-primary)] hover:border-[var(--brand)] transition-colors"
+            >
+              <RotateCcw size={12} />
+              {t("common.retry", "Retry")}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -887,16 +961,31 @@ const UserMessageItem = memo(function UserMessageItem({
   msg,
   onPreviewImage,
   onBranch,
+  onEditMessage,
   replaying,
 }: {
   msg: ChatMessage;
   onPreviewImage?: (url: string) => void;
   onBranch?: (messageId: string) => void;
+  onEditMessage?: (content: string) => void;
   replaying?: boolean;
 }) {
   const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    if (!msg.content) return;
+    try {
+      await navigator.clipboard.writeText(msg.content);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
   return (
-    <div className="mb-4 group/msg relative flex justify-end">
+    <div className="mb-4 group/msg relative flex flex-col items-end">
       <div className="chat-bubble-user relative">
         {msg.lazy_images && (
           <div className="w-[200px] h-[200px] rounded-lg border border-[var(--border)] flex items-center justify-center text-xs text-[var(--text-secondary)] animate-pulse mb-2">
@@ -910,7 +999,7 @@ const UserMessageItem = memo(function UserMessageItem({
           <div className="flex gap-2 mb-2 flex-wrap">
             {msg.images.map((img, idx) => (
               <img
-          loading="lazy"
+                loading="lazy"
                 key={idx}
                 src={img}
                 className="max-w-[200px] max-h-[200px] rounded-lg cursor-pointer object-contain"
@@ -923,23 +1012,44 @@ const UserMessageItem = memo(function UserMessageItem({
         <p className="whitespace-pre-wrap leading-relaxed text-[14px]">
           {msg.content}
         </p>
-        {onBranch && !replaying && !msg.isStreaming && msg.id.startsWith("db-") && (
-          <button
-            onClick={() => onBranch(msg.id)}
-            title={t("chatPanel.branchFromHere")}
-            className={cn(
-              "absolute top-0 right-full mr-1.5",
-              "opacity-0 group-hover/msg:opacity-100 transition-opacity",
-              "text-xs px-2 py-1 rounded-md flex items-center gap-1",
-              "bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-secondary)]",
-              "hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]",
-            )}
-          >
-            <GitBranch size={11} />
-            Branch
-          </button>
-        )}
       </div>
+      {!replaying && !msg.isStreaming && (
+        <div className="mt-1 flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover/msg:opacity-100 focus-within:opacity-100 transition-opacity">
+          {msg.content && (
+            <button
+              type="button"
+              onClick={handleCopy}
+              title={t("common.copy", "Copy")}
+              aria-label={t("common.copy", "Copy")}
+              className="text-[11px] px-1.5 py-0.5 rounded flex items-center gap-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)] transition-colors"
+            >
+              {copied ? <Check size={11} className="text-[var(--success)]" /> : <Copy size={11} />}
+            </button>
+          )}
+          {onEditMessage && msg.content && (
+            <button
+              type="button"
+              onClick={() => onEditMessage(msg.content)}
+              title={t("common.edit", "Edit")}
+              aria-label={t("common.edit", "Edit")}
+              className="text-[11px] px-1.5 py-0.5 rounded flex items-center gap-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)] transition-colors"
+            >
+              <Pencil size={11} />
+            </button>
+          )}
+          {onBranch && msg.id.startsWith("db-") && (
+            <button
+              type="button"
+              onClick={() => onBranch(msg.id)}
+              title={t("chatPanel.branchFromHere")}
+              className="text-[11px] px-1.5 py-0.5 rounded flex items-center gap-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)] transition-colors"
+            >
+              <GitBranch size={11} />
+              <span>{t("chatPanel.branch", "Branch")}</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 });
@@ -951,16 +1061,91 @@ const UserMessageItem = memo(function UserMessageItem({
 const AssistantMessageItem = memo(function AssistantMessageItem({
   msg,
   citations,
+  onPreviewImage,
+  onRetry,
+  onBranch,
+  replaying,
+  showActions = false,
 }: {
   msg: ChatMessage;
   citations?: WebCitations;
+  onPreviewImage?: (url: string) => void;
+  onRetry?: () => void;
+  onBranch?: (messageId: string) => void;
+  replaying?: boolean;
+  showActions?: boolean;
 }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    if (!msg.content) return;
+    try {
+      await navigator.clipboard.writeText(msg.content);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
   return (
     <div className="mb-4 group/msg relative flex justify-start">
-      <div className="max-w-[min(720px,85%)] flex-1">
+      <div className="w-full max-w-full sm:max-w-[min(720px,85%)] flex-1 min-w-0">
         <div className="markdown-body">
-          <RichMarkdown isStreaming={msg.isStreaming} citations={citations}>{msg.content || ""}</RichMarkdown>
+          <RichMarkdown
+            isStreaming={msg.isStreaming}
+            citations={citations}
+            onPreviewImage={onPreviewImage}
+          >
+            {msg.content || ""}
+          </RichMarkdown>
         </div>
+        {showActions && !msg.isStreaming && !replaying && msg.content && (
+          <div className="mt-1.5 flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover/msg:opacity-100 focus-within:opacity-100 transition-opacity">
+            <button
+              type="button"
+              onClick={handleCopy}
+              title={t("common.copy", "Copy")}
+              aria-label={t("common.copy", "Copy")}
+              className="text-[11px] px-1.5 py-0.5 rounded flex items-center gap-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)] transition-colors"
+            >
+              {copied ? (
+                <>
+                  <Check size={11} className="text-[var(--success)]" />
+                  <span className="text-[var(--success)]">{t("common.copied", "Copied")}</span>
+                </>
+              ) : (
+                <>
+                  <Copy size={11} />
+                  <span>{t("common.copy", "Copy")}</span>
+                </>
+              )}
+            </button>
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                title={t("common.retry", "Retry")}
+                className="text-[11px] px-1.5 py-0.5 rounded flex items-center gap-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)] transition-colors"
+              >
+                <RotateCcw size={11} />
+                <span>{t("common.retry", "Retry")}</span>
+              </button>
+            )}
+            {onBranch && msg.id.startsWith("db-") && (
+              <button
+                type="button"
+                onClick={() => onBranch(msg.id)}
+                title={t("chatPanel.branchFromHere")}
+                className="text-[11px] px-1.5 py-0.5 rounded flex items-center gap-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)] transition-colors"
+              >
+                <GitBranch size={11} />
+                <span>{t("chatPanel.branch", "Branch")}</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -997,7 +1182,7 @@ function UserInputField({
         onCompositionEnd={() => { isComposingRef.current = false; }}
         onKeyDown={(e) => {
           if (e.key !== "Enter" || e.shiftKey) return;
-          if (e.nativeEvent.isComposing || isComposingRef.current) return;
+          if (e.nativeEvent.isComposing || isComposingRef.current || e.nativeEvent.keyCode === 229) return;
           e.preventDefault();
           submit();
         }}
@@ -1125,7 +1310,11 @@ export interface MessageItemProps extends MessageCallbacks {
   activeSubAgentId?: string | null;
   getSubAgentContent?: (subId: string) => string;
   onSubAgentClick?: (subAgentId: string | null) => void;
+  onRetry?: () => void;
+  onEditMessage?: (content: string) => void;
+  showAssistantActions?: boolean;
   onToggle?: () => void;
+  liveTick?: number;
   showExecutionTree?: boolean;
   executionTreeToggle?: ReactNode;
 }
@@ -1151,9 +1340,14 @@ function MessageItemBase({
   onToolConfirm,
   onUserInput,
   onBranch,
+  onRetry,
+  onEditMessage,
+  showAssistantActions,
   onToggle,
+  liveTick,
   executionTreeToggle,
 }: MessageItemProps) {
+  void liveTick;
   // ── Tool call + result pair ──
   if (Array.isArray(item)) {
     const [callMsg, resultMsg] = item;
@@ -1249,6 +1443,7 @@ function MessageItemBase({
           content={liveContent || msg.content}
           isActive={isActive}
           expanded={isActive ? true : undefined}
+          onToggleExpand={isActive ? () => onSubAgentClick?.(null) : undefined}
           onClick={() => {
             if (isActive) onSubAgentClick?.(null);
             else onSubAgentClick?.(msg.sub_agent_id ?? msg.id);
@@ -1258,7 +1453,7 @@ function MessageItemBase({
     }
 
     case "error":
-      return <ErrorItem msg={msg} />;
+      return <ErrorItem msg={msg} onRetry={onRetry} />;
 
     case "task_card":
       return <TaskCardItem msg={msg} />;
@@ -1281,13 +1476,24 @@ function MessageItemBase({
           msg={msg}
           onPreviewImage={onPreviewImage}
           onBranch={onBranch}
+          onEditMessage={onEditMessage}
           replaying={replaying}
         />
       );
 
     default:
       // assistant or unknown text role
-      return <AssistantMessageItem msg={msg} citations={citations} />;
+      return (
+        <AssistantMessageItem
+          msg={msg}
+          citations={citations}
+          onPreviewImage={onPreviewImage}
+          onRetry={onRetry}
+          onBranch={onBranch}
+          replaying={replaying}
+          showActions={showAssistantActions}
+        />
+      );
   }
 }
 

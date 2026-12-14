@@ -625,80 +625,109 @@ async def _run_agent(
             if provider.provider_type == "chatgpt":
                 responses_snapshot.attach(response)
 
-            async for chunk in response:
-                if hasattr(chunk, "usage") and chunk.usage is not None:
-                    usage = chunk.usage
-                    prompt_tokens = usage.prompt_tokens or 0
-                    completion_tokens = usage.completion_tokens or 0
+            try:
+                async for chunk in response:
+                    if hasattr(chunk, "usage") and chunk.usage is not None:
+                        usage = chunk.usage
+                        prompt_tokens = usage.prompt_tokens or 0
+                        completion_tokens = usage.completion_tokens or 0
 
-                    # ── Extract cached tokens from prompt_tokens_details ──
-                    cached_tokens = 0
-                    if hasattr(usage, "prompt_tokens_details") and usage.prompt_tokens_details:
-                        cached_tokens = getattr(usage.prompt_tokens_details, "cached_tokens", 0) or 0
-                    non_cached_tokens = prompt_tokens - cached_tokens
+                        # ── Extract cached tokens from prompt_tokens_details ──
+                        cached_tokens = 0
+                        if hasattr(usage, "prompt_tokens_details") and usage.prompt_tokens_details:
+                            cached_tokens = getattr(usage.prompt_tokens_details, "cached_tokens", 0) or 0
+                        non_cached_tokens = prompt_tokens - cached_tokens
 
-                    # ── Extract reasoning tokens (existing logic) ──
-                    reasoning_tokens = 0
-                    if hasattr(usage, "completion_tokens_details") and usage.completion_tokens_details:
-                        reasoning_tokens = usage.completion_tokens_details.reasoning_tokens or 0
+                        # ── Extract reasoning tokens (existing logic) ──
+                        reasoning_tokens = 0
+                        if hasattr(usage, "completion_tokens_details") and usage.completion_tokens_details:
+                            reasoning_tokens = usage.completion_tokens_details.reasoning_tokens or 0
 
-                    context.total_tokens = prompt_tokens + completion_tokens
-                    context.visible_tokens = context.total_tokens - reasoning_tokens
+                        context.total_tokens = prompt_tokens + completion_tokens
+                        context.visible_tokens = context.total_tokens - reasoning_tokens
 
-                    # ── Accumulate across all iterations in this run ──
-                    context.accumulated_prompt += prompt_tokens
-                    context.accumulated_completion += completion_tokens
-                    context.accumulated_cached += cached_tokens
-                    context.accumulated_reasoning += reasoning_tokens
+                        # ── Accumulate across all iterations in this run ──
+                        context.accumulated_prompt += prompt_tokens
+                        context.accumulated_completion += completion_tokens
+                        context.accumulated_cached += cached_tokens
+                        context.accumulated_reasoning += reasoning_tokens
 
-                    # ── Per-iteration record for DB persistence ──
-                    context.usage_records.append(
-                        {
-                            "iteration": context.iteration,
-                            "prompt_tokens": prompt_tokens,
-                            "cached_tokens": cached_tokens,
-                            "non_cached_tokens": non_cached_tokens,
-                            "completion_tokens": completion_tokens,
-                            "reasoning_tokens": reasoning_tokens,
-                        }
-                    )
+                        # ── Per-iteration record for DB persistence ──
+                        context.usage_records.append(
+                            {
+                                "iteration": context.iteration,
+                                "prompt_tokens": prompt_tokens,
+                                "cached_tokens": cached_tokens,
+                                "non_cached_tokens": non_cached_tokens,
+                                "completion_tokens": completion_tokens,
+                                "reasoning_tokens": reasoning_tokens,
+                            }
+                        )
 
-                    logger.info(
-                        "LLM usage: prompt=%d (cached=%d, fresh=%d) completion=%d (reasoning=%d) iter=%d model=%s",
-                        prompt_tokens,
-                        cached_tokens,
-                        non_cached_tokens,
-                        completion_tokens,
-                        reasoning_tokens,
-                        context.iteration,
-                        model,
-                    )
+                        logger.info(
+                            "LLM usage: prompt=%d (cached=%d, fresh=%d) completion=%d (reasoning=%d) iter=%d model=%s",
+                            prompt_tokens,
+                            cached_tokens,
+                            non_cached_tokens,
+                            completion_tokens,
+                            reasoning_tokens,
+                            context.iteration,
+                            model,
+                        )
 
-                if not chunk.choices:
-                    # Some providers send a final usage-only chunk after the
-                    # finish_reason chunk. Let the async iterator end naturally
-                    # so we do not drop trailing usage metadata.
-                    continue
+                    if not chunk.choices:
+                        # Some providers send a final usage-only chunk after the
+                        # finish_reason chunk. Let the async iterator end naturally
+                        # so we do not drop trailing usage metadata.
+                        continue
 
-                choice = chunk.choices[0]
-                finish_reason = getattr(choice, "finish_reason", None) or finish_reason
-                delta = choice.delta
+                    choice = chunk.choices[0]
+                    finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+                    delta = choice.delta
 
-                if hasattr(delta, "reasoning_content") and delta.reasoning_content:
-                    reasoning_text += delta.reasoning_content
-                    await context.event_bus.emit(
-                        AgentEvent(type=EventType.THINKING_DELTA, data={"text": delta.reasoning_content})
-                    )
+                    if hasattr(delta, "reasoning_content") and delta.reasoning_content:
+                        reasoning_text += delta.reasoning_content
+                        await context.event_bus.emit(
+                            AgentEvent(type=EventType.THINKING_DELTA, data={"text": delta.reasoning_content})
+                        )
 
-                if delta.content:
-                    full_text += delta.content
-                    await context.event_bus.emit(AgentEvent(type=EventType.TEXT_DELTA, data={"text": delta.content}))
+                    if delta.content:
+                        full_text += delta.content
+                        await context.event_bus.emit(
+                            AgentEvent(type=EventType.TEXT_DELTA, data={"text": delta.content})
+                        )
 
-                for tc in delta.tool_calls or ():
-                    tool_delta_count += 1
-                    if getattr(getattr(tc, "function", None), "arguments", None):
-                        tool_argument_delta_count += 1
-                    tool_call_stream.add(tc)
+                    for tc in delta.tool_calls or ():
+                        tool_delta_count += 1
+                        if getattr(getattr(tc, "function", None), "arguments", None):
+                            tool_argument_delta_count += 1
+                        tool_call_stream.add(tc)
+            except asyncio.CancelledError:
+                # Persist whatever partial text/reasoning the user already saw before
+                # propagating cancellation, so reloading the session does not lose it.
+                if full_text or reasoning_text:
+                    partial_msg: dict = {
+                        "role": "assistant",
+                        "content": full_text,
+                        "agent": context.current_agent,
+                    }
+                    if reasoning_text:
+                        partial_msg["reasoning_content"] = reasoning_text
+                    try:
+                        if reasoning_text:
+                            await context.event_bus.emit(
+                                AgentEvent(type=EventType.THINKING_DONE, data={"text": reasoning_text})
+                            )
+                        if full_text:
+                            await context.event_bus.emit(
+                                AgentEvent(type=EventType.TEXT_DONE, data={"text": full_text})
+                            )
+                        await context.event_bus.emit(
+                            AgentEvent(type=EventType.MESSAGE_CREATED, data={"message": partial_msg})
+                        )
+                    except Exception:
+                        logger.debug("Failed to persist partial assistant message on cancel", exc_info=True)
+                raise
 
             tool_calls_list, ambiguous_tool_calls = tool_call_stream.finish()
             tool_calls_list, ambiguous_tool_calls = responses_snapshot.reconcile(

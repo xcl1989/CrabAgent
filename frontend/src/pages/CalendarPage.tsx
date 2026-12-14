@@ -21,7 +21,7 @@ import {
   type IcalSource,
   type CalendarSettings,
 } from "../api/calendar";
-import { Modal, Button, Input, Textarea } from "../components/ui";
+import { Modal, Button, Input, PasswordInput, Textarea } from "../components/ui";
 import { toast } from "../components/ui/Toast";
 import { cn } from "../lib/cn";
 
@@ -533,10 +533,10 @@ function DayView({ day, events, onEventClick }: {
         const durationMin = Math.max(endMin - startMin, 30);
         const height = (durationMin / 60) * HOUR_HEIGHT;
         if (isNaN(height)) continue;
-        blockEvents.push(Object.assign(e, {_start:start,_end:end,_top:top,_height:height,colors}));
+        blockEvents.push({ ...e, _start: start, _end: end, _top: top, _height: height, colors });
       } else {
         // Pin: task deadline or any event without end_time
-        pinEvents.push(Object.assign(e, {_start:start,_top:top,colors}));
+        pinEvents.push({ ...e, _start: start, _top: top, colors });
       }
     } catch(ex) {
       console.warn("DayView: skip event", e.id, ex);
@@ -939,13 +939,17 @@ function CalendarSettingsModal({ onClose, onChanged }: { onClose: () => void; on
               <button
                 onClick={() => syncSource(s.id)}
                 disabled={syncing === s.id}
+                title="同步日历"
+                aria-label="同步日历"
                 className="p-1.5 rounded hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] disabled:opacity-50"
               >
                 <RefreshCw size={14} className={syncing === s.id ? "animate-spin" : ""} />
               </button>
               <button
                 onClick={() => deleteSource(s.id)}
-                className="p-1.5 rounded hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)]"
+                title="删除日历源"
+                aria-label="删除日历源"
+                className="p-1.5 rounded hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--danger)]"
               >
                 <X size={14} />
               </button>
@@ -986,7 +990,7 @@ function CalendarSettingsModal({ onClose, onChanged }: { onClose: () => void; on
               <>
                 <Input placeholder="服务器地址（默认 https://caldav.wecom.work）" value={newUrl} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewUrl(e.target.value)} />
                 <Input placeholder="CalDAV 用户名" value={newCalUser} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewCalUser(e.target.value)} />
-                <Input placeholder="CalDAV 密码" value={newCalPass} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewCalPass(e.target.value)} />
+                <PasswordInput placeholder="CalDAV 密码" value={newCalPass} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewCalPass(e.target.value)} />
                 <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
                   💡 获取方式：企业微信 PC 端 → 头像 → 设置 → 日程 → 同步至其他日历 → 复制用户名和密码
                 </p>

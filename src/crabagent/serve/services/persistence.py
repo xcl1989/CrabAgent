@@ -43,14 +43,19 @@ class PersistenceListener:
         except Exception:
             logger.exception("Failed to flush %d messages (conv=%s)", len(batch), self.conversation_id)
 
-        # Index after session closed to avoid SQLite lock conflicts
+        # Index in background after session closed so finalize() never stalls AGENT_END
         if saved_ids:
-            try:
-                from crabagent.core.fts import index_message
-                for mid, content in saved_ids:
-                    await index_message(mid, content)
-            except Exception:
-                logger.debug("[FTS] Index batch failed (non-fatal)")
+            asyncio.create_task(self._index_batch(saved_ids))
+
+    @staticmethod
+    async def _index_batch(saved_ids: list[tuple[int, str]]) -> None:
+        try:
+            from crabagent.core.fts import index_message
+
+            for mid, content in saved_ids:
+                await index_message(mid, content)
+        except Exception:
+            logger.debug("[FTS] Index batch failed (non-fatal)")
 
     async def save_user_anchor(self, content: str | list[dict], agent: str) -> int:
         # Flush older events first so compression and other readers see the turns in order.

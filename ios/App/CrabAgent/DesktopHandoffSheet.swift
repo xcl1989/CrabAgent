@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 /// Full mobile → desktop handoff composer allowing the user to pick target
 /// workspace, desktop Agent (including coder / researcher / Antigravity ACP),
-/// and attach files such as PDF/Office/images (upgrade design Phase 2.3).
+/// desktop model / thinking level, and attach files such as PDF/Office/images.
 struct DesktopHandoffSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -15,6 +15,12 @@ struct DesktopHandoffSheet: View {
     @State private var message = ""
     @State private var selectedWorkspace = ""
     @State private var selectedAgent = "main"
+    @State private var selectedModel = ""
+    @State private var selectedProvider = ""
+    @State private var selectedThinkingLevel = ""
+    @State private var providers: [DesktopProviderInfo] = []
+    @State private var acpModelsCache: [String: DesktopACPModels] = [:]
+    @State private var showingModelPicker = false
     @State private var pickedURLs: [URL] = []
     @State private var showingPicker = false
     @State private var sending = false
@@ -24,6 +30,35 @@ struct DesktopHandoffSheet: View {
         desktopID.flatMap { model.desktops.link(for: $0) } ?? model.desktops.activeLink ?? model.desktop
     }
     private var caps: DesktopCapabilities? { link.capabilities }
+
+    private var selectedAgentObj: DesktopAgentCapability? {
+        caps?.agents.first(where: { $0.name == selectedAgent })
+    }
+
+    private var isACPAgent: Bool {
+        selectedAgentObj?.runtime == "acp"
+    }
+
+    private var currentACPModels: DesktopACPModels? {
+        acpModelsCache[selectedAgent]
+    }
+
+    private var modelDisplayLabel: String {
+        if isACPAgent {
+            if !selectedModel.isEmpty {
+                return currentACPModels?.models.first(where: { $0.id == selectedModel })?.name ?? selectedModel
+            }
+            if let def = currentACPModels?.defaultModel, !def.isEmpty {
+                let name = currentACPModels?.models.first(where: { $0.id == def })?.name ?? def
+                return "默认（\(name)）"
+            }
+            return "Agent 默认模型"
+        }
+        if !selectedModel.isEmpty {
+            return selectedModel
+        }
+        return "桌面默认模型"
+    }
 
     var body: some View {
         NavigationStack {
@@ -58,12 +93,54 @@ struct DesktopHandoffSheet: View {
                                         .tag(agent.name)
                                 }
                             }
-                        } header: { Text("桌面 Agent") } footer: {
-                            if let chosen = caps.agents.first(where: { $0.name == selectedAgent }), !chosen.isReady {
+                            .onChange(of: selectedAgent) { oldValue, newValue in
+                                let oldACP = caps.agents.first(where: { $0.name == oldValue })?.runtime == "acp"
+                                let newACP = caps.agents.first(where: { $0.name == newValue })?.runtime == "acp"
+                                if oldACP != newACP {
+                                    selectedModel = ""
+                                    selectedProvider = ""
+                                    selectedThinkingLevel = ""
+                                }
+                                if newACP && acpModelsCache[newValue] == nil {
+                                    _Concurrency.Task {
+                                        if let fetched = try? await link.fetchACPModels(agent: newValue) {
+                                            acpModelsCache[newValue] = fetched
+                                        }
+                                    }
+                                }
+                            }
+
+                            Button {
+                                showingModelPicker = true
+                            } label: {
+                                HStack {
+                                    Text("模型")
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text(modelDisplayLabel)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .disabled(selectedAgentObj.map { !$0.isReady } ?? false)
+
+                            if isACPAgent, let levels = currentACPModels?.thinkingLevels, !levels.isEmpty {
+                                Picker("思考强度", selection: $selectedThinkingLevel) {
+                                    Text("默认").tag("")
+                                    ForEach(levels, id: \.self) { level in
+                                        Text(DesktopSessionView.thinkingLabel(level)).tag(level)
+                                    }
+                                }
+                            }
+                        } header: { Text("桌面 Agent 与模型") } footer: {
+                            if let chosen = selectedAgentObj, !chosen.isReady {
                                 Text("该外部 Agent 尚未在桌面端完成连接检查，请先在 Mac 端启用或选择其他 Agent。")
                                     .foregroundStyle(.orange)
                             } else {
-                                Text("可选默认助手、专业子 Agent 或已就绪的 Antigravity (ACP)；写操作和命令仍会回到手机审批。")
+                                Text("可选默认助手、专业子 Agent 或已就绪的 Antigravity (ACP)，并指定本次任务使用的模型；写操作和命令仍会回到手机审批。")
                             }
                         }
                     }
@@ -105,6 +182,19 @@ struct DesktopHandoffSheet: View {
                     .disabled(!canSubmit)
                 }
             }
+            .sheet(isPresented: $showingModelPicker) {
+                DesktopModelPickerSheet(
+                    link: link,
+                    agentName: selectedAgent,
+                    isACP: isACPAgent,
+                    providers: providers,
+                    acpModels: currentACPModels,
+                    selectedProvider: $selectedProvider,
+                    selectedModel: $selectedModel,
+                    selectedThinkingLevel: $selectedThinkingLevel,
+                    onUpdateACPModels: { acpModelsCache[selectedAgent] = $0 }
+                )
+            }
             .sheet(isPresented: $showingPicker) {
                 DocumentPicker(types: [
                     .pdf, .plainText, .image, .json, .commaSeparatedText,
@@ -124,6 +214,9 @@ struct DesktopHandoffSheet: View {
                         ?? link.capabilities?.recentWorkspaces.first
                         ?? link.config?.defaultWorkspace ?? ""
                 }
+                if let fetched = try? await link.listProviders() {
+                    providers = fetched.filter { $0.enabled && $0.type != "gemini-subscription" }
+                }
             }
         }
     }
@@ -132,7 +225,7 @@ struct DesktopHandoffSheet: View {
         if sending { return false }
         let hasText = !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pickedURLs.isEmpty
         if !hasText { return false }
-        if let chosen = caps?.agents.first(where: { $0.name == selectedAgent }), !chosen.isReady { return false }
+        if let chosen = selectedAgentObj, !chosen.isReady { return false }
         return true
     }
 
@@ -155,7 +248,10 @@ struct DesktopHandoffSheet: View {
                 title: title.trimmingCharacters(in: .whitespacesAndNewlines),
                 attachments: attachments,
                 workspace: selectedWorkspace,
-                agentName: selectedAgent
+                agentName: selectedAgent,
+                model: selectedModel,
+                provider: isACPAgent ? "" : selectedProvider,
+                reasoningEffort: selectedThinkingLevel
             )
             onCreated(res)
             dismiss()

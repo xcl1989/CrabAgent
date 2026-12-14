@@ -36,6 +36,16 @@ export function MobileConsole() {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [healthOk, setHealthOk] = useState<boolean | null>(null);
 
+  useEffect(() => {
+    const onHashChange = () => {
+      const parsed = parseHash();
+      setTab(parsed.tab);
+      setFocusKey(parsed.focusKey);
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
   // 连接健康检查（Mac 离线 / Tailscale 未连时给出明确降级提示）
   useEffect(() => {
     let cancelled = false;
@@ -81,7 +91,10 @@ export function MobileConsole() {
         <div className="flex items-center justify-between">
           <h1 className="text-[19px] font-bold tracking-tight">🦀 CrabAgent</h1>
           <button
-            onClick={() => api.clearToken()}
+            onClick={() => {
+              api.clearToken();
+              setAuthed(false);
+            }}
             className="text-[11px] text-zinc-500 border border-zinc-700 rounded-full px-2.5 py-1"
           >
             {t("mobile.logout")}

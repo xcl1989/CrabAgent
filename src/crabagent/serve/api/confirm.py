@@ -42,10 +42,31 @@ async def request_confirmation(
     confirm_id = uuid.uuid4().hex[:12]
     loop = asyncio.get_running_loop()
     future: asyncio.Future[bool] = loop.create_future()
+    setattr(future, "_confirm_id", confirm_id)
 
-    args_summary = json.dumps(args, ensure_ascii=False)
-    if len(args_summary) > 200:
-        args_summary = args_summary[:200] + "..."
+    full_args_json = json.dumps(args, ensure_ascii=False)
+    args_summary = full_args_json[:200] + "..." if len(full_args_json) > 200 else full_args_json
+    args_detail = full_args_json[:2000] + "..." if len(full_args_json) > 2000 else full_args_json
+
+    # Build a concise human-readable description so mobile/desktop cards always
+    # show what will actually run even before parsing display_payload.
+    readable_desc = ""
+    if isinstance(args, dict):
+        for key in ("summary", "command", "CommandLine", "file_path", "path", "TargetFile", "url"):
+            val = args.get(key)
+            if val:
+                readable_desc = str(val).strip()
+                break
+    if not readable_desc:
+        readable_desc = args_detail
+    if len(readable_desc) > 600:
+        readable_desc = readable_desc[:600] + "..."
+
+    safe_args: dict = {}
+    if isinstance(args, dict):
+        for k, v in args.items():
+            text_v = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            safe_args[str(k)] = text_v[:1500] + "..." if len(text_v) > 1500 else text_v
 
     _pending_confirms[confirm_id] = (future, session_id, tool_name, args_summary, origin)
     await _persist_confirmation(session_id, confirm_id, tool_name, args_summary, origin)
@@ -66,9 +87,15 @@ async def request_confirmation(
                 title=f"确认执行 {tool_name}{origin_label}",
                 session_id=session_id,
                 operation=f"tool:{tool_name}",
+                description=readable_desc,
                 question="是否允许执行该操作？",
                 risk_level="high",
-                display_payload={"args_summary": args_summary, **({"origin": origin} if origin else {})},
+                display_payload={
+                    "args_summary": args_summary,
+                    "args_detail": args_detail,
+                    "args": safe_args,
+                    **({"origin": origin} if origin else {}),
+                },
                 resource_version=args_summary[:200],
                 expires_at=datetime.datetime.now() + datetime.timedelta(seconds=CONFIRM_TTL_SECONDS + 10),
             )
@@ -161,6 +188,28 @@ async def _resolve_persisted_confirmation(confirm_id: str, approved: bool) -> No
         payload["status"] = "approved" if approved else "denied"
         message.content = json.dumps(payload, ensure_ascii=False)
         await db.commit()
+
+
+async def expire_pending_confirm(confirm_id: str, session_id: str, event_bus) -> None:
+    """Clean up a timed-out/cancelled confirmation so reloads do not show ghost cards."""
+    from crabagent.core.event import AgentEvent, EventType
+
+    _pending_confirms.pop(confirm_id, None)
+    try:
+        await _resolve_persisted_confirmation(confirm_id, approved=False)
+    except Exception:
+        logger.debug("Failed to resolve expired confirmation %s", confirm_id, exc_info=True)
+    await event_bus.emit(
+        AgentEvent(
+            type=EventType.REQUEST_RESOLVED,
+            data={
+                "request_key": confirm_id,
+                "request_type": "approval",
+                "status": "expired",
+                "session_id": session_id,
+            },
+        )
+    )
 
 
 def pop_pending(confirm_id: str) -> asyncio.Future[bool] | None:

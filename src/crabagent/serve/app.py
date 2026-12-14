@@ -98,31 +98,29 @@ async def lifespan(app: FastAPI):
         from crabagent.core.event import AgentEvent, EventType
 
         event = AgentEvent(type=EventType(event_type), data=data)
-        dead_queues: list[str] = []
-        for qid, (q, _ts) in list(getattr(app.state, "global_event_queues", {}).items()):
+        import time as _time
+
+        now = _time.time()
+        global_queues = getattr(app.state, "global_event_queues", {})
+        for qid, (q, _ts) in list(global_queues.items()):
             try:
                 q.put_nowait(event)
+                global_queues[qid] = (q, now)
             except asyncio.QueueFull:
-                dead_queues.append(qid)
-        for qid in dead_queues:
-            app.state.global_event_queues.pop(qid, None)
+                logger.debug("_broadcast_task_event: global queue %s full, dropping %s", qid[:8], event_type)
 
         session_id = str(data.get("session_id") or "")
         # task_created already reaches the session via the tool's own emit;
         # duplicating it here would show duplicate cards.
         if session_id and event_type == "task_updated":
-            session_dead: list[str] = []
             for qid, entry in list(getattr(app.state, "event_queues", {}).items()):
                 sid, critical_q, stream_q, _ts = entry
                 if sid != session_id:
                     continue
-                for q in (critical_q, stream_q):
-                    try:
-                        q.put_nowait(event)
-                    except asyncio.QueueFull:
-                        session_dead.append(qid)
-            for qid in session_dead:
-                app.state.event_queues.pop(qid, None)
+                # Enqueue into unbounded critical_q only — avoids duplicate delivery
+                # and never severs an active SSE subscription on stream_q bursts.
+                critical_q.put_nowait(event)
+                app.state.event_queues[qid] = (sid, critical_q, stream_q, now)
 
             # Persist terminal result cards: the chat's deferred DB-refresh
             # rebuilds the message list ~800ms after agent_end, which would

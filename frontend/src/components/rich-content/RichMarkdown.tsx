@@ -10,6 +10,7 @@ import { citationUrl, type WebCitations } from "./webCitations";
 import { WebCitationLink } from "./WebCitationLink";
 
 const CitationContext = createContext<WebCitations | undefined>(undefined);
+const ImagePreviewContext = createContext<((url: string) => void) | undefined>(undefined);
 
 function MarkdownLink({ children, node: _node, ...props }: any) {
   const citations = useContext(CitationContext);
@@ -19,6 +20,38 @@ function MarkdownLink({ children, node: _node, ...props }: any) {
     if (citation) return <WebCitationLink source={citation} />;
   }
   return <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>;
+}
+
+function MarkdownImage({ node: _node, ...props }: any) {
+  const onPreviewImage = useContext(ImagePreviewContext);
+  const src = typeof props.src === "string" ? props.src : "";
+  return (
+    <img
+      {...props}
+      loading="lazy"
+      onClick={
+        onPreviewImage && src
+          ? (e) => {
+              e.stopPropagation();
+              onPreviewImage(src);
+            }
+          : undefined
+      }
+      onError={(e) => {
+        const el = e.currentTarget;
+        el.style.opacity = "0.5";
+        el.alt = props.alt || "Image failed to load";
+      }}
+    />
+  );
+}
+
+function MarkdownTable({ node: _node, children, ...props }: any) {
+  return (
+    <div className="overflow-x-auto my-2 max-w-full">
+      <table {...props}>{children}</table>
+    </div>
+  );
 }
 
 function extractText(node: any): string {
@@ -49,7 +82,8 @@ function StreamingMarkdownPre({ children }: { children?: ReactNode }) {
 
 const components = {
   a: MarkdownLink,
-  img({ node: _node, ...props }: any) { return <img {...props} loading="lazy" />; },
+  img: MarkdownImage,
+  table: MarkdownTable,
   pre: MarkdownPre,
 };
 
@@ -66,20 +100,32 @@ function transformMarkdownUrl(url: string, key: string) {
   return key === "src" ? markdownImageUrl(url) : defaultUrlTransform(url);
 }
 
-function RichMarkdownBase({ children, isStreaming = false, citations }: { children: string; isStreaming?: boolean; citations?: WebCitations }) {
+function RichMarkdownBase({
+  children,
+  isStreaming = false,
+  citations,
+  onPreviewImage,
+}: {
+  children: string;
+  isStreaming?: boolean;
+  citations?: WebCitations;
+  onPreviewImage?: (url: string) => void;
+}) {
   // Keep component identities and plugin arrays stable while text deltas arrive.
   // Skip synchronous highlight.js tokenization during streaming; full highlighting
   // runs once streaming finishes (isStreaming -> false).
   return (
     <CitationContext.Provider value={citations}>
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
-        urlTransform={transformMarkdownUrl}
-        components={isStreaming ? streamingComponents : components}
-      >
-        {children}
-      </ReactMarkdown>
+      <ImagePreviewContext.Provider value={onPreviewImage}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
+          urlTransform={transformMarkdownUrl}
+          components={isStreaming ? streamingComponents : components}
+        >
+          {children}
+        </ReactMarkdown>
+      </ImagePreviewContext.Provider>
     </CitationContext.Provider>
   );
 }

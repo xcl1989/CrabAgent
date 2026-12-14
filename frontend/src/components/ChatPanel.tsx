@@ -82,7 +82,10 @@ interface Props {
   onToolConfirm?: (confirmId: string, approved: boolean) => void;
   onUserInput?: (inputId: string, answer: string) => void;
   onBranch?: (messageId: string) => void;
+  onRetry?: () => void;
+  onEditMessage?: (content: string) => void;
   replaying?: boolean;
+  loadingMessages?: boolean;
   externalSubAgentId?: string | null;
   onSubAgentModalClose?: () => void;
   getSubAgentContent?: (subId: string) => string;
@@ -90,7 +93,7 @@ interface Props {
 
 /* ---------- Main component ---------- */
 
-const ChatPanel = forwardRef<HTMLDivElement, Props>(
+const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
   (
     {
       sessionId,
@@ -101,7 +104,10 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       onToolConfirm,
       onUserInput,
       onBranch,
+      onRetry,
+      onEditMessage,
       replaying,
+      loadingMessages,
       externalSubAgentId,
       onSubAgentModalClose,
       getSubAgentContent,
@@ -152,6 +158,7 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
 
     // Touch tracking for detecting swipe-up direction
     const touchStartYRef = useRef(0);
+    const lastScrollTopRef = useRef(0);
 
     const getDistanceFromBottom = useCallback(() => {
       const el = scrollRef.current;
@@ -165,6 +172,7 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       if (!el) return;
       programmaticScrollRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior });
+      lastScrollTopRef.current = el.scrollTop;
       // For smooth scrolls, keep the guard active until the animation settles
       const ms = behavior === "smooth" ? 300 : 32;
       if (scrollGuardTimerRef.current !== null) {
@@ -173,6 +181,7 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       scrollGuardTimerRef.current = window.setTimeout(() => {
         scrollGuardTimerRef.current = null;
         programmaticScrollRef.current = false;
+        if (scrollRef.current) lastScrollTopRef.current = scrollRef.current.scrollTop;
       }, ms);
     }, []);
 
@@ -189,14 +198,27 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
     }, [scrollToBottom]);
 
     /** onScroll: update pinning state. Ignores programmatic scrolls.
-     *  During streaming, does NOT unpin — only explicit user gestures can. */
+     *  During streaming, detects explicit upward scroll (scrollbar drag, keyboard,
+     *  wheel) via scrollTop delta AND allows inertia/drag scroll back to bottom to re-pin. */
     const handleScroll = useCallback(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const curTop = el.scrollTop;
+      const prevTop = lastScrollTopRef.current;
+      lastScrollTopRef.current = curTop;
       if (programmaticScrollRef.current) return;
-      // During active streaming, content growth between frames can momentarily
-      // push distanceFromBottom above threshold even though the user hasn't
-      // scrolled up. Defer all unpinning to the wheel/touch handlers.
-      if (sendingRef.current) return;
       const dist = getDistanceFromBottom();
+      if (sendingRef.current) {
+        if (curTop < prevTop - 2) {
+          isPinnedRef.current = false;
+          setShowJumpBtn(true);
+        } else if (!isPinnedRef.current && dist <= 24) {
+          isPinnedRef.current = true;
+          setShowJumpBtn(false);
+          setNewMsgHint(0);
+        }
+        return;
+      }
       const pinned = dist <= 24;
       isPinnedRef.current = pinned;
       setShowJumpBtn(!pinned);
@@ -237,14 +259,17 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       const delta = currentY - touchStartYRef.current;
       // Finger moving down (positive delta) = content scrolling up = user reading history
       if (delta > 5) {
+        touchStartYRef.current = currentY;
         isPinnedRef.current = false;
         setShowJumpBtn(true);
-      }
-      // Finger moving up (negative delta) = content scrolling down = toward bottom
-      if (delta < -5 && getDistanceFromBottom() <= 24) {
-        isPinnedRef.current = true;
-        setShowJumpBtn(false);
-        setNewMsgHint(0);
+      } else if (delta < -5) {
+        touchStartYRef.current = currentY;
+        // Finger moving up (negative delta) = content scrolling down = toward bottom
+        if (getDistanceFromBottom() <= 24) {
+          isPinnedRef.current = true;
+          setShowJumpBtn(false);
+          setNewMsgHint(0);
+        }
       }
     }, [getDistanceFromBottom]);
 
@@ -432,7 +457,53 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       [sessionId],
     );
 
+    // Only show assistant action buttons (Copy / Retry / Branch) on the final
+    // assistant reply of each completed turn — never on intermediate progress
+    // bubbles between tool calls.
+    const { turnEndIds, lastTurnEndId } = useMemo(() => {
+      const ends = new Set<string>();
+      let lastTurnId: string | null = null;
+      const isTurnActivity = (entry: ChatMessage | ChatMessage[]) => {
+        if (Array.isArray(entry)) return true;
+        return (
+          entry.role === "tool_call" ||
+          entry.role === "tool_result" ||
+          entry.role === "thinking" ||
+          entry.role === "sub_agent" ||
+          entry.role === "assistant"
+        );
+      };
+
+      const processTurn = (start: number, end: number, isLatestTurn: boolean) => {
+        if (isLatestTurn && sending) return;
+        for (let idx = end - 1; idx >= start; idx -= 1) {
+          const entry = grouped[idx];
+          if (Array.isArray(entry)) return;
+          if (entry.role === "assistant" && (entry.content || "").trim().length > 0) {
+            ends.add(entry.id);
+            if (isLatestTurn) lastTurnId = entry.id;
+            return;
+          }
+          if (isTurnActivity(entry)) return;
+        }
+      };
+
+      let turnStart = 0;
+      for (let i = 0; i < grouped.length; i += 1) {
+        const entry = grouped[i];
+        if (!Array.isArray(entry) && entry.role === "user") {
+          if (i > turnStart) processTurn(turnStart, i, false);
+          turnStart = i + 1;
+        }
+      }
+      if (turnStart < grouped.length) {
+        processTurn(turnStart, grouped.length, true);
+      }
+      return { turnEndIds: ends, lastTurnEndId: lastTurnId };
+    }, [grouped, sending]);
+
     return (
+      <div className="flex-1 min-h-0 relative flex flex-col">
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -449,31 +520,63 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
           </div>
         )}
 
+        {loadingMessages && messages.length === 0 && (
+          <div className="space-y-4 py-4 animate-pulse" aria-busy="true">
+            <div className="flex justify-end">
+              <div className="h-10 w-48 rounded-2xl bg-[var(--bg-secondary)] border border-[var(--border)]" />
+            </div>
+            <div className="space-y-2 max-w-lg">
+              <div className="h-4 w-3/4 rounded bg-[var(--bg-secondary)]" />
+              <div className="h-4 w-full rounded bg-[var(--bg-secondary)]" />
+              <div className="h-4 w-2/3 rounded bg-[var(--bg-secondary)]" />
+            </div>
+          </div>
+        )}
+
         {grouped.map((item) => {
           const isPair = Array.isArray(item);
           const key = isPair ? item[0].id : item.id;
           const isSubAgent = !isPair && item.role === "sub_agent";
-          return (
-            <VisibleMessage key={key} item={item} sessionId={sessionId} onVisibleImage={onVisibleImage}>
-            <MessageItem
-              item={item}
-              citations={isPair ? undefined : citations.get(item.id)}
-              sessionId={sessionId}
-              replaying={replaying}
-              activeSubAgentId={isSubAgent ? resolvedSubAgentId : undefined}
-              getSubAgentContent={isSubAgent ? getSubAgentContent : undefined}
-              onSubAgentClick={onSubAgentClick}
-              onPreviewImage={onPreviewImage}
-              onToolConfirm={onToolConfirm}
-              onUserInput={onUserInput}
-              onBranch={onBranch}
-              onToggle={maybeScrollOnToggle}
-              executionTreeToggle={
-                !isPair && item.role === "stats" ? executionTreeToggle : undefined
-              }
-            />
-            </VisibleMessage>
-          );
+          const hasLazyImages = isPair
+            ? item.some((m) => m.lazy_images && m.db_message_id)
+            : Boolean(item.lazy_images && item.db_message_id);
+          const itemTick =
+            isSubAgent && (resolvedSubAgentId === item.sub_agent_id || item.sub_agent_elapsed === undefined)
+              ? liveTick
+              : undefined;
+          const isTurnEndAssistant = !isPair && item.role === "assistant" && turnEndIds.has(item.id);
+          const isErrorMsg = !isPair && item.role === "error";
+          const msgProps = {
+            item,
+            citations: isPair ? undefined : citations.get(item.id),
+            sessionId,
+            replaying,
+            activeSubAgentId: isSubAgent ? resolvedSubAgentId : undefined,
+            getSubAgentContent: isSubAgent ? getSubAgentContent : undefined,
+            onSubAgentClick,
+            onPreviewImage,
+            onToolConfirm,
+            onUserInput,
+            onBranch,
+            onRetry: (isTurnEndAssistant && item.id === lastTurnEndId) || isErrorMsg ? onRetry : undefined,
+            onEditMessage,
+            showAssistantActions: isTurnEndAssistant,
+            onToggle: maybeScrollOnToggle,
+            liveTick: itemTick,
+            executionTreeToggle: !isPair && item.role === "stats" ? executionTreeToggle : undefined,
+          };
+          if (hasLazyImages) {
+            return (
+              <VisibleMessage
+                key={key}
+                item={item}
+                sessionId={sessionId}
+                onVisibleImage={onVisibleImage}
+                msgProps={msgProps}
+              />
+            );
+          }
+          return <MessageItem key={key} {...msgProps} />;
         })}
 
         {sending && !replaying && (
@@ -485,25 +588,26 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
         {/* Scroll sentinel — also serves as CSS scroll-anchor target */}
         <div ref={bottomRef} className="chat-scroll-sentinel" />
         </div>{/* end contentRef wrapper */}
+      </div>
 
-        {/* Jump-to-bottom floating button */}
-        {showJumpBtn && (
-          <div className="sticky bottom-4 flex justify-center z-30 pointer-events-none">
-            <button
-              onClick={jumpToBottom}
-              className="pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-[var(--brand)] text-white shadow-lg hover:bg-[var(--brand-hover)] transition-all"
-            >
-              <ArrowDown size={13} />
-              {newMsgHint > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px]">
-                  {newMsgHint > 9 ? "9+" : newMsgHint}
-                </span>
-              )}
-            </button>
-          </div>
-        )}
+      {/* Jump-to-bottom floating button (outside scroll flow so it never shifts scrollHeight) */}
+      {showJumpBtn && (
+        <div className="absolute bottom-4 inset-x-0 flex justify-center z-30 pointer-events-none">
+          <button
+            onClick={jumpToBottom}
+            className="pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-[var(--brand)] text-white shadow-lg hover:bg-[var(--brand-hover)] transition-all"
+          >
+            <ArrowDown size={13} />
+            {newMsgHint > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px]">
+                {newMsgHint > 9 ? "9+" : newMsgHint}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
 
-        {/* Image lightbox */}
+      {/* Image lightbox */}
         <Modal
           open={!!previewImage}
           onOpenChange={(o) => !o && setPreviewImage(null)}
@@ -529,7 +633,7 @@ const ChatPanel = forwardRef<HTMLDivElement, Props>(
       </div>
     );
   },
-);
+));
 
 ChatPanel.displayName = "ChatPanel";
 
@@ -579,9 +683,16 @@ function ExecutionTreeToggle({ sessionId }: { sessionId: string }) {
 }
 export default ChatPanel;
 
-const VisibleMessage = memo(function VisibleMessage({ item, sessionId, onVisibleImage, children }: {
-  item: ChatMessage | ChatMessage[]; sessionId?: string | null;
-  onVisibleImage?: (id: number, sessionId: string) => void; children: React.ReactNode;
+const VisibleMessage = memo(function VisibleMessage({
+  item,
+  sessionId,
+  onVisibleImage,
+  msgProps,
+}: {
+  item: ChatMessage | ChatMessage[];
+  sessionId?: string | null;
+  onVisibleImage?: (id: number, sessionId: string) => void;
+  msgProps: React.ComponentProps<typeof MessageItem>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const ids = Array.isArray(item)
@@ -598,5 +709,5 @@ const VisibleMessage = memo(function VisibleMessage({ item, sessionId, onVisible
     observer.observe(element);
     return () => observer.disconnect();
   }, [ids, sessionId, onVisibleImage]);
-  return <div ref={ref}>{children}</div>;
+  return <div ref={ref}><MessageItem {...msgProps} /></div>;
 });

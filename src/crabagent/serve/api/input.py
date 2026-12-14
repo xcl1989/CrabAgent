@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 
 INPUT_TTL_SECONDS = 300
 
-# input_id → (future, question, options, session_id)
-_pending_inputs: dict[str, tuple[asyncio.Future[str], str, list[str] | None, str]] = {}
+# input_id → (future, event_data)
+_pending_inputs: dict[str, tuple[asyncio.Future[str], dict]] = {}
 
 
 async def request_user_input(
@@ -36,12 +36,30 @@ async def request_user_input(
 ) -> asyncio.Future[str]:
     input_id = uuid.uuid4().hex[:12]
     future: asyncio.Future[str] = asyncio.Future()
-    _pending_inputs[input_id] = (future, question, options, session_id)
+    setattr(future, "_input_id", input_id)
 
     # ``recommended`` must be one of the offered choices; otherwise it is
     # meaningless to the UI and misleading to the user.
     if recommended is not None and options and recommended not in options:
         recommended = None
+
+    data: dict = {
+        "input_id": input_id,
+        "question": question,
+        "session_id": session_id,
+    }
+    if options:
+        data["options"] = options
+    if multiple:
+        data["multiple"] = True
+    if recommended:
+        data["recommended"] = recommended
+    if header:
+        data["header"] = header
+    if origin:
+        data["origin"] = origin
+
+    _pending_inputs[input_id] = (future, dict(data))
 
     # Trusted work system: persist a TaskRequest so the question survives
     # restarts; the Future above is only a live bridge.
@@ -90,21 +108,6 @@ async def request_user_input(
     except Exception:
         logger.debug("input push hook failed (non-fatal)", exc_info=True)
 
-    data: dict = {
-        "input_id": input_id,
-        "question": question,
-        "session_id": session_id,
-    }
-    if options:
-        data["options"] = options
-    if multiple:
-        data["multiple"] = True
-    if recommended:
-        data["recommended"] = recommended
-    if header:
-        data["header"] = header
-    if origin:
-        data["origin"] = origin
     await event_bus.emit(
         AgentEvent(
             type=EventType.USER_INPUT_REQUEST,
@@ -112,6 +115,22 @@ async def request_user_input(
         )
     )
     return future
+
+
+async def expire_pending_input(input_id: str, session_id: str, event_bus: EventBus) -> None:
+    """Clean up a timed-out or cancelled input request and notify live UIs."""
+    _pending_inputs.pop(input_id, None)
+    await event_bus.emit(
+        AgentEvent(
+            type=EventType.REQUEST_RESOLVED,
+            data={
+                "request_key": input_id,
+                "request_type": "input",
+                "status": "expired",
+                "session_id": session_id,
+            },
+        )
+    )
 
 
 def pop_pending(input_id: str) -> asyncio.Future[str] | None:
@@ -126,17 +145,10 @@ def get_pending_for_session(session_id: str) -> list[dict]:
     so that page refresh doesn't lose the input UI.
     """
     result = []
-    for input_id, (future, question, options, sid) in _pending_inputs.items():
-        if sid != session_id or future.done():
+    for input_id, (future, payload) in _pending_inputs.items():
+        if payload.get("session_id") != session_id or future.done():
             continue
-        item: dict = {
-            "input_id": input_id,
-            "question": question,
-            "session_id": sid,
-        }
-        if options:
-            item["options"] = options
-        result.append(item)
+        result.append(dict(payload))
     return result
 
 

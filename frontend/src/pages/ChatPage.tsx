@@ -1,5 +1,4 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import ChatInput from "../components/ChatInput";
 import {
@@ -58,7 +57,7 @@ import WorkspaceSwitcher from "../components/WorkspaceSwitcher";
 import ModelSelector from "../components/ModelSelector";
 import AcpModelPicker from "../components/AcpModelPicker";
 import { resolveAcpModel } from "../lib/acpModel";
-import { Modal, Button } from "../components/ui";
+import { Modal, Button, toast } from "../components/ui";
 import { useChatState } from "../hooks/useChatState";
 import { useAgentRunBoard } from "../hooks/useAgentRunBoard";
 import { useModelSelector } from "../hooks/useModelSelector";
@@ -77,6 +76,22 @@ import { SSEEvent } from "../api/events";
 import * as documentsApi from "../api/documents";
 
 interface Props {
+}
+
+type WorkspaceType = "document" | "code" | "prototype" | "meeting" | "markdown" | "browser";
+
+const CODE_EXTS = new Set([
+  "py", "ts", "tsx", "js", "jsx", "json", "go", "rs", "java",
+  "c", "cpp", "h", "css", "scss", "vue", "svelte", "sh", "bash",
+  "yaml", "yml", "toml", "sql", "txt", "xml",
+]);
+
+function detectWorkspaceType(name: string): WorkspaceType {
+  const ext = name.split(".").pop()?.toLowerCase() || "";
+  if (ext === "html") return "prototype";
+  if (ext === "md") return "markdown";
+  if (CODE_EXTS.has(ext)) return "code";
+  return "document";
 }
 
 const STARTER_PROMPTS = [
@@ -157,8 +172,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const SESSION_LIST_W = 256; // w-64 = 16rem = 256px
   const CHAT_MIN_W = 380;
 
-  /** Dynamic max: viewport minus sidebar minus minimum chat width */
-  const docPanelMax = () => window.innerWidth - SESSION_LIST_W - CHAT_MIN_W;
+  /** Dynamic max: viewport minus sidebar minus minimum chat width (clamped >= DOC_PANEL_MIN) */
+  const docPanelMax = () => Math.max(DOC_PANEL_MIN, window.innerWidth - SESSION_LIST_W - CHAT_MIN_W);
 
   const [docPanelWidth, setDocPanelWidth] = useState<number>(() => {
     try {
@@ -170,6 +185,56 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     } catch {}
     return Math.min(DOC_PANEL_DEFAULT, docPanelMax());
   });
+
+  // Work mode left chat sidebar width (resizable + persistent)
+  const WORK_CHAT_MIN = 280;
+  const WORK_CHAT_MAX = 600;
+  const WORK_CHAT_STORAGE_KEY = "crabagent_work_chat_width";
+  const [workChatWidth, setWorkChatWidth] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem(WORK_CHAT_STORAGE_KEY);
+      if (saved) {
+        const w = parseInt(saved, 10);
+        if (w >= WORK_CHAT_MIN && w <= WORK_CHAT_MAX) return w;
+      }
+    } catch {}
+    return 350;
+  });
+  const workChatWidthRef = useRef(workChatWidth);
+  workChatWidthRef.current = workChatWidth;
+
+  const handleWorkChatResizeStart = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = workChatWidthRef.current;
+    const overlay = document.createElement("div");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:9999;cursor:col-resize;";
+    document.body.appendChild(overlay);
+    const handleMove = (ev: MouseEvent) => {
+      const maxW = Math.min(WORK_CHAT_MAX, Math.max(WORK_CHAT_MIN, window.innerWidth - 420));
+      const next = Math.min(maxW, Math.max(WORK_CHAT_MIN, startWidth + (ev.clientX - startX)));
+      setWorkChatWidth(next);
+    };
+    const handleUp = () => {
+      document.removeEventListener("mousemove", handleMove);
+      document.removeEventListener("mouseup", handleUp);
+      overlay.remove();
+      setWorkChatWidth((w) => {
+        try { localStorage.setItem(WORK_CHAT_STORAGE_KEY, String(w)); } catch {}
+        return w;
+      });
+    };
+    document.addEventListener("mousemove", handleMove);
+    document.addEventListener("mouseup", handleUp);
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      setDocPanelWidth((w) => Math.min(docPanelMax(), Math.max(DOC_PANEL_MIN, w)));
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const [docPanelMaximized, setDocPanelMaximized] = useState(false);
 
@@ -184,7 +249,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   });
   const [mobileWorkChat, setMobileWorkChat] = useState(false);
   const [pendingHighlight, setPendingHighlight] = useState<{ path?: string; text?: string } | null>(null);
-  type WorkspaceType = "document" | "code" | "prototype" | "meeting" | "markdown" | "browser";
   const [workspaceType, setWorkspaceType] = useState<WorkspaceType>("document");
   const [meetingActive, setMeetingActive] = useState(false);
   const [fileTreeRefreshKey, setFileTreeRefreshKey] = useState(0);
@@ -192,6 +256,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const [statsTick, setStatsTick] = useState(0);
 
   const handleStartMeeting = useCallback(() => {
+    setBrowserMode(false);
     setMeetingActive(true);
     setWorkspaceType("meeting");
     setMode("work");
@@ -257,6 +322,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     const { type, data } = event;
     if (type === "doc_op_start") {
       const file = (data.file as string) || "unknown";
+      setMeetingActive(false);
+      setBrowserMode(false);
+      setWorkspaceType("document");
+      setCurrentDocPath(file);
       setDocState({
         fileName: file.split("/").pop() || file,
         filePath: file,
@@ -315,6 +384,12 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       // 该次 LLM 调用 / 轮次的 token usage 刚落库，触发统计条防抖刷新
       setStatsTick((k) => k + 1);
     }
+    if (event.type === "tool_result") {
+      const toolName = String(event.data?.name || "");
+      if (["write", "edit", "write_file", "edit_file", "bash", "office_edit", "office_create", "office_batch_edit"].includes(toolName)) {
+        setFileTreeRefreshKey((k) => k + 1);
+      }
+    }
     if (event.type.startsWith("goal_")) {
       const snapshot = event.data.goal as GoalData | undefined;
       // Completed or archived goals should not continue occupying the chat header.
@@ -339,6 +414,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     setMessages,
     sending,
     setSending,
+    loadingMessages,
     connected,
     activeBranch,
     replaying,
@@ -396,11 +472,15 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     });
   }, [handleExternalOpenSession]);
 
-  // ── Open Office document from file tree ───────────────────────
+  // ── Open document / code / HTML / Markdown from file tree ──────
   const handleOpenDoc = useCallback(async (path: string, name: string) => {
     const ws = activeSession?.workspace || workspace || "";
-    // HTML and Markdown files go directly to their workspace mode, no doc preview
-    if (name.toLowerCase().endsWith(".html") || name.toLowerCase().endsWith(".md")) {
+    const detected = detectWorkspaceType(name);
+    setMeetingActive(false);
+    setBrowserMode(false);
+    setWorkspaceType(detected);
+    // Code, HTML, and Markdown files open directly in their dedicated Work-mode panels
+    if (detected === "code" || detected === "prototype" || detected === "markdown") {
       setCurrentDocPath(path);
       setDocState(null);
       setMode("work");
@@ -452,6 +532,19 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       } : prev);
     }
   }, [activeSession?.workspace, workspace]);
+
+  // Reset open workspace panels when switching workspaces so stale files don't linger
+  const prevWorkspaceRef = useRef(workspace);
+  useEffect(() => {
+    if (prevWorkspaceRef.current === workspace) return;
+    prevWorkspaceRef.current = workspace;
+    setDocState(null);
+    setCurrentDocPath(null);
+    setMeetingActive(false);
+    setBrowserMode(false);
+    setWorkspaceType("document");
+    clearAgentRunBoard();
+  }, [workspace, clearAgentRunBoard]);
 
   // Sync active session ID to parent (for NavBar language switcher reset)
   useEffect(() => {
@@ -644,6 +737,38 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const [showWorkFiles, setShowWorkFiles] = useState(false);
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [pendingFiles, setPendingFiles] = useState<{ name: string; path: string; size: number }[]>([]);
+  const [draftText, setDraftText] = useState("");
+  const draftsBySessionRef = useRef<
+    Map<string, { text: string; images: string[]; files: { name: string; path: string; size: number }[] }>
+  >(new Map());
+  const prevDraftSessionRef = useRef<string | null>(null);
+  const draftStateRef = useRef({ text: draftText, images: pendingImages, files: pendingFiles });
+  draftStateRef.current = { text: draftText, images: pendingImages, files: pendingFiles };
+
+  // Save/restore composer draft & attachments per session so switching sessions
+  // never leaks drafts across conversations and toggling Chat↔Work never loses them.
+  useEffect(() => {
+    const nextSid = activeSession?.session_id ?? null;
+    const prevSid = prevDraftSessionRef.current;
+    if (prevSid === nextSid) return;
+    if (prevSid) {
+      const cur = draftStateRef.current;
+      if (cur.text || cur.images.length > 0 || cur.files.length > 0) {
+        draftsBySessionRef.current.set(prevSid, {
+          text: cur.text,
+          images: [...cur.images],
+          files: [...cur.files],
+        });
+      } else {
+        draftsBySessionRef.current.delete(prevSid);
+      }
+    }
+    prevDraftSessionRef.current = nextSid;
+    const restored = nextSid ? draftsBySessionRef.current.get(nextSid) : undefined;
+    setDraftText(restored?.text ?? "");
+    setPendingImages(restored?.images ?? []);
+    setPendingFiles(restored?.files ?? []);
+  }, [activeSession?.session_id]);
   // 工作模式侧栏与主聊天区各渲染一份 Agent/Effort 工具栏，分别持有锚点 ref；
   // FloatingMenu 经 portal 渲染到 body，portal 菜单 ref 用于外点关闭判断。
   const sidebarAgentRef = useRef<HTMLDivElement>(null);
@@ -657,6 +782,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus[]>([]);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [noProviderDismissed, setNoProviderDismissed] = useState(false);
 
   useEffect(() => {
     mcpServersApi.listMcpServers().then(setMcpServers);
@@ -702,6 +828,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
   useEffect(() => {
     const interval = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
       mcpServersApi.getMcpStatus().then(setMcpStatus).catch(() => {});
     }, 60000);
     return () => clearInterval(interval);
@@ -717,9 +844,9 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         target.isContentEditable;
       if (e.key === "/" && !isTyping) {
         e.preventDefault();
-        document.querySelector<HTMLTextAreaElement>('[placeholder="Type a message…"]')?.focus();
+        document.querySelector<HTMLTextAreaElement>('[data-chat-input="true"]')?.focus();
       }
-      if ((e.metaKey || e.ctrlKey) && e.key === "k") {
+      if ((e.metaKey || e.ctrlKey) && e.key === "k" && !isTyping) {
         e.preventDefault();
         onNewSession();
       }
@@ -833,20 +960,36 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const _TEXT_EXTS = [".pdf", ".csv", ".txt", ".md", ".json", ".xml", ".html", ".htm", ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sql", ".r", ".rb", ".php", ".css", ".scss", ".vue", ".svelte"];
 
   const processImageFile = (file: File) => {
-    if (pendingImages.length >= 5) return;
-    if (file.size > 5 * 1024 * 1024) return;
     if (!file.type.startsWith("image/")) return;
+    if (file.size > 5 * 1024 * 1024) {
+      toast.error(t("chat.imageTooLarge", "Image exceeds 5MB limit"));
+      return;
+    }
     const reader = new FileReader();
     reader.onload = (e) => {
       const dataUrl = e.target?.result as string;
-      if (dataUrl) setPendingImages((prev) => [...prev, dataUrl]);
+      if (!dataUrl) return;
+      let exceeded = false;
+      setPendingImages((prev) => {
+        if (prev.length >= 5) {
+          exceeded = true;
+          return prev;
+        }
+        return [...prev, dataUrl];
+      });
+      if (exceeded) {
+        toast.warning(t("chat.tooManyImages", "Up to 5 images per message"));
+      }
     };
     reader.readAsDataURL(file);
   };
 
   const processDocFile = async (file: File) => {
     const ext = "." + file.name.split(".").pop()?.toLowerCase();
-    if (!_OFFICE_EXTS.includes(ext) && !_TEXT_EXTS.includes(ext)) return;
+    if (!_OFFICE_EXTS.includes(ext) && !_TEXT_EXTS.includes(ext)) {
+      toast.warning(t("chat.unsupportedFileType", { name: file.name, defaultValue: `Unsupported file type: ${file.name}` }));
+      return;
+    }
 
     try {
       const { uploadFile } = await import("../api/files");
@@ -857,6 +1000,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       ]);
     } catch (e) {
       console.error("File upload failed:", e);
+      toast.error(e instanceof Error ? e.message : t("chat.uploadFailed", "File upload failed"));
     }
   };
 
@@ -887,7 +1031,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
   const handleFileUpload = () => {
     const el = document.createElement("input");
     el.type = "file";
-    el.accept = "image/*,.docx,.xlsx,.pptx,.pdf,.csv,.txt,.md,.json,.xml,.html,.htm";
+    el.accept = ["image/*", ..._OFFICE_EXTS, ..._TEXT_EXTS].join(",");
     el.multiple = true;
     el.onchange = (e) => {
       const files = (e.target as HTMLInputElement).files;
@@ -916,9 +1060,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     return matches;
   };
 
-  const doSend = async (text: string, images: string[], files: { name: string; path: string; size: number }[] = []) => {
+  const doSend = async (rawText: string, images: string[], files: { name: string; path: string; size: number }[] = []) => {
     if (!activeSession) return;
     const wasSending = sending;
+    let text = rawText;
 
     // Append file references to the prompt text
     if (files.length > 0) {
@@ -926,10 +1071,11 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       text = text + (text ? "\n\n" : "") + `📎 附件：\n${fileList}\n\n请先读取附件内容，然后根据我的请求处理。`;
     }
 
+    const localId = `u-${Date.now()}`;
     setMessages((prev) => [
       ...prev,
       {
-        id: `u-${Date.now()}`,
+        id: localId,
         role: "user",
         content: text,
         images: images.length > 0 ? images : undefined,
@@ -951,7 +1097,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
           text = `[delegate_parallel] tasks=${JSON.stringify(tasksJson)}\n\nOriginal request: ${text}`;
         }
       }
-      await sessionsApi.sendPrompt(
+      const result = await sessionsApi.sendPrompt(
         activeSession.session_id,
         text || "Please analyze this image",
         promptModel,
@@ -963,8 +1109,19 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         mode === "work" ? workspaceType : undefined,
         mode === "work" && workspaceType !== "browser",
       );
+      // Adopt persisted user_message_id so post-run DB sync & abort reload keep
+      // the same React key and never duplicate the user bubble.
+      if (result?.user_message_id) {
+        const dbId = `db-${result.user_message_id}`;
+        setMessages((prev) => prev.map((m) => (m.id === localId ? { ...m, id: dbId } : m)));
+      }
     } catch (error) {
       if (!wasSending) setSending(false);
+      // Roll back the failed optimistic bubble and restore composer draft/attachments
+      setMessages((prev) => prev.filter((m) => m.id !== localId));
+      setDraftText((cur) => cur || rawText);
+      if (images.length > 0) setPendingImages((cur) => (cur.length > 0 ? cur : images));
+      if (files.length > 0) setPendingFiles((cur) => (cur.length > 0 ? cur : files));
       toast.error(error instanceof Error ? error.message : "Message could not be sent");
     }
   };
@@ -975,6 +1132,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
     const goalCommand = text.trim().match(/^\/goal(?:\s+([\s\S]+))?$/);
     if (goalCommand) {
+      setDraftText("");
       if (goalCommand[1]) {
         await saveGoal({
           objective: goalCommand[1].trim(),
@@ -988,7 +1146,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       return;
     }
 
-    // Check locale mismatch
+    // Check locale mismatch (keep draft & attachments intact until user confirms)
     const currentLocale = i18n.language;
     if (activeSession.prompt_locale && activeSession.prompt_locale !== currentLocale) {
       setLocaleMismatch({ pendingText: text, pendingImages: [...pendingImages], pendingFiles: [...pendingFiles] });
@@ -997,10 +1155,29 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
     const images = [...pendingImages];
     const files = [...pendingFiles];
+    setDraftText("");
     setPendingImages([]);
     setPendingFiles([]);
+    draftsBySessionRef.current.delete(activeSession.session_id);
     doSend(text, images, files);
   };
+
+  const handleRetryLast = useCallback(() => {
+    if (!activeSession || sending) return;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === "user" && messages[i].content) {
+        void doSend(messages[i].content, messages[i].images ?? [], []);
+        return;
+      }
+    }
+  }, [activeSession, sending, messages]);
+
+  const handleEditMessage = useCallback((content: string) => {
+    setDraftText(content);
+    setTimeout(() => {
+      document.querySelector<HTMLTextAreaElement>('[data-chat-input="true"]')?.focus();
+    }, 0);
+  }, []);
 
   const handleSendWithLocale = async () => {
     if (!activeSession || !localeMismatch || localeSendInProgress.current) return;
@@ -1011,8 +1188,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         ({ pendingText, pendingImages, pendingFiles }) => doSend(pendingText, pendingImages, pendingFiles),
         () => {
           setActiveSession({ ...activeSession, prompt_locale: locale });
+          setDraftText("");
           setPendingImages([]);
           setPendingFiles([]);
+          draftsBySessionRef.current.delete(activeSession.session_id);
           setLocaleMismatch(null);
         });
     } catch (e) {
@@ -1033,10 +1212,15 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     );
     try {
       await sessionsApi.confirmTool(sid, confirmId, approved);
-    } catch {
-      // ignore
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.confirm_id === confirmId ? { ...m, confirmed: undefined } : m,
+        ),
+      );
+      toast.error(err instanceof Error ? err.message : t("chat.confirmFailed", "Confirmation failed or expired"));
     }
-  }, [activeSession?.session_id, setMessages]);
+  }, [activeSession?.session_id, setMessages, t]);
 
   const handleUserInput = useCallback(async (inputId: string, answer: string) => {
     const sid = activeSession?.session_id;
@@ -1048,10 +1232,15 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     );
     try {
       await sessionsApi.submitInput(sid, inputId, answer);
-    } catch {
-      // ignore
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.confirm_id === inputId ? { ...m, confirmed: undefined, input_answer: undefined } : m,
+        ),
+      );
+      toast.error(err instanceof Error ? err.message : t("chat.inputFailed", "Failed to submit answer"));
     }
-  }, [activeSession?.session_id, setMessages]);
+  }, [activeSession?.session_id, setMessages, t]);
 
   const handleSubAgentModalClose = useCallback(() => setViewingSubAgent(null), []);
 
@@ -1065,10 +1254,11 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       tasks.length === 1
         ? tasks[0].task
         : tasks.map((t) => `${t.agent_name}: ${t.task}`).join("; ");
+    const localId = `u-${Date.now()}`;
     setMessages((prev) => [
       ...prev,
       {
-        id: `u-${Date.now()}`,
+        id: localId,
         role: "user",
         content: `${names} ${taskDesc}`,
       },
@@ -1081,26 +1271,42 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       } else {
         promptText = `[delegate_parallel] tasks=${JSON.stringify(tasks)}`;
       }
-      await sessionsApi.sendPrompt(activeSession.session_id, promptText, promptModel, undefined, selectedAgent, activeEffort, promptProvider);
-    } catch {
+      const res = await sessionsApi.sendPrompt(activeSession.session_id, promptText, promptModel, undefined, selectedAgent, activeEffort, promptProvider);
+      if (res?.user_message_id) {
+        const dbId = `db-${res.user_message_id}`;
+        setMessages((prev) => prev.map((m) => (m.id === localId ? { ...m, id: dbId } : m)));
+      }
+    } catch (err) {
       setSending(false);
+      setMessages((prev) => prev.filter((m) => m.id !== localId));
+      toast.error(err instanceof Error ? err.message : "Delegation failed");
     }
   };
 
   const handleExportReport = async () => {
     if (!activeSession) return;
     const token = localStorage.getItem("crab_token") || "";
-    const resp = await fetch(
-      `/api/sessions/${encodeURIComponent(activeSession.session_id)}/report?token=${encodeURIComponent(token)}`,
-    );
-    const text = await resp.text();
-    const blob = new Blob([text], { type: "text/markdown" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `crabagent-report-${activeSession.session_id.slice(0, 8)}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const resp = await fetch(
+        `/api/sessions/${encodeURIComponent(activeSession.session_id)}/report`,
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        },
+      );
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const text = await resp.text();
+      const blob = new Blob([text], { type: "text/markdown" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `crabagent-report-${activeSession.session_id.slice(0, 8)}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Export failed");
+    }
   };
 
   const quickActionPrompts: Record<string, string> = {
@@ -1137,8 +1343,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
           const dbId = `db-${result.user_message_id}`;
           setMessages((prev) => prev.map((m) => (m.id === localId ? { ...m, id: dbId } : m)));
         }
-      } catch {
+      } catch (err) {
         setSending(false);
+        setMessages((prev) => prev.filter((m) => m.id !== localId));
+        toast.error(err instanceof Error ? err.message : "Quick action failed");
       }
     },
     [activeSession, selectedModel, models, selectedProvider, newSession, setMessages, setSending, setSelectedModel, quickActionPrompts, promptModel, promptProvider, selectedAgent, activeEffort],
@@ -1146,29 +1354,14 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
   const handleNotificationAction = useCallback(
     (n: { title: string; body: string }) => {
-      const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
-      if (textarea) {
-        const text = `${t("notification.emailAction")}\n\n${n.body}`;
-        const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-          window.HTMLTextAreaElement.prototype, "value"
-        )?.set;
-        nativeInputValueSetter?.call(textarea, text);
-        textarea.dispatchEvent(new Event("input", { bubbles: true }));
-        textarea.focus();
-      }
+      const text = `${n.title ? `${n.title}\n\n` : ""}${n.body}`;
+      setDraftText(text);
+      setTimeout(() => {
+        document.querySelector<HTMLTextAreaElement>('[data-chat-input="true"]')?.focus();
+      }, 0);
     },
     [],
   );
-
-  // ── Workspace type detection ──────────────────────────────
-  const CODE_EXTS = new Set(["py", "ts", "tsx", "js", "jsx", "json", "go", "rs", "java", "c", "cpp", "css", "scss", "vue", "svelte", "sh", "bash", "yaml", "yml", "toml", "sql"]);
-  const detectWorkspaceType = (name: string): WorkspaceType => {
-    const ext = name.split(".").pop()?.toLowerCase() || "";
-    if (ext === "html") return "prototype";
-    if (ext === "md") return "markdown";
-    if (CODE_EXTS.has(ext)) return "code";
-    return "document";
-  };
 
   useEffect(() => {
     if (currentDocPath) {
@@ -1270,8 +1463,17 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       {mode === "work" ? (
         /* ── WORK MODE ───────────────────────────────────────── */
         <>
-          {/* AI Chat — left sidebar (350px) */}
-          <div className={cn("w-[350px] shrink-0 min-h-0 overflow-hidden border-r border-[var(--border)] flex-col md:flex", mobileWorkChat ? "flex max-md:flex-1 max-md:w-0" : "hidden")}>
+          {/* AI Chat — left sidebar (resizable on desktop) */}
+          <div
+            className={cn("relative shrink-0 min-h-0 overflow-hidden border-r border-[var(--border)] flex-col md:flex", mobileWorkChat ? "flex max-md:flex-1 max-md:!w-0" : "hidden")}
+            style={{ width: workChatWidth }}
+          >
+            {/* Right-edge resize handle for Work-mode chat sidebar */}
+            <div
+              onMouseDown={handleWorkChatResizeStart}
+              className="hidden md:block absolute right-0 inset-y-0 w-1.5 z-20 cursor-col-resize hover:bg-[var(--brand)]/40 transition-colors"
+              title="拖拽调整宽度"
+            />
             <div className="flex-1 min-h-0 flex flex-col">
               {activeSession ? (
                 <>
@@ -1306,7 +1508,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     onToolConfirm={handleToolConfirm}
                     onUserInput={handleUserInput}
                     onBranch={handleBranch}
+                    onRetry={handleRetryLast}
+                    onEditMessage={handleEditMessage}
                     replaying={replaying}
+                    loadingMessages={loadingMessages}
                     externalSubAgentId={viewingSubAgent}
                     onSubAgentModalClose={handleSubAgentModalClose}
                     getSubAgentContent={getSubAgentContent}
@@ -1321,7 +1526,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                   >
                     <SessionStatsBar
                       sessionId={activeSession?.session_id ?? null}
-                      refreshKey={messages.length * 100 + (sending ? 1 : 0) + statsTick}
+                      refreshKey={(sending ? 1 : 0) + statsTick}
                     />
 
                     {/* Agent + Model selectors */}
@@ -1539,6 +1744,9 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                         showDelegate={true}
                         onGoalOpen={() => setGoalComposerOpen(true)}
                         hasGoal={!!goal}
+                        hasAttachments={pendingImages.length > 0 || pendingFiles.length > 0}
+                        value={draftText}
+                        onValueChange={setDraftText}
                       />
                     </div>
                   </div>
@@ -1589,7 +1797,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                 🌐 协作浏览器
               </button>
               <div className="flex-1 min-w-0" />
-              <WorkspaceSwitcher current={workspace} onChange={setWorkspace} />
+              <WorkspaceSwitcher current={workspace} onChange={setWorkspace} activeMonitors={activeMonitors} />
               <Button
                 size="icon"
                 variant="ghost"
@@ -1646,9 +1854,9 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     collaborationEnabled={collaborationEnabled}
                     collaborationBranch={activeBranch}
                     sessionId={activeSession?.session_id}
-                    key={currentDocPath}
                     initialPath={currentDocPath}
                     initialContent=""
+                    absolute={Boolean(activeSession?.workspace || workspace)}
                     workMode={true}
                   />
                 ) : workspaceType === "prototype" && currentDocPath ? (
@@ -1667,6 +1875,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     sessionId={activeSession?.session_id}
                     key={currentDocPath}
                     filePath={currentDocPath}
+                    absolute={Boolean(activeSession?.workspace || workspace)}
                     onClose={() => { setDocState(null); setCurrentDocPath(null); }}
                   />
                 ) : docState ? (
@@ -1677,7 +1886,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     doc={docState}
                     onClose={() => { setDocState(null); setCurrentDocPath(null); }}
                     maximized={false}
-                    onToggleMaximize={() => {}}
                     onDownload={() => {
                       if (docState?.filePath) {
                         const link = document.createElement("a");
@@ -1730,7 +1938,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                 sessionId={activeSession?.session_id || null}
                 workspace={activeSession?.workspace || workspace || undefined}
                 onOpenDoc={(path, name) => {
-                  setShowWorkFiles(false);
+                  if (window.innerWidth < 768) setShowWorkFiles(false);
                   handleOpenDoc(path, name);
                 }}
                 refreshTrigger={fileTreeRefreshKey}
@@ -1752,7 +1960,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
             >
               <Menu size={16} />
             </Button>
-            <WorkspaceSwitcher current={workspace} onChange={setWorkspace} />
+            <WorkspaceSwitcher current={workspace} onChange={setWorkspace} activeMonitors={activeMonitors} />
             <div className="flex-1 min-w-0">
               {activeSession && (
                 <div className="flex items-center gap-2">
@@ -1776,7 +1984,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                 </div>
               )}
             </div>
-            <NotificationBell onSwitchSession={onSelectSessionById} onNotificationAction={handleNotificationAction} />
+            <NotificationBell onSwitchSession={handleExternalOpenSession} onNotificationAction={handleNotificationAction} />
             {completedTasks.length > 0 && (
               <Button
                 size="icon"
@@ -1842,7 +2050,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
               onToolConfirm={handleToolConfirm}
               onUserInput={handleUserInput}
               onBranch={handleBranch}
+              onRetry={handleRetryLast}
+              onEditMessage={handleEditMessage}
               replaying={replaying}
+              loadingMessages={loadingMessages}
               externalSubAgentId={viewingSubAgent}
               onSubAgentModalClose={handleSubAgentModalClose}
               getSubAgentContent={getSubAgentContent}
@@ -1858,7 +2069,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
             >
               <SessionStatsBar
                 sessionId={activeSession?.session_id ?? null}
-                refreshKey={messages.length * 100 + (sending ? 1 : 0) + statsTick}
+                refreshKey={(sending ? 1 : 0) + statsTick}
               />
 
               {/* Agent + Model selectors */}
@@ -2076,6 +2287,9 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                   showDelegate={true}
                   onGoalOpen={() => setGoalComposerOpen(true)}
                   hasGoal={!!goal}
+                  hasAttachments={pendingImages.length > 0 || pendingFiles.length > 0}
+                  value={draftText}
+                  onValueChange={setDraftText}
                 />
               </div>
             </div>
@@ -2103,8 +2317,13 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                 {STARTER_PROMPTS.map((p, i) => (
                   <button
                     key={i}
-                    onClick={() => {
-                      onNewSession();
+                    onClick={async () => {
+                      const prompt = t(p.promptKey);
+                      await onNewSession();
+                      setDraftText(prompt);
+                      setTimeout(() => {
+                        document.querySelector<HTMLTextAreaElement>('[data-chat-input="true"]')?.focus();
+                      }, 50);
                     }}
                     className={cn(
                       "flex items-center gap-2 px-3 py-2.5 rounded-xl text-left",
@@ -2230,27 +2449,29 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         refreshKey={todoRefreshKey}
       />
 
-      {/* No provider overlay */}
-      {!providersLoading && providers.length === 0 && (
+      {/* No provider onboarding modal (dismissible so users can still open Settings or ACP Agents) */}
+      {!providersLoading && providers.length === 0 && !showProviders && !noProviderDismissed && (
         <Modal
           open={true}
-          onOpenChange={() => {}}
+          onOpenChange={(open) => { if (!open) setNoProviderDismissed(true); }}
           title={t("chatPage.welcome")}
           description={t("provider.addProvider")}
           size="sm"
-          hideClose
-          disableBackdropClose
           footer={
-            <Button variant="brand" onClick={() => setShowProviders(true)}>
-              Add Provider
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" onClick={() => setNoProviderDismissed(true)}>
+                {t("common.later", "Later")}
+              </Button>
+              <Button variant="brand" onClick={() => setShowProviders(true)}>
+                {t("provider.addProvider")}
+              </Button>
+            </div>
           }
         >
           <div className="text-center py-2">
             <div className="text-4xl mb-3">🔑</div>
             <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-              CrabAgent needs at least one LLM provider to function. Add your API
-              key to start chatting.
+              {t("provider.addProviderDesc", "Add at least one LLM provider to start chatting, or configure an external agent in Agents.")}
             </p>
           </div>
         </Modal>
@@ -2282,14 +2503,14 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       {showScheduledTasks && (
         <ScheduledTaskPanel
           onClose={() => setShowScheduledTasks(false)}
-          onSwitchSession={onSelectSessionById}
+          onSwitchSession={handleExternalOpenSession}
         />
       )}
 
       {showTasks && (
         <TaskPanel
           onClose={() => setShowTasks(false)}
-          onSwitchSession={onSelectSessionById}
+          onSwitchSession={handleExternalOpenSession}
         />
       )}
 
@@ -2383,8 +2604,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                 onClick={async () => {
                   const { pendingText, pendingImages: imgs, pendingFiles: files } = localeMismatch;
                   setLocaleMismatch(null);
+                  setDraftText("");
                   setPendingImages([]);
                   setPendingFiles([]);
+                  if (activeSession) draftsBySessionRef.current.delete(activeSession.session_id);
                   await doSend(pendingText, imgs, files);
                 }}
               >

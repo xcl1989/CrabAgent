@@ -25,6 +25,6 @@ it("reports partial synchronization failures while attempting all updates", asyn
   const confirm = [...element.querySelectorAll("button")].find((button) => button.textContent === "language.switchConfirm")!;
   await act(async () => confirm.click());
   expect(mocks.patch).toHaveBeenCalled(); expect(mocks.post).toHaveBeenCalled();
-  expect(mocks.error).toHaveBeenCalledWith("language.syncFailed");
+  expect(mocks.error).toHaveBeenCalledWith("language.syncFailed", expect.any(Object));
   await act(async () => root.unmount()); element.remove();
 });

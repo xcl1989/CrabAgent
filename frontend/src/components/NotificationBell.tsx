@@ -176,17 +176,32 @@ export default function NotificationBell({ onSwitchSession, onNotificationAction
   };
 
   const handleMarkRead = async (id: number) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+    setCount((c) => Math.max(0, c - 1));
     try {
       await markRead(id);
-      setCount((c) => Math.max(0, c - 1));
     } catch {
       /* ignore */
     }
   };
 
+  const handleSwitchSessionAndClose = (sid: string) => {
+    setOpen(false);
+    onSwitchSession(sid);
+  };
+
+  const handleActionAndClose = onNotificationAction
+    ? (n: Notification) => {
+        setOpen(false);
+        onNotificationAction(n);
+      }
+    : undefined;
+
   useEffect(() => {
     fetchUnread();
-    const interval = setInterval(fetchUnread, 30000);
+    const interval = setInterval(() => {
+      if (document.visibilityState !== "hidden") void fetchUnread();
+    }, 30000);
     return () => clearInterval(interval);
   }, []);
 
@@ -308,8 +323,8 @@ export default function NotificationBell({ onSwitchSession, onNotificationAction
                 <NotificationCard
                   key={n.id}
                   n={n}
-                  onSwitchSession={onSwitchSession}
-                  onNotificationAction={onNotificationAction}
+                  onSwitchSession={handleSwitchSessionAndClose}
+                  onNotificationAction={handleActionAndClose}
                   onMarkRead={handleMarkRead}
                 />
               ))

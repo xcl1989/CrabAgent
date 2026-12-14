@@ -17,8 +17,14 @@ import {
 } from "lucide-react";
 import { FileEntry, createEntry, deleteFile, getDownloadUrl, getTree, isImageFile, moveEntries, renameFile } from "../api/files";
 import { cn } from "../lib/cn";
+import { ConfirmDialog, toast } from "./ui";
 
-const WORKSPACE_EXTENSIONS = new Set([".xlsx", ".docx", ".pptx", ".html", ".md"]);
+const WORKSPACE_EXTENSIONS = new Set([
+  ".xlsx", ".docx", ".pptx", ".html", ".md",
+  ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".go", ".rs", ".java",
+  ".c", ".cpp", ".h", ".css", ".scss", ".vue", ".svelte", ".sh", ".bash",
+  ".yaml", ".yml", ".toml", ".sql", ".txt", ".xml",
+]);
 
 function opensInWorkspace(name: string): boolean {
   const dot = name.lastIndexOf(".");
@@ -71,6 +77,7 @@ export default function FileTree({
   const [rootDragOver, setRootDragOver] = useState(false);
   const [activeDirectory, setActiveDirectory] = useState<string | null>(null);
   const [draggedPaths, setDraggedPaths] = useState<string[]>([]);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   const selectedPaths = useMemo(() => [...selected], [selected]);
   const refresh = useCallback(() => onRefresh?.(), [onRefresh]);
@@ -175,10 +182,29 @@ export default function FileTree({
           onCreateChange={setNewFolderName}
           onCreate={createFolder}
           onCancelCreate={() => setCreatingAt(null)}
-          onDelete={async (path) => { if (confirm("确定删除此项目吗？")) { await deleteFile(path, absolute); refresh(); } }}
+          onDelete={(path) => setDeleteTarget(path)}
+          onRefresh={refresh}
           onOpenDoc={onOpenDoc}
         />
       )}
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title="删除项目"
+        description={deleteTarget ? `确定删除 ${deleteTarget.split("/").pop()} 吗？此操作无法撤销。` : ""}
+        confirmText="删除"
+        tone="danger"
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          try {
+            await deleteFile(deleteTarget, absolute);
+            setDeleteTarget(null);
+            refresh();
+          } catch (cause) {
+            toast.error(cause instanceof Error ? cause.message : "删除失败");
+          }
+        }}
+      />
     </div>
   );
 }
@@ -194,14 +220,14 @@ function NewFolderInput({ value, busy, onChange, onSubmit, onCancel }: { value: 
 
 function TreeItems(props: {
   entries: FileEntry[]; depth: number; absolute: boolean; rootPath: string; selected: Set<string>; selectedPath: string | null; busy: boolean; creatingAt: string | null; newFolderName: string;
-  onSelect: (entry: FileEntry, event: React.MouseEvent | React.DragEvent) => void; onDragPaths: (paths: string[]) => void; onMove: (destination: string) => void; onCreateAt: (path: string) => void; onCreateChange: (value: string) => void; onCreate: () => void; onCancelCreate: () => void; onDelete: (path: string) => void; onOpenDoc?: (path: string, name: string) => void;
+  onSelect: (entry: FileEntry, event: React.MouseEvent | React.DragEvent) => void; onDragPaths: (paths: string[]) => void; onMove: (destination: string) => void; onCreateAt: (path: string) => void; onCreateChange: (value: string) => void; onCreate: () => void; onCancelCreate: () => void; onDelete: (path: string) => void; onRefresh?: () => void; onOpenDoc?: (path: string, name: string) => void;
 }) {
   return <>{sortEntries(props.entries).map((entry) => <TreeNode key={entry.path} entry={entry} {...props} />)}</>;
 }
 
-function TreeNode({ entry, entries: _entries, depth, absolute, rootPath, selected, selectedPath, busy, creatingAt, newFolderName, onSelect, onDragPaths, onMove, onCreateAt, onCreateChange, onCreate, onCancelCreate, onDelete, onOpenDoc }: {
+function TreeNode({ entry, entries: _entries, depth, absolute, rootPath, selected, selectedPath, busy, creatingAt, newFolderName, onSelect, onDragPaths, onMove, onCreateAt, onCreateChange, onCreate, onCancelCreate, onDelete, onRefresh, onOpenDoc }: {
   entry: FileEntry; entries: FileEntry[]; depth: number; absolute: boolean; rootPath: string; selected: Set<string>; selectedPath: string | null; busy: boolean; creatingAt: string | null; newFolderName: string;
-  onSelect: (entry: FileEntry, event: React.MouseEvent | React.DragEvent) => void; onDragPaths: (paths: string[]) => void; onMove: (destination: string) => void; onCreateAt: (path: string) => void; onCreateChange: (value: string) => void; onCreate: () => void; onCancelCreate: () => void; onDelete: (path: string) => void; onOpenDoc?: (path: string, name: string) => void;
+  onSelect: (entry: FileEntry, event: React.MouseEvent | React.DragEvent) => void; onDragPaths: (paths: string[]) => void; onMove: (destination: string) => void; onCreateAt: (path: string) => void; onCreateChange: (value: string) => void; onCreate: () => void; onCancelCreate: () => void; onDelete: (path: string) => void; onRefresh?: () => void; onOpenDoc?: (path: string, name: string) => void;
 }) {
   const isDir = entry.type === "directory";
   const [expanded, setExpanded] = useState(false);
@@ -232,8 +258,10 @@ function TreeNode({ entry, entries: _entries, depth, absolute, rootPath, selecte
     const parent = entry.path.slice(0, entry.path.lastIndexOf("/") + 1);
     try {
       await renameFile(entry.path, `${parent}${nextName}`, absolute);
-      window.location.reload();
-    } catch {
+      setRenaming(false);
+      onRefresh?.();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "重命名失败");
       setRenaming(false);
     }
   };
@@ -275,7 +303,7 @@ function TreeNode({ entry, entries: _entries, depth, absolute, rootPath, selecte
       <button type="button" onClick={() => { setMenuPosition(null); onDelete(entry.path); }} className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--danger)] hover:bg-[var(--danger-bg)]"><Trash2 size={13} />删除</button>
     </div>}
     {isDir && expanded && <div>
-      {loading ? <div className="flex items-center gap-1 px-2 py-1 text-xs text-[var(--text-tertiary)]" style={{ paddingLeft: 22 + depth * 14 }}><Loader2 size={11} className="animate-spin" />加载中</div> : <TreeItems entries={children || []} depth={depth + 1} absolute={absolute} rootPath={rootPath} selected={selected} selectedPath={selectedPath} busy={busy} creatingAt={creatingAt} newFolderName={newFolderName} onSelect={onSelect} onDragPaths={onDragPaths} onMove={onMove} onCreateAt={onCreateAt} onCreateChange={onCreateChange} onCreate={onCreate} onCancelCreate={onCancelCreate} onDelete={onDelete} onOpenDoc={onOpenDoc} />}
+      {loading ? <div className="flex items-center gap-1 px-2 py-1 text-xs text-[var(--text-tertiary)]" style={{ paddingLeft: 22 + depth * 14 }}><Loader2 size={11} className="animate-spin" />加载中</div> : <TreeItems entries={children || []} depth={depth + 1} absolute={absolute} rootPath={rootPath} selected={selected} selectedPath={selectedPath} busy={busy} creatingAt={creatingAt} newFolderName={newFolderName} onSelect={onSelect} onDragPaths={onDragPaths} onMove={onMove} onCreateAt={onCreateAt} onCreateChange={onCreateChange} onCreate={onCreate} onCancelCreate={onCancelCreate} onDelete={onDelete} onRefresh={onRefresh} onOpenDoc={onOpenDoc} />}
       {creatingAt === entry.path && <NewFolderInput value={newFolderName} busy={busy} onChange={onCreateChange} onSubmit={onCreate} onCancel={onCancelCreate} />}
     </div>}
   </div>;

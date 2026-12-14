@@ -116,6 +116,34 @@ def describe(name: str, config: dict, *, enabled: bool, checked: str | None) -> 
     }
 
 
+def evaluate_availability(profile) -> str:
+    """Compute availability for an ``AgentProfile`` ORM row or agent dict.
+
+    Matches the desktop Agents API (``_agent_state``) so mobile capabilities
+    and handoff see the exact same ``ready`` / ``unchecked`` / ``disabled``
+    status as the desktop UI.
+    """
+    from crabagent.core.acp.manager import runtime_config_of
+
+    if isinstance(profile, dict):
+        name = str(profile.get("name") or "")
+        enabled = bool(profile.get("enabled", False))
+        checked = profile.get("acp_check")
+        raw_cfg = profile.get("runtime_config")
+    else:
+        name = str(getattr(profile, "name", "") or "")
+        enabled = bool(getattr(profile, "enabled", False))
+        checked = getattr(profile, "acp_check", None)
+        raw_cfg = getattr(profile, "runtime_config", None)
+    state = describe(
+        name,
+        runtime_config_of({"runtime_config": raw_cfg}),
+        enabled=enabled,
+        checked=checked,
+    )
+    return str(state["availability"])
+
+
 def gate(agent_def: dict) -> str | None:
     """Return a user-facing reason when this external agent must not run, else ``None``.
 

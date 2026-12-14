@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback } from "react";
+import { memo, useState, useRef, useCallback } from "react";
 import { ArrowUp, Square, Paperclip, Bot, Target } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button, Textarea } from "./ui";
@@ -6,7 +6,7 @@ import { Button, Textarea } from "./ui";
 interface Props {
   sending: boolean;
   replaying: boolean;
-  onSend: (text: string) => void;
+  onSend: (text: string) => void | boolean | Promise<void | boolean>;
   onAbort: () => void;
   onFileUpload: () => void;
   onFilePaste: (e: React.ClipboardEvent) => void;
@@ -14,9 +14,13 @@ interface Props {
   showDelegate?: boolean;
   onGoalOpen?: () => void;
   hasGoal?: boolean;
+  hasAttachments?: boolean;
+  /** Optional controlled draft value (e.g. per-session draft persistence) */
+  value?: string;
+  onValueChange?: (value: string) => void;
 }
 
-export default function ChatInput({
+function ChatInputBase({
   sending,
   replaying,
   onSend,
@@ -27,23 +31,40 @@ export default function ChatInput({
   showDelegate,
   onGoalOpen,
   hasGoal,
+  hasAttachments = false,
+  value,
+  onValueChange,
 }: Props) {
   const { t } = useTranslation();
-  const [input, setInput] = useState("");
+  const [internalInput, setInternalInput] = useState("");
+  const isControlled = value !== undefined;
+  const input = isControlled ? value : internalInput;
+  const setInput = useCallback(
+    (next: string) => {
+      if (isControlled) onValueChange?.(next);
+      else setInternalInput(next);
+    },
+    [isControlled, onValueChange],
+  );
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
 
+  const canSend = !replaying && (input.trim().length > 0 || hasAttachments);
+
   const handleSend = useCallback(() => {
     const text = input.trim();
-    if (!text) return;
-    onSend(text);
-    setInput("");
-  }, [input, onSend]);
+    if (!text && !hasAttachments) return;
+    const res = onSend(text);
+    // Controlled callers manage clearing on success/cancel; uncontrolled clears immediately
+    if (!isControlled && res !== false) {
+      setInternalInput("");
+    }
+  }, [input, hasAttachments, onSend, isControlled]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (e.key !== "Enter" || e.shiftKey) return;
-      if (e.nativeEvent.isComposing || isComposingRef.current) return;
+      if (e.nativeEvent.isComposing || isComposingRef.current || e.nativeEvent.keyCode === 229) return;
       e.preventDefault();
       handleSend();
     },
@@ -103,6 +124,7 @@ export default function ChatInput({
         placeholder={t("chat.placeholder")}
         disabled={replaying}
         ref={inputRef}
+        data-chat-input="true"
         autoGrow
         minRows={1}
         maxRows={6}
@@ -124,7 +146,7 @@ export default function ChatInput({
       <Button
         variant="brand"
         onClick={handleSend}
-        disabled={replaying || !input.trim()}
+        disabled={!canSend}
         className="h-9 w-9 sm:h-10 sm:w-10 shrink-0 ml-auto sm:ml-0"
         size="icon"
         title={t("common.send")}
@@ -135,3 +157,5 @@ export default function ChatInput({
     </>
   );
 }
+
+export default memo(ChatInputBase);

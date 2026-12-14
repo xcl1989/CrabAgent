@@ -101,7 +101,7 @@ export function MobileTimeline({ sessionId, onSessionChange }: Props) {
         ),
       );
     } catch {
-      setMessages([]);
+      // Keep last known messages on transient network failure
     }
   }, []);
 
@@ -199,7 +199,8 @@ export function MobileTimeline({ sessionId, onSessionChange }: Props) {
       );
       setTimeout(() => void refreshMessages(sessionId), 1200);
     } catch {
-      // 发送失败：把图片还回去，避免丢失
+      // 发送失败：把文本和图片都还回去，避免丢失
+      setInput((cur) => cur || text);
       setPendingImages((prev) => [...images, ...prev]);
     } finally {
       setSending(false);

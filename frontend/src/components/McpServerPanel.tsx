@@ -212,7 +212,7 @@ export default function McpServerPanel({
   const handleDelete = async (name: string) => {
     try {
       await mcpApi.deleteMcpServer(name);
-      toast.success(t("mcp.testSuccess"));
+      toast.success(t("mcp.deleted", "Server deleted"));
       onRefresh();
     } catch (e: unknown) {
       toast.error(t("mcp.error"), {
@@ -334,7 +334,9 @@ export default function McpServerPanel({
                             onClick={() => handleConnect(s.name)}
                             loading={isActing}
                           >
-                            {connStatus === "error" ? t("mcp.testFailed") : t("mcp.connected")}
+                            {connStatus === "error"
+                              ? t("mcp.reconnect", "Reconnect")
+                              : t("mcp.connect", "Connect")}
                           </Button>
                         )}
                         <Button
@@ -480,7 +482,7 @@ export default function McpServerPanel({
         description=""
         confirmText={t("common.delete")}
         tone="danger"
-        onConfirm={() => { if (deleteTarget) handleDelete(deleteTarget); }}
+        onConfirm={() => { if (deleteTarget) return handleDelete(deleteTarget); }}
       />
     </>
   );
