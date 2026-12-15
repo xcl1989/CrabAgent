@@ -1,3 +1,4 @@
+import ActivityKit
 import AVFoundation
 import Foundation
 import Speech
@@ -35,17 +36,26 @@ final class VoiceRecorder {
     /// Set when the fallback engine has to use server recognition.
     private(set) var onServer = false
     private(set) var audioLevel: Float = 0
+    /// Start timestamp for elapsed timer & Live Activity.
+    private(set) var startedAt: Date?
+    private(set) var elapsedSeconds: Int = 0
+    private(set) var liveActivityActive = false
 
     private let locale: Locale
     private var engine: AVAudioEngine?
     private var task: _Concurrency.Task<Void, Never>?
     private var analyzerTask: _Concurrency.Task<Void, Never>?
+    private var timerTask: _Concurrency.Task<Void, Never>?
     private var recognizer: SFSpeechRecognizer?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     /// Finishes the analyzer input stream; typed as a closure so the
     /// iOS-26-only `AnalyzerInput` never appears in a stored property.
     private var finishInput: (() -> Void)?
+    private var liveActivityID: String?
+    private var lastActivityUpdate: Date = .distantPast
+    private var interruptionObserver: NSObjectProtocol?
+    private var activeModeTitle = "语音速记"
 
     init(locale: Locale = .autoupdatingCurrent) {
         self.locale = locale
@@ -78,11 +88,14 @@ final class VoiceRecorder {
 
     // MARK: - Control
 
-    func start() async {
+    func start(modeTitle: String = "语音速记", enableLiveActivity: Bool = true) async {
         guard phase == .idle else { return }
+        activeModeTitle = modeTitle
         error = nil
         transcript = ""
         onServer = false
+        startedAt = nil
+        elapsedSeconds = 0
         phase = .requestingPermission
         switch await Self.requestPermissions() {
         case .granted: break
@@ -92,12 +105,20 @@ final class VoiceRecorder {
 
         do {
             try Self.configureAudioSession()
+            installInterruptionObserver()
             if #available(iOS 26, *) {
                 try await startAnalyzer()
             } else {
                 try startLegacy()
             }
+            let now = Date()
+            startedAt = now
+            startElapsedTimer(from: now)
+            if enableLiveActivity {
+                startLiveActivity(modeTitle: modeTitle, startedAt: now)
+            }
         } catch {
+            removeInterruptionObserver()
             Self.deactivateAudioSession()
             fail("无法开始录音：\(error.localizedDescription)")
         }
@@ -108,7 +129,11 @@ final class VoiceRecorder {
     /// `.soloAmbient` does not. Must run after both permissions are granted.
     private static func configureAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+        try session.setCategory(
+            .playAndRecord,
+            mode: .measurement,
+            options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+        )
         try session.setActive(true, options: .notifyOthersOnDeactivation)
     }
 
@@ -121,6 +146,8 @@ final class VoiceRecorder {
     func stop() async -> String {
         guard isRecording else { return transcript }
         phase = .finishing
+        timerTask?.cancel(); timerTask = nil
+        updateLiveActivity(isRecording: false, force: true)
         engine?.stop()
         engine = nil
         if #available(iOS 26, *) {
@@ -136,6 +163,9 @@ final class VoiceRecorder {
         request = nil
         phase = .idle
         isVolatile = false
+        startedAt = nil
+        removeInterruptionObserver()
+        endLiveActivity()
         Self.deactivateAudioSession()
         return transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -143,6 +173,7 @@ final class VoiceRecorder {
     func cancel() {
         task?.cancel(); task = nil
         analyzerTask?.cancel(); analyzerTask = nil
+        timerTask?.cancel(); timerTask = nil
         finishInput?(); finishInput = nil
         engine?.stop(); engine = nil
         request?.endAudio()
@@ -152,6 +183,10 @@ final class VoiceRecorder {
         transcript = ""
         phase = .idle
         isVolatile = false
+        startedAt = nil
+        elapsedSeconds = 0
+        removeInterruptionObserver()
+        endLiveActivity()
         Self.deactivateAudioSession()
     }
 
@@ -160,9 +195,127 @@ final class VoiceRecorder {
         phase = .idle
         task?.cancel(); task = nil
         analyzerTask?.cancel(); analyzerTask = nil
+        timerTask?.cancel(); timerTask = nil
         finishInput?(); finishInput = nil
         engine?.stop(); engine = nil
+        startedAt = nil
+        removeInterruptionObserver()
+        endLiveActivity()
         Self.deactivateAudioSession()
+    }
+
+    // MARK: - Background Interruption & Live Activity
+
+    private func startElapsedTimer(from start: Date) {
+        timerTask?.cancel()
+        timerTask = _Concurrency.Task { @MainActor [weak self] in
+            while !_Concurrency.Task.isCancelled {
+                try? await _Concurrency.Task.sleep(for: .seconds(1))
+                guard let self, self.isRecording else { break }
+                self.elapsedSeconds = max(0, Int(Date().timeIntervalSince(start)))
+            }
+        }
+    }
+
+    private func installInterruptionObserver() {
+        removeInterruptionObserver()
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            _Concurrency.Task { @MainActor [weak self] in
+                guard let self, self.isRecording, let typeRaw,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+                if type == .ended {
+                    let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+                    if options.contains(.shouldResume) {
+                        try? AVAudioSession.sharedInstance().setActive(true)
+                        try? self.engine?.start()
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeInterruptionObserver() {
+        if let obs = interruptionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            interruptionObserver = nil
+        }
+    }
+
+    private func startLiveActivity(modeTitle: String, startedAt: Date) {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let attrs = VoiceRecordingActivityAttributes(modeTitle: modeTitle)
+        let state = VoiceRecordingActivityAttributes.ContentState(
+            startedAt: startedAt,
+            isRecording: true,
+            charCount: 0,
+            preview: ""
+        )
+        if let act = try? Activity.request(
+            attributes: attrs,
+            content: .init(state: state, staleDate: nil),
+            pushType: nil
+        ) {
+            liveActivityID = act.id
+            liveActivityActive = true
+            lastActivityUpdate = Date()
+        }
+    }
+
+    private func updateLiveActivity(isRecording: Bool, force: Bool = false) {
+        guard let activityID = liveActivityID, let start = startedAt else { return }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastActivityUpdate) < 2.0 { return }
+        lastActivityUpdate = now
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = trimmed.count > 44 ? "…" + String(trimmed.suffix(44)) : trimmed
+        let state = VoiceRecordingActivityAttributes.ContentState(
+            startedAt: start,
+            isRecording: isRecording,
+            charCount: trimmed.count,
+            preview: tail
+        )
+        _Concurrency.Task {
+            await Self.applyLiveActivityUpdate(activityID: activityID, state: state)
+        }
+    }
+
+    private func endLiveActivity() {
+        guard let activityID = liveActivityID else { liveActivityActive = false; return }
+        liveActivityID = nil
+        liveActivityActive = false
+        let finalState = VoiceRecordingActivityAttributes.ContentState(
+            startedAt: startedAt ?? Date(),
+            isRecording: false,
+            charCount: transcript.count,
+            preview: ""
+        )
+        _Concurrency.Task {
+            await Self.applyLiveActivityEnd(activityID: activityID, state: finalState)
+        }
+    }
+
+    private nonisolated static func applyLiveActivityUpdate(
+        activityID: String,
+        state: VoiceRecordingActivityAttributes.ContentState
+    ) async {
+        if let act = Activity<VoiceRecordingActivityAttributes>.activities.first(where: { $0.id == activityID }) {
+            await act.update(ActivityContent(state: state, staleDate: nil))
+        }
+    }
+
+    private nonisolated static func applyLiveActivityEnd(
+        activityID: String,
+        state: VoiceRecordingActivityAttributes.ContentState
+    ) async {
+        if let act = Activity<VoiceRecordingActivityAttributes>.activities.first(where: { $0.id == activityID }) {
+            await act.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate)
+        }
     }
 
     // MARK: - iOS 26+: SpeechAnalyzer
@@ -251,9 +404,11 @@ final class VoiceRecorder {
                         committed += (committed.isEmpty ? "" : " ") + text
                         self.transcript = committed
                         self.isVolatile = false
+                        self.updateLiveActivity(isRecording: true)
                     } else {
                         self.transcript = committed + (committed.isEmpty ? "" : " ") + text
                         self.isVolatile = true
+                        self.updateLiveActivity(isRecording: true)
                     }
                 }
             } catch is CancellationError {
@@ -373,6 +528,7 @@ final class VoiceRecorder {
                 if let result {
                     self.transcript = result.bestTranscription.formattedString
                     self.isVolatile = !result.isFinal
+                    self.updateLiveActivity(isRecording: true)
                 }
                 if let error {
                     // The "no speech detected" case is a normal stop, not a failure.

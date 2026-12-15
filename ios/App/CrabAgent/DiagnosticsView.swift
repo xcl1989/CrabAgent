@@ -1,5 +1,6 @@
 import AgentCore
 import SwiftUI
+import UIKit
 import WorkStore
 
 /// Settings → 存储与维护.
@@ -8,18 +9,25 @@ import WorkStore
 struct DiagnosticsView: View {
     @Environment(AppModel.self) private var model
     @State private var stats: WorkStorageStats?
-    @State private var diskBytes: Int64 = 0
+    @State private var diskBytes: Int64?
     @State private var notice: String?
+    @State private var noticeIsError = false
+    @State private var copied = false
     @State private var busy = false
 
     var body: some View {
         List {
             Section("本机数据") {
-                LabeledContent("占用空间", value: ByteCountFormatter.string(fromByteCount: diskBytes, countStyle: .file))
+                LabeledContent("占用空间", value: diskBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "计算中…")
                 if let s = stats {
                     LabeledContent("对话 / 消息", value: "\(s.conversations) / \(s.messages)")
                     LabeledContent("待办 / 笔记", value: "\(s.todos) / \(s.notes)")
                     LabeledContent("文档 / 成果", value: "\(s.documents) / \(s.artifacts)")
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在统计本机数据…").font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -31,14 +39,30 @@ struct DiagnosticsView: View {
                 }
                 .disabled(busy)
 
+                Button {
+                    UIPasteboard.general.string = sanitizedReport()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    copied = true
+                    _Concurrency.Task {
+                        try? await _Concurrency.Task.sleep(for: .seconds(1.5))
+                        copied = false
+                    }
+                } label: {
+                    Label(copied ? "已复制诊断报告" : "复制诊断报告", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .disabled(diskBytes == nil)
+
                 ShareLink(item: sanitizedReport()) {
                     Label("导出诊断报告", systemImage: "square.and.arrow.up")
                 }
+                .disabled(diskBytes == nil)
             }
 
             if let notice {
                 Section {
-                    Text(notice).font(.footnote).foregroundStyle(.teal)
+                    Label(notice, systemImage: noticeIsError ? "exclamationmark.triangle" : "checkmark.circle")
+                        .font(.footnote)
+                        .foregroundStyle(noticeIsError ? .orange : .teal)
                 }
             }
         }
@@ -48,8 +72,13 @@ struct DiagnosticsView: View {
     }
 
     private func reload() async {
-        stats = await model.storageStats()
-        diskBytes = computeDirectoryBytes(model.container.supportDirectory)
+        let supportDir = model.container.supportDirectory
+        async let fetchedStats = model.storageStats()
+        async let computedBytes: Int64 = _Concurrency.Task.detached(priority: .utility) {
+            Self.computeDirectoryBytes(supportDir)
+        }.value
+        stats = await fetchedStats
+        diskBytes = await computedBytes
     }
 
     private func rebuildIndexes() async {
@@ -58,7 +87,8 @@ struct DiagnosticsView: View {
         let ok = await model.rebuildSearchIndex()
         SpotlightIndexer.reindexAll(notes: model.notes, conversations: model.activeConversations)
         await reload()
-        notice = ok ? "已重建搜索索引。" : "重建索引失败。"
+        noticeIsError = !ok
+        notice = ok ? "已重建搜索索引。" : "重建索引失败，请稍后重试。"
     }
 
     private func sanitizedReport() -> String {
@@ -67,7 +97,7 @@ struct DiagnosticsView: View {
         var lines = [
             "CrabAgent iOS Diagnostic Report (Sanitized)",
             "App Version: \(version) (\(build))",
-            "Disk Footprint: \(ByteCountFormatter.string(fromByteCount: diskBytes, countStyle: .file))",
+            "Disk Footprint: \(ByteCountFormatter.string(fromByteCount: diskBytes ?? 0, countStyle: .file))",
             "Configured Providers: \(model.providers.all.count)",
             "Paired Desktops: \(model.desktops.desktops.count)",
         ]
@@ -77,7 +107,7 @@ struct DiagnosticsView: View {
         return lines.joined(separator: "\n")
     }
 
-    private func computeDirectoryBytes(_ url: URL) -> Int64 {
+    private nonisolated static func computeDirectoryBytes(_ url: URL) -> Int64 {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
         var total: Int64 = 0

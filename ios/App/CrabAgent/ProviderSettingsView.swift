@@ -5,6 +5,7 @@ import SwiftUI
 struct ProviderSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var editing: ProviderInstance?
+    @State private var deleting: ProviderInstance?
     @State private var addingNew = false
 
     var body: some View {
@@ -37,8 +38,8 @@ struct ProviderSettingsView: View {
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                         }
                     }
-                    .swipeActions(edge: .trailing) {
-                        Button("删除", role: .destructive) { model.providers.remove(id: instance.id) }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button("删除", role: .destructive) { deleting = instance }
                     }
                     .swipeActions(edge: .leading) {
                         if !isDefault {
@@ -68,6 +69,19 @@ struct ProviderSettingsView: View {
         .sheet(item: $editing) { instance in
             ProviderEditorSheet(existing: instance)
         }
+        .confirmationDialog(
+            "删除供应商「\(deleting?.displayName ?? "")」？",
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("删除供应商与密钥", role: .destructive) {
+                if let target = deleting { model.providers.remove(id: target.id) }
+                deleting = nil
+            }
+            Button("取消", role: .cancel) { deleting = nil }
+        } message: {
+            Text("会从本机 Keychain 移除对应的 API Key，之后需重新填写。")
+        }
     }
 }
 
@@ -81,17 +95,37 @@ private struct ProviderEditorSheet: View {
     @State private var displayName = ""
     @State private var customBaseURL = ""
     @State private var apiKey = ""
+    @State private var showAPIKey = false
     @State private var defaultModel = ""
     @State private var reasoningEffort = ""
     @State private var contextLimitText = ""
     @State private var discoveredModels: [String] = []
     @State private var discovering = false
     @State private var probing = false
+    @State private var showingAllModels = false
+    @State private var fetchStatus: String?
+    @State private var fetchIsError = false
     @State private var statusMessage: String?
     @State private var statusIsError = false
 
     private var entries: [ProviderCatalog.Entry] { model.catalog.configurable }
     private var entry: ProviderCatalog.Entry? { model.catalog.entry(selectedType) }
+    private var isAlreadyDefault: Bool {
+        guard let existing else { return false }
+        return model.defaultProvider?.id == existing.id
+    }
+    private var hasStoredKey: Bool {
+        guard let existing else { return false }
+        return model.providers.hasSecret(existing)
+    }
+    private var contextLimitWarning: String? {
+        let raw = contextLimitText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        guard let value = Int(raw), value >= 4096 else {
+            return "上下文上限须为 ≥ 4096 的整数（单位：tokens），留空使用默认值。"
+        }
+        return nil
+    }
 
     var body: some View {
         NavigationStack {
@@ -99,7 +133,6 @@ private struct ProviderEditorSheet: View {
                 Section("供应商") {
                     if existing == nil {
                         Picker("类型", selection: $selectedType) {
-                            Text("选择…").tag("")
                             ForEach(entries) { Text($0.displayName).tag($0.type) }
                         }
                     } else {
@@ -110,14 +143,14 @@ private struct ProviderEditorSheet: View {
                             ForEach(entry.variants) { Text($0.displayName).tag($0.id) }
                         }
                     }
-                    TextField("显示名称", text: $displayName)
+                    TextField(entry?.displayName ?? "显示名称", text: $displayName)
                 }
 
                 if let entry {
-                    Section("连接与密钥") {
-                        let requiresCustomURL = entry.type == "custom" || entry.iosStatus == .gatewayRequired
+                    let requiresCustomURL = entry.type == "custom" || entry.iosStatus == .gatewayRequired
+                    Section {
                         TextField(
-                            requiresCustomURL ? "API 端点（如 https://…/v1）" : "自定义网关（可选，留空用官方地址）",
+                            requiresCustomURL ? "API 端点（必填，如 https://…/v1）" : "自定义网关（可选，留空用官方地址）",
                             text: $customBaseURL
                         )
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -125,12 +158,37 @@ private struct ProviderEditorSheet: View {
                         if !requiresCustomURL && customBaseURL.isEmpty {
                             Text("默认端点：\(entry.baseUrl(for: selectedVariant.isEmpty ? nil : selectedVariant))")
                                 .font(.caption2).foregroundStyle(.secondary)
+                        } else if let urlHint = urlValidationHint(for: entry) {
+                            Text(urlHint)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
                         }
-                        SecureField(existing == nil ? "API Key" : "API Key（留空保持不变）", text: $apiKey)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
-                    }
+                        HStack(spacing: 8) {
+                            Group {
+                                if showAPIKey {
+                                    TextField(hasStoredKey ? "API Key（留空保持不变）" : "API Key（必填）", text: $apiKey)
+                                } else {
+                                    SecureField(hasStoredKey ? "API Key（留空保持不变）" : "API Key（必填）", text: $apiKey)
+                                }
+                            }
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .privacySensitive()
 
-                    Section("模型与参数") {
+                            Button {
+                                showAPIKey.toggle()
+                            } label: {
+                                Image(systemName: showAPIKey ? "eye.slash" : "eye")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(showAPIKey ? "隐藏 API Key" : "显示 API Key")
+                        }
+                    } header: { Text("连接与密钥") }
+
+                    Section {
                         TextField("默认模型 ID", text: $defaultModel)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
 
@@ -145,11 +203,22 @@ private struct ProviderEditorSheet: View {
                         }
                         .disabled(discovering || resolvedAPIKey.isEmpty || resolvedURL(for: entry) == nil)
 
+                        if resolvedAPIKey.isEmpty || resolvedURL(for: entry) == nil {
+                            Text("先填写有效端点与 API Key，再拉取可用模型。")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+
+                        if let fetchStatus {
+                            Text(fetchStatus)
+                                .font(.caption)
+                                .foregroundStyle(fetchIsError ? .orange : .teal)
+                        }
+
                         let suggestions = mergedModelChoices(entry: entry)
                         if !suggestions.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    ForEach(suggestions.prefix(20), id: \.self) { m in
+                                    ForEach(suggestions.prefix(12), id: \.self) { m in
                                         Button {
                                             defaultModel = m
                                         } label: {
@@ -161,22 +230,43 @@ private struct ProviderEditorSheet: View {
                                         }
                                         .buttonStyle(.plain)
                                     }
+                                    if suggestions.count > 12 {
+                                        Button {
+                                            showingAllModels = true
+                                        } label: {
+                                            Text("全部 \(suggestions.count) 个…")
+                                                .font(.caption.weight(.semibold))
+                                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                                .background(Color.teal.opacity(0.12), in: Capsule())
+                                                .foregroundStyle(.teal)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
                                 .padding(.vertical, 2)
                             }
                         }
 
-                        Picker("思考强度", selection: $reasoningEffort) {
-                            Text("默认（不透传）").tag("")
-                            Text("低 (low)").tag("low")
-                            Text("中 (medium)").tag("medium")
-                            Text("高 (high)").tag("high")
-                            Text("关闭 (off)").tag("off")
+                        if entry.supportsReasoningEffort || entry.type == "zhipu" {
+                            Picker("思考强度", selection: $reasoningEffort) {
+                                Text("默认").tag("")
+                                if entry.type != "zhipu" {
+                                    Text("低 (low)").tag("low")
+                                    Text("中 (medium)").tag("medium")
+                                }
+                                Text("高 (high)").tag("high")
+                                Text("关闭 (off)").tag("off")
+                            }
                         }
 
-                        TextField("上下文上限（可选，默认 600000）", text: $contextLimitText)
+                        TextField("上下文上限（可选，单位 tokens，默认 600000）", text: $contextLimitText)
                             .keyboardType(.numberPad)
-                    }
+                        if let contextLimitWarning {
+                            Text(contextLimitWarning)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    } header: { Text("模型与参数") }
 
                     Section {
                         Button {
@@ -188,9 +278,9 @@ private struct ProviderEditorSheet: View {
                                 if probing { ProgressView() }
                             }
                         }
-                        .disabled(probing || resolvedAPIKey.isEmpty || defaultModel.isEmpty || resolvedURL(for: entry) == nil)
+                        .disabled(probing || resolvedAPIKey.isEmpty || defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || resolvedURL(for: entry) == nil)
 
-                        if existing != nil {
+                        if existing != nil && !isAlreadyDefault {
                             Button("设为默认供应商") {
                                 if let existing {
                                     _ = try? model.providers.setDefault(id: existing.id)
@@ -199,10 +289,8 @@ private struct ProviderEditorSheet: View {
                                 }
                             }
                         }
-                    }
 
-                    if let statusMessage {
-                        Section {
+                        if let statusMessage {
                             Text(statusMessage)
                                 .font(.footnote)
                                 .foregroundStyle(statusIsError ? .orange : .teal)
@@ -210,6 +298,7 @@ private struct ProviderEditorSheet: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(existing == nil ? "添加供应商" : "编辑供应商")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -217,6 +306,14 @@ private struct ProviderEditorSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                         .disabled(!canSave)
+                }
+            }
+            .sheet(isPresented: $showingAllModels) {
+                if let entry {
+                    ModelSearchSheet(
+                        models: mergedModelChoices(entry: entry),
+                        selected: $defaultModel
+                    )
                 }
             }
             .onAppear { populate() }
@@ -227,6 +324,8 @@ private struct ProviderEditorSheet: View {
                 defaultModel = nextEntry?.presetModels.first ?? ""
                 discoveredModels = []
                 customBaseURL = ""
+                reasoningEffort = ""
+                fetchStatus = nil
                 statusMessage = nil
                 statusIsError = false
             }
@@ -241,16 +340,33 @@ private struct ProviderEditorSheet: View {
     }
 
     private func resolvedURL(for entry: ProviderCatalog.Entry) -> URL? {
+        let requiresCustomURL = entry.type == "custom" || entry.iosStatus == .gatewayRequired
         let custom = customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if requiresCustomURL && custom.isEmpty { return nil }
         let raw = custom.isEmpty ? entry.baseUrl(for: selectedVariant.isEmpty ? nil : selectedVariant) : custom
-        return URL(string: raw)
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    private func urlValidationHint(for entry: ProviderCatalog.Entry) -> String? {
+        let requiresCustomURL = entry.type == "custom" || entry.iosStatus == .gatewayRequired
+        let custom = customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if custom.isEmpty {
+            return requiresCustomURL ? "该供应商在 iOS 上需填写自建或兼容网关地址（以 https:// 开头）。" : nil
+        }
+        return resolvedURL(for: entry) == nil ? "请输入以 http:// 或 https:// 开头的完整地址。" : nil
     }
 
     private var canSave: Bool {
         guard let entry else { return false }
         let hasURL = resolvedURL(for: entry) != nil
         let hasKey = !resolvedAPIKey.isEmpty
-        return hasURL && hasKey && !defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasURL && hasKey && contextLimitWarning == nil && !defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func mergedModelChoices(entry: ProviderCatalog.Entry) -> [String] {
@@ -271,12 +387,15 @@ private struct ProviderEditorSheet: View {
             discoveredModels = existing.availableModels
         } else if selectedType.isEmpty, let first = entries.first {
             selectedType = first.type
+            selectedVariant = first.variants.first?.id ?? ""
+            defaultModel = first.presetModels.first ?? ""
         }
     }
 
     private func fetchModels(entry: ProviderCatalog.Entry) async {
         guard let url = resolvedURL(for: entry) else { return }
         discovering = true
+        fetchStatus = nil
         defer { discovering = false }
         do {
             let ids = try await ModelDiscoveryClient().fetchModels(
@@ -285,14 +404,14 @@ private struct ProviderEditorSheet: View {
             )
             discoveredModels = ids
             if defaultModel.isEmpty, let first = ids.first { defaultModel = first }
-            statusIsError = false
-            statusMessage = ids.isEmpty ? "端点返回了空模型列表，可手动填写模型名。" : "已拉取 \(ids.count) 个模型，点下方标签可直接选用。"
+            fetchIsError = false
+            fetchStatus = ids.isEmpty ? "端点返回了空模型列表，可手动填写模型名。" : "已拉取 \(ids.count) 个模型，点下方标签可直接选用。"
         } catch let err as ProviderError {
-            statusIsError = true
-            statusMessage = "拉取失败：\(err.hint.isEmpty ? String(describing: err.category) : err.hint)"
+            fetchIsError = true
+            fetchStatus = "拉取失败：\(err.hint.isEmpty ? String(describing: err.category) : err.hint)"
         } catch {
-            statusIsError = true
-            statusMessage = "拉取失败：\(error.localizedDescription)"
+            fetchIsError = true
+            fetchStatus = "拉取失败：\(error.localizedDescription)"
         }
     }
 
@@ -320,6 +439,7 @@ private struct ProviderEditorSheet: View {
         let trimmedModel = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedURL = customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedLimit = Int(contextLimitText.trimmingCharacters(in: .whitespacesAndNewlines))
+        let latestRevision = existing.flatMap { e in model.allProviders.first(where: { $0.id == e.id })?.revision ?? e.revision } ?? 1
         let instance = ProviderInstance(
             id: existing?.id ?? UUID().uuidString,
             displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? entry.displayName : displayName.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -328,10 +448,10 @@ private struct ProviderEditorSheet: View {
             customBaseURL: trimmedURL.isEmpty ? nil : trimmedURL,
             defaultModel: trimmedModel,
             enabled: true,
-            revision: existing?.revision ?? 1,
+            revision: latestRevision,
             credentialRef: existing?.credentialRef,
             availableModels: discoveredModels,
-            reasoningEffort: reasoningEffort.isEmpty ? nil : reasoningEffort,
+            reasoningEffort: (entry.supportsReasoningEffort || entry.type == "zhipu") && !reasoningEffort.isEmpty ? reasoningEffort : nil,
             contextLimit: (parsedLimit ?? 0) >= 4096 ? parsedLimit : nil
         )
         do {
@@ -340,7 +460,45 @@ private struct ProviderEditorSheet: View {
             dismiss()
         } catch {
             statusIsError = true
-            statusMessage = "保存失败：设备可能已锁定。"
+            statusMessage = "保存失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+private struct ModelSearchSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let models: [String]
+    @Binding var selected: String
+    @State private var query = ""
+
+    private var filtered: [String] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return models }
+        return models.filter { $0.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(filtered, id: \.self) { m in
+                Button {
+                    selected = m
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text(m).foregroundStyle(.primary)
+                        Spacer()
+                        if selected == m {
+                            Image(systemName: "checkmark").foregroundStyle(.teal)
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索模型 ID")
+            .navigationTitle("选择模型（\(models.count)）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
         }
     }
 }

@@ -1,14 +1,15 @@
 import Compression
 import Foundation
 
-/// Zero-dependency OOXML (`.docx` / `.xlsx`) text extractor (upgrade design
-/// Phase 3.3). Parses the ZIP Central Directory, inflates XML entries using
-/// Apple's `Compression` framework (`COMPRESSION_ZLIB`), and reads text via
+/// Zero-dependency OOXML (`.docx` / `.xlsx` / `.pptx`) text extractor.
+/// Parses the ZIP Central Directory, inflates XML entries using Apple's
+/// `Compression` framework (`COMPRESSION_ZLIB`), and reads text via
 /// `Foundation.XMLParser`. Keeps memory bounded (max 200 rows per sheet,
-/// max 60,000 chars total).
+/// max 120 slides, max 60,000 chars total).
 public enum OfficeTextExtractor: Sendable {
     public static let maxOutputChars = 60_000
     public static let maxSheetRows = 200
+    public static let maxSlides = 120
 
     public static func extractDocx(from url: URL) throws -> String {
         let data = try Data(contentsOf: url)
@@ -62,6 +63,59 @@ public enum OfficeTextExtractor: Sendable {
             }
         }
         return String(sections.joined(separator: "\n\n").prefix(maxOutputChars))
+    }
+
+    public static func extractPptx(from url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        return try extractPptx(data: data)
+    }
+
+    public static func extractPptx(data: Data) throws -> String {
+        let entries = try unzipEntries(data: data, matching: { name in
+            (name.hasPrefix("ppt/slides/slide") && name.hasSuffix(".xml"))
+                || (name.hasPrefix("ppt/notesSlides/notesSlide") && name.hasSuffix(".xml"))
+        })
+        let slideNumbers = entries.keys
+            .compactMap { Self.slideIndex(from: $0, prefix: "ppt/slides/slide") }
+            .sorted()
+            .prefix(maxSlides)
+        guard !slideNumbers.isEmpty else { throw ContainerError.extractionFailed }
+
+        var sections: [String] = []
+        for num in slideNumbers {
+            guard let slideData = entries["ppt/slides/slide\(num).xml"] else { continue }
+            let slideDel = PptxXMLDelegate()
+            let slideParser = XMLParser(data: slideData)
+            slideParser.delegate = slideDel
+            _ = slideParser.parse()
+
+            var parts: [String] = []
+            if !slideDel.paragraphs.isEmpty {
+                parts.append(slideDel.paragraphs.joined(separator: "\n"))
+            }
+            if let notesData = entries["ppt/notesSlides/notesSlide\(num).xml"] {
+                let notesDel = PptxXMLDelegate()
+                let notesParser = XMLParser(data: notesData)
+                notesParser.delegate = notesDel
+                _ = notesParser.parse()
+                let notesText = notesDel.paragraphs.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !notesText.isEmpty {
+                    parts.append("【备注】\n\(notesText)")
+                }
+            }
+            if !parts.isEmpty {
+                sections.append("## Slide \(num)\n" + parts.joined(separator: "\n"))
+            }
+        }
+        return String(sections.joined(separator: "\n\n").prefix(maxOutputChars))
+    }
+
+    private static func slideIndex(from path: String, prefix: String) -> Int? {
+        guard path.hasPrefix(prefix), path.hasSuffix(".xml") else { return nil }
+        let start = path.index(path.startIndex, offsetBy: prefix.count)
+        let end = path.index(path.endIndex, offsetBy: -4)
+        guard start < end else { return nil }
+        return Int(path[start..<end])
     }
 
     // MARK: - Minimal ZIP reader (Stored + Deflate)
@@ -254,6 +308,33 @@ public enum OfficeTextExtractor: Sendable {
             } else if local == "row" {
                 if !currentRow.isEmpty { rows.append(currentRow) }
                 currentRow = []
+            }
+        }
+    }
+
+    private final class PptxXMLDelegate: NSObject, XMLParserDelegate {
+        var paragraphs: [String] = []
+        private var current = ""
+        private var inText = false
+
+        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String] = [:]) {
+            let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
+            if local == "p" { current = "" }
+            else if local == "t" { inText = true }
+            else if local == "br" { current += "\n" }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if inText { current += string }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+            let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
+            if local == "t" { inText = false }
+            else if local == "p" {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { paragraphs.append(trimmed) }
+                current = ""
             }
         }
     }

@@ -20,11 +20,13 @@ public struct DesktopTaskActivityAttributes: ActivityAttributes {
     }
 
     public var desktopName: String
+    public var desktopHost: String?
     public var taskID: Int
     public var taskTitle: String
 
-    public init(desktopName: String, taskID: Int, taskTitle: String) {
+    public init(desktopName: String, desktopHost: String? = nil, taskID: Int, taskTitle: String) {
         self.desktopName = desktopName
+        self.desktopHost = desktopHost
         self.taskID = taskID
         self.taskTitle = taskTitle
     }

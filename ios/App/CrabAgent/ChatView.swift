@@ -18,7 +18,9 @@ struct ChatView: View {
     @Binding var tab: RootView.Tab
     let ready: Bool
     @Binding var autoSend: AssistantAutoSend?
+    var openScanRequest: Int = 0
     let onConversations: () -> Void
+    var onOpenProviders: (() -> Void)? = nil
 
     @State private var turn: _Concurrency.Task<Void, Never>?
     @State private var viewModel: ChatViewModel?
@@ -27,6 +29,7 @@ struct ChatView: View {
     @State private var showingCamera = false
     @State private var showingScanner = false
     @State private var showingModelPicker = false
+    @State private var handoffDraftText: String?
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var previewDocument: ImportedDocument?
     @State private var previewImageURL: URL?
@@ -36,6 +39,7 @@ struct ChatView: View {
     @State private var dictationBaseDraft = ""
     @State private var capturingChat = false
     @State private var captureNotice: String?
+    @State private var captureDismissTask: _Concurrency.Task<Void, Never>?
     @State private var isNearBottom = true
     @FocusState private var composerFocused: Bool
 
@@ -70,7 +74,14 @@ struct ChatView: View {
                                     imageURLFor: { model.container.imageAttachments.url(for: $0) },
                                     onTapImage: { previewImageURL = $0 },
                                     onHandoffText: { text in
-                                        model.draft = "请帮我在电脑上处理：\(text)"
+                                        if model.desktops.hasDesktop || model.desktop.isPaired {
+                                            handoffDraftText = text
+                                        } else {
+                                            tab = .desktop
+                                        }
+                                    },
+                                    onEditResend: { text in
+                                        model.draft = text
                                         composerFocused = true
                                     },
                                     onRegenerate: canRegenerate(item) ? { regenerateLast() } : nil
@@ -78,8 +89,14 @@ struct ChatView: View {
                                 .id(item.id)
                             }
                             if let error = model.lastError {
-                                Label(error, systemImage: "exclamationmark.triangle")
-                                    .font(.footnote).foregroundStyle(.orange)
+                                HStack(spacing: 8) {
+                                    Label(error, systemImage: "exclamationmark.triangle")
+                                        .font(.footnote).foregroundStyle(.orange)
+                                    Spacer(minLength: 4)
+                                    Button("关闭") { model.lastError = nil }
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                         .padding(.horizontal, 16)
@@ -172,9 +189,16 @@ struct ChatView: View {
                     .pdf, .plainText, .text, .json, .commaSeparatedText, .image,
                     UTType(filenameExtension: "docx") ?? .data,
                     UTType(filenameExtension: "xlsx") ?? .data,
+                    UTType(filenameExtension: "pptx") ?? .data,
+                    UTType(filenameExtension: "eml") ?? .data,
                 ],
                 allowsMultipleSelection: false
             ) { handleFileImport($0) }
+            .onChange(of: openScanRequest) { _, v in
+                if v > 0, DocumentScannerView.isSupported {
+                    showingScanner = true
+                }
+            }
             .photosPicker(isPresented: $showingPhotos, selection: $selectedPhotos, maxSelectionCount: 3, matching: .images)
             .onChange(of: selectedPhotos) { _, items in
                 guard !items.isEmpty else { return }
@@ -199,7 +223,20 @@ struct ChatView: View {
                 )
             }
             .sheet(isPresented: $showingModelPicker) {
-                QuickModelPickerSheet { tab = .settings }
+                QuickModelPickerSheet {
+                    if let onOpenProviders { onOpenProviders() } else { tab = .settings }
+                }
+            }
+            .sheet(item: Binding(
+                get: { handoffDraftText.map { HandoffSheetItem(text: $0) } },
+                set: { if $0 == nil { handoffDraftText = nil } }
+            )) { item in
+                DesktopHandoffSheet(
+                    desktopID: model.desktops.activeID,
+                    initialMessage: item.text
+                ) { _ in
+                    showTransientCaptureNotice("已交办给 Mac 处理，可在「桌面」查看进度。")
+                }
             }
             .sheet(item: $previewDocument) { doc in
                 DocumentPreviewSheet(document: doc) { stageImageData($0) }
@@ -216,6 +253,9 @@ struct ChatView: View {
             .onChange(of: recorder.transcript) { _, newText in
                 guard recorder.isRecording, !newText.isEmpty else { return }
                 model.draft = dictationBaseDraft.isEmpty ? newText : dictationBaseDraft + " " + newText
+            }
+            .onChange(of: recorder.error) { _, err in
+                if let err, !err.isEmpty { importError = err }
             }
             .onDisappear { if recorder.isRecording { recorder.cancel() } }
             .onChange(of: model.activeConversationID) { _, _ in captureNotice = nil }
@@ -430,6 +470,12 @@ struct ChatView: View {
                     Text(recorder.onServer ? "正在语音输入（经苹果服务器）…" : "正在本机语音输入…")
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
+                    Button("取消") {
+                        recorder.cancel()
+                        model.draft = dictationBaseDraft
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     Button("完成") {
                         _Concurrency.Task { _ = await recorder.stop() }
                     }.font(.caption.weight(.semibold)).foregroundStyle(.red)
@@ -443,7 +489,9 @@ struct ChatView: View {
                     Text("聊天需要连接模型；日程和快捷提醒不用。")
                         .font(.footnote).foregroundStyle(.secondary)
                     Spacer()
-                    Button("去设置") { tab = .settings }.font(.footnote.weight(.semibold))
+                    Button("去配置模型") {
+                        if let onOpenProviders { onOpenProviders() } else { tab = .settings }
+                    }.font(.footnote.weight(.semibold))
                 }.padding(.horizontal)
             }
             HStack(alignment: .bottom, spacing: 8) {
@@ -589,16 +637,26 @@ struct ChatView: View {
                 }
             }
             if todoCount > 0 && noteSaved {
-                captureNotice = "已保存 \(todoCount) 条待办和 1 条笔记。"
+                showTransientCaptureNotice("已保存 \(todoCount) 条待办和 1 条笔记。")
             } else if todoCount > 0 {
-                captureNotice = "已保存 \(todoCount) 条待办。"
+                showTransientCaptureNotice("已保存 \(todoCount) 条待办。")
             } else if noteSaved {
-                captureNotice = "已保存 1 条笔记。"
+                showTransientCaptureNotice("已保存 1 条笔记。")
             } else {
-                captureNotice = "这次没有提炼出待办或笔记。"
+                showTransientCaptureNotice("这次没有提炼出待办或笔记。")
             }
         } else {
-            captureNotice = "暂时无法提炼，稍后可以重试。"
+            showTransientCaptureNotice("暂时无法提炼，稍后可以重试。")
+        }
+    }
+
+    private func showTransientCaptureNotice(_ text: String) {
+        captureDismissTask?.cancel()
+        captureNotice = text
+        captureDismissTask = _Concurrency.Task {
+            try? await _Concurrency.Task.sleep(for: .seconds(5))
+            guard !_Concurrency.Task.isCancelled else { return }
+            if captureNotice == text { captureNotice = nil }
         }
     }
 
@@ -654,7 +712,7 @@ struct ChatView: View {
             }
         } else {
             dictationBaseDraft = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-            await recorder.start()
+            await recorder.start(modeTitle: "语音输入", enableLiveActivity: false)
             if let err = recorder.error { importError = err }
         }
     }
@@ -675,7 +733,11 @@ struct ChatView: View {
         do {
             let page = try await WebPageFetcher().fetch(url)
             let doc = try await model.importWebPage(page)
-            model.draft = ""
+            // Only remove the fetched URL from draft so the user's question stays intact.
+            let stripped = model.draft
+                .replacingOccurrences(of: url.absoluteString, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            model.draft = stripped
             importError = nil
             _Concurrency.Task { await model.digestDocument(doc) }
         } catch WebPageFetcher.Failure.http(let code) {
@@ -704,16 +766,29 @@ struct ChatView: View {
         composerFocused = false
         isNearBottom = true
         turn = _Concurrency.Task {
-            _ = await model.removeLastAssistantMessage()
-            await viewModel.send(text, attachments: attachments, skipUserPersist: true)
+            await BackgroundRunManager.shared.runProtected(
+                name: "crabagent-regenerate",
+                title: String(text.prefix(40)),
+                onExpire: {
+                    model.appendSystemMessage("应用在后台时间较长，本次生成已暂停。可随时点重新生成继续。")
+                }
+            ) {
+                _ = await model.removeLastAssistantMessage()
+                await viewModel.send(text, attachments: attachments, skipUserPersist: true)
+            }
             turn = nil
         }
     }
 
     private func send() {
-        if let turn { turn.cancel(); return }
+        if let turn {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            turn.cancel()
+            return
+        }
         if recorder.isRecording {
             guard ready, !model.isImportingShare, model.canChat, let viewModel else { return }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             composerFocused = false
             isNearBottom = true
             turn = _Concurrency.Task {
@@ -728,7 +803,15 @@ struct ChatView: View {
                 guard hasContent else { turn = nil; return }
                 model.draft = ""
                 model.clearStagedAttachments(deleteFiles: false)
-                await viewModel.send(text, attachments: attachments)
+                await BackgroundRunManager.shared.runProtected(
+                    name: "crabagent-turn",
+                    title: String(text.prefix(40)),
+                    onExpire: {
+                        model.appendSystemMessage("应用在后台时间较长，本次生成已暂停。返回后可继续。")
+                    }
+                ) {
+                    await viewModel.send(text, attachments: attachments)
+                }
                 turn = nil
             }
             return
@@ -737,15 +820,29 @@ struct ChatView: View {
         let attachments = model.pendingAttachments
         let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
         guard ready, !model.isImportingShare, model.canChat, let viewModel, hasContent else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         model.draft = ""
         model.clearStagedAttachments(deleteFiles: false)
         composerFocused = false
         isNearBottom = true
         turn = _Concurrency.Task {
-            await viewModel.send(text, attachments: attachments)
+            await BackgroundRunManager.shared.runProtected(
+                name: "crabagent-turn",
+                title: String(text.prefix(40)),
+                onExpire: {
+                    model.appendSystemMessage("应用在后台时间较长，本次生成已暂停。返回后可继续。")
+                }
+            ) {
+                await viewModel.send(text, attachments: attachments)
+            }
             turn = nil
         }
     }
+}
+
+private struct HandoffSheetItem: Identifiable {
+    let id = UUID()
+    let text: String
 }
 
 private struct URLSheetItem: Identifiable {
@@ -761,6 +858,7 @@ private struct TranscriptRow: View {
     let imageURLFor: (MessageAttachment) -> URL?
     let onTapImage: (URL) -> Void
     let onHandoffText: (String) -> Void
+    let onEditResend: (String) -> Void
     let onRegenerate: (() -> Void)?
 
     var body: some View {
@@ -791,6 +889,7 @@ private struct TranscriptRow: View {
                         )
                         .contextMenu {
                             Button { UIPasteboard.general.string = text } label: { Label("复制", systemImage: "doc.on.doc") }
+                            Button { onEditResend(text) } label: { Label("编辑并重发", systemImage: "pencil") }
                             Button { onHandoffText(text) } label: { Label("交给 Mac 处理", systemImage: "desktopcomputer") }
                         }
                 }
@@ -812,13 +911,13 @@ private struct TranscriptRow: View {
                             if let onRegenerate {
                                 Button(action: onRegenerate) { Label("重新生成", systemImage: "arrow.clockwise") }
                             }
-                            Button { onHandoffText(String(text.prefix(400))) } label: { Label("转发给 Mac", systemImage: "desktopcomputer") }
+                            Button { onHandoffText(text) } label: { Label("转发给 Mac", systemImage: "desktopcomputer") }
                         }
                     if !isStreaming {
                         AssistantActionBar(
                             text: text,
                             onRegenerate: onRegenerate,
-                            onHandoff: { onHandoffText(String(text.prefix(400))) }
+                            onHandoff: { onHandoffText(text) }
                         )
                     }
                 }
@@ -872,6 +971,12 @@ private struct TranscriptRow: View {
         case "create_skill": return "保存技能"
         case "run_skill_script": return "运行技能脚本"
         case "create_reminder": return "添加提醒"
+        case "create_calendar_event": return "新建日程"
+        case "find_free_slots": return "查询空闲时段"
+        case "list_system_reminders": return "查看系统提醒"
+        case "complete_system_reminder": return "完成系统提醒"
+        case "search_contacts": return "查询通讯录"
+        case "get_current_location": return "获取当前位置"
         case "handoff_to_desktop": return "转交给电脑"
         default: return name
         }
@@ -1587,6 +1692,7 @@ struct InlineApprovalCard: View {
     }
 
     private func postDecision(approved: Bool, trustSkillAlways: String?) {
+        UIImpactFeedbackGenerator(style: approved ? .medium : .light).impactOccurred()
         NotificationCenter.default.post(
             name: .crabApprovalDecided,
             object: InlineApprovalDecision(
@@ -1601,6 +1707,8 @@ struct InlineApprovalCard: View {
         switch toolName {
         case "run_skill_script": return "terminal"
         case "create_reminder": return "bell.badge"
+        case "create_calendar_event": return "calendar.badge.plus"
+        case "complete_system_reminder": return "checkmark.circle.badge.questionmark"
         case "create_todo": return "checklist"
         case "complete_todo": return "checkmark.circle"
         case "create_skill": return "wand.and.stars"
@@ -1612,6 +1720,8 @@ struct InlineApprovalCard: View {
         switch toolName {
         case "run_skill_script": return "运行技能脚本"
         case "create_reminder": return "添加到提醒事项"
+        case "create_calendar_event": return "添加到系统日历"
+        case "complete_system_reminder": return "完成系统提醒"
         case "create_todo": return "添加待办"
         case "complete_todo": return "标记待办已完成"
         case "create_skill": return "保存技能"
@@ -1623,6 +1733,8 @@ struct InlineApprovalCard: View {
         switch toolName {
         case "run_skill_script": return "运行一次"
         case "create_reminder": return "添加提醒"
+        case "create_calendar_event": return "添加日程"
+        case "complete_system_reminder": return "标记完成"
         case "create_todo": return "添加待办"
         case "complete_todo": return "标记完成"
         case "create_skill": return "保存技能"
@@ -1632,9 +1744,9 @@ struct InlineApprovalCard: View {
 
     private var cancelLabel: String {
         switch toolName {
-        case "create_reminder", "create_todo": return "不添加"
+        case "create_reminder", "create_calendar_event", "create_todo": return "不添加"
         case "create_skill": return "不保存"
-        case "complete_todo", "run_skill_script": return "取消"
+        case "complete_todo", "complete_system_reminder", "run_skill_script": return "取消"
         default: return "不保存"
         }
     }

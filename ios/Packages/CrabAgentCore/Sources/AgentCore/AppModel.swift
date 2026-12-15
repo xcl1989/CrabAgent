@@ -58,6 +58,11 @@ public final class AppModel {
         return configuredProvider() != nil && !providerNeedsKey
     }
     public var reminderWriter: (any ReminderWriting)?
+    public var calendarWriter: (any CalendarWriting)?
+    public var freeSlotProvider: (any ScheduleFreeSlotProviding)?
+    public var reminderReader: (any ReminderReading)?
+    public var contactSearcher: (any ContactSearching)?
+    public var locationProvider: (any LocationProviding)?
     private var drafts: [String: String] = [:]
     private var activationRevision = 0
     public private(set) var documents: [ImportedDocument] = []
@@ -658,8 +663,11 @@ public final class AppModel {
     }
 
     /// Structure a transcript with the configured model (tools roadmap §2.2).
-    public func structureVoiceNote(_ transcript: String) async -> VoiceNoteService.Outcome {
-        await VoiceNoteService(transport: makeTextTransport()).structure(transcript: transcript)
+    public func structureVoiceNote(
+        _ transcript: String,
+        mode: VoiceNoteStructure.Mode = .quickNote
+    ) async -> VoiceNoteService.Outcome {
+        await VoiceNoteService(transport: makeTextTransport()).structure(transcript: transcript, mode: mode)
     }
 
     // MARK: - Notes & Digestion Flywheel (Phase 3.1 / 3.2)
@@ -957,7 +965,11 @@ public final class AppModel {
     }
 
     /// Generate cross-source "Today Insight" morning briefing (cached per day).
-    public func generateMorningBriefing(scheduleLines: [String], force: Bool = false) async -> MorningBriefing? {
+    public func generateMorningBriefing(
+        scheduleLines: [String],
+        locationLabel: String? = nil,
+        force: Bool = false
+    ) async -> MorningBriefing? {
         let key = "com.crabagent.ios.morning-briefing." + MorningBriefingService.dayKey(.now)
         if !force, let data = UserDefaults.standard.data(forKey: key),
            let cached = try? JSONDecoder().decode(MorningBriefing.self, from: data) {
@@ -969,7 +981,8 @@ public final class AppModel {
             openTodos: openTodos,
             recentConversations: activeConversations,
             recentNotes: notes,
-            memories: allMemories
+            memories: allMemories,
+            locationLabel: locationLabel
         )
         guard let briefing = await MorningBriefingService(transport: makeTextTransport()).generate(input: input) else {
             return nil
@@ -1277,6 +1290,97 @@ public final class AppModel {
             let title = "分享：" + displayName
             let now = Date.now
             _ = try await work.commit(WorkMutation(type: "conversation.share_imported") { state in
+                _ = try ConversationMutations.create(id: conversationID, title: title, now: now).apply(&state)
+                return try ConversationMutations.attachDocument(doc).apply(&state)
+            })
+        } catch {
+            container.removeImported(relativePaths: [doc.relativePath])
+            throw error
+        }
+        await reloadConversations()
+        await loadActive(conversationID)
+        return doc
+    }
+
+    /// Multi-item share import (e.g. several screenshots or documents shared
+    /// together): creates one conversation and binds every file atomically.
+    @discardableResult
+    public func importShareBatch(
+        id: UUID,
+        title: String,
+        items: [(url: URL, displayName: String)]
+    ) async throws -> [ImportedDocument] {
+        guard !items.isEmpty else { return [] }
+        if items.count == 1, let only = items.first {
+            if let doc = try await importShare(id: id, from: only.url, displayName: only.displayName) {
+                return [doc]
+            }
+            return []
+        }
+        guard !isRunning, !isImportingShare else { throw ContainerError.busy }
+        guard shareStorageAvailable else { throw ContainerError.storageUnavailable }
+        isImportingShare = true
+        defer { isImportingShare = false }
+        let conversationID = "share-" + id.uuidString.lowercased()
+        if try await work.read({ $0.conversations[conversationID] != nil }) { return [] }
+
+        var imported: [ImportedDocument] = []
+        do {
+            for (idx, item) in items.enumerated() {
+                let docID = "\(id.uuidString.lowercased())-\(idx)"
+                let doc = try await container.importDocument(
+                    from: item.url, conversationID: conversationID, id: docID, displayName: item.displayName
+                )
+                imported.append(doc)
+            }
+            let convTitle = "分享：" + title
+            let now = Date.now
+            let docsToCommit = imported
+            _ = try await work.commit(WorkMutation(type: "conversation.share_batch_imported") { state in
+                _ = try ConversationMutations.create(id: conversationID, title: convTitle, now: now).apply(&state)
+                for doc in docsToCommit {
+                    _ = try ConversationMutations.attachDocument(doc).apply(&state)
+                }
+                return docsToCommit.count
+            })
+        } catch {
+            container.removeImported(relativePaths: imported.map(\.relativePath))
+            throw error
+        }
+        await reloadConversations()
+        await loadActive(conversationID)
+        return imported
+    }
+
+    /// Shared web link import: fetches the webpage (falling back to desktop
+    /// fetch if reachable, or a plain URL note if offline) into one dedicated
+    /// conversation so "Share → conclusion" runs automatically.
+    @discardableResult
+    public func importSharedURL(id: UUID, url: URL, fallbackTitle: String? = nil) async throws -> ImportedDocument? {
+        guard !isRunning, !isImportingShare else { throw ContainerError.busy }
+        guard shareStorageAvailable else { throw ContainerError.storageUnavailable }
+        isImportingShare = true
+        defer { isImportingShare = false }
+        let conversationID = "share-" + id.uuidString.lowercased()
+        if try await work.read({ $0.conversations[conversationID] != nil }) { return nil }
+
+        let page: WebPage
+        if let fetched = try? await WebPageFetcher().fetch(url) {
+            page = fetched
+        } else if let link = desktops.activeLink, case .reachable = link.reachability,
+                  let desktopFetched = try? await link.webFetch(url: url) {
+            page = desktopFetched
+        } else {
+            let label = fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeTitle = (label?.isEmpty == false) ? label! : (url.host ?? "分享链接")
+            page = WebPage(title: safeTitle, text: "未能直接抓取网页正文，原始链接：\(url.absoluteString)", url: url.absoluteString)
+        }
+
+        let doc = try await container.importWebPage(page, conversationID: conversationID)
+        do {
+            let title = "分享：" + (page.title.isEmpty ? (url.host ?? "网页") : String(page.title.prefix(40)))
+            let now = Date.now
+            _ = try await work.commit(WorkMutation(type: "conversation.share_url_imported") { state in
                 _ = try ConversationMutations.create(id: conversationID, title: title, now: now).apply(&state)
                 return try ConversationMutations.attachDocument(doc).apply(&state)
             })

@@ -95,24 +95,37 @@ struct PairingView: View {
                             Button("相机权限被拒绝，去系统设置里允许") { openCameraSettings() }
                         }
                     }
-                }
-                Section("手动输入") {
-                    TextField("配对码", text: $manualCode).font(.system(.body, design: .monospaced))
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    if scannedCode == nil {
-                        TextField("桌面地址（https://…ts.net）", text: $serverText)
+                    Section("手动输入") {
+                        TextField("配对码", text: $manualCode).font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("桌面地址（如 192.168.1.5:5210 或 https://…ts.net）", text: $serverText)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             .keyboardType(.URL)
-                        Button("连接") { Task { await redeem(codeOverride: manualCode) } }
-                            .disabled(working || manualCode.isEmpty || serverCandidates.isEmpty)
+                        Button {
+                            Task { await redeem(codeOverride: manualCode) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if working {
+                                    ProgressView()
+                                    Text("正在连接…")
+                                } else {
+                                    Text("连接")
+                                }
+                            }
+                        }
+                        .disabled(working || manualCode.trimmingCharacters(in: .whitespaces).isEmpty || serverCandidates.isEmpty)
+                        if let error { Text(error).foregroundStyle(.red).font(.footnote) }
                     }
-                    if let error, scannedCode == nil { Text(error).foregroundStyle(.red).font(.footnote) }
                 }
             }
             .navigationTitle("连接桌面")
             .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
+            .interactiveDismissDisabled(working)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.disabled(working)
+                }
             }
             .onAppear {
                 if scannedCode == nil, let initialCode, !initialCode.isEmpty {
@@ -176,14 +189,40 @@ struct PairingView: View {
     /// Candidates: anything the user explicitly typed (first), plus the QR's list.
     private var serverCandidates: [URL] {
         var out: [URL] = []
-        let text = serverText.trimmingCharacters(in: .whitespaces)
-        if !text.isEmpty, let typed = URL(string: text.contains("://") ? text : "https://" + text) {
-            out.append(typed)
+        let text = serverText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty {
+            let normalized: String
+            if text.contains("://") {
+                normalized = text
+            } else if Self.looksLikeLocalAddress(text) {
+                normalized = "http://" + text
+            } else {
+                normalized = "https://" + text
+            }
+            if let typed = URL(string: normalized), let host = typed.host, !host.isEmpty {
+                out.append(typed)
+            }
         }
         for url in serversFromQR where !out.contains(url) {
             out.append(url)
         }
         return out
+    }
+
+    private static func looksLikeLocalAddress(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        if lower.hasPrefix("localhost") || lower.hasPrefix("127.") || lower.hasPrefix("192.168.")
+            || lower.hasPrefix("10.") || lower.contains(".local") || lower.contains(":5210") {
+            return true
+        }
+        // RFC1918 172.16.0.0/12
+        if lower.hasPrefix("172.") {
+            let parts = lower.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
+                return true
+            }
+        }
+        return false
     }
 
     private func redeem(codeOverride: String? = nil) async {
@@ -298,6 +337,7 @@ struct QRScanner: UIViewRepresentable {
 
         func attach(to view: ScannerView) {
             self.view = view
+            view.hint.isHidden = true
             guard AVCaptureDevice.default(for: .video) != nil else {
                 onState(.noCamera)
                 return
@@ -344,6 +384,7 @@ struct QRScanner: UIViewRepresentable {
                 }
                 configured = true
                 CaptureSessionRunner.start(session)
+                view?.hint.isHidden = false
                 onState(.running)
             } catch {
                 onState(.failed(error.localizedDescription))
@@ -375,6 +416,11 @@ struct QRScanner: UIViewRepresentable {
             guard let url = URL(string: string), let parsed = try? PairingQR.parse(url) else {
                 onState(.notAPairingCode)
                 UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2.5))
+                    guard let self, self.configured else { return }
+                    self.onState(.running)
+                }
                 return
             }
             onState(.running)

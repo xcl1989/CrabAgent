@@ -1,11 +1,12 @@
 import ActivityKit
 import AgentCore
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
-/// Interactive desktop task commander: live SSE progress, run timeline,
-/// cancel/retry, follow-up prompt, Live Activity tracking, QuickLook and
-/// desktop OfficeCLI HTML preview (upgrade design Phase 2.3 & 2.4).
+/// Interactive desktop task commander: live SSE progress, inline approvals,
+/// run timeline, cancel/retry, follow-up prompt, Live Activity tracking,
+/// QuickLook, native Share Sheet, and desktop OfficeCLI HTML preview.
 struct DesktopTaskView: View {
     @Environment(AppModel.self) private var model
     let task: DesktopTask
@@ -14,8 +15,11 @@ struct DesktopTaskView: View {
     @State private var current: DesktopTask
     @State private var detail: DesktopTaskDetail?
     @State private var artifacts: [DesktopArtifact] = []
+    @State private var pendingRequests: [DesktopRequest] = []
+    @State private var activeRequest: DesktopRequest?
     @State private var loading = true
     @State private var acting = false
+    @State private var confirmingCancel = false
     @State private var error: String?
     @State private var exporting: DesktopArtifact?
     @State private var exportURL: URL?
@@ -23,9 +27,12 @@ struct DesktopTaskView: View {
     @State private var officePreview: OfficePreviewItem?
     @State private var liveText = ""
     @State private var liveStep = ""
+    @State private var liveTrigger = 0
     @State private var followUpDraft = ""
     @State private var sendingFollowUp = false
     @State private var showAllEvents = false
+    @State private var trackingLiveActivity = false
+    @State private var liveActivityNotice: String?
 
     private var hasActions: Bool {
         current.isOpen || ["failed", "partial", "cancelled"].contains(current.status)
@@ -38,6 +45,13 @@ struct DesktopTaskView: View {
         desktopID.flatMap { id in model.desktops.desktops.first { $0.id == id }?.name }
             ?? model.desktops.active?.name ?? "Mac"
     }
+    private var desktopHost: String? {
+        link.config?.serverURL.host
+    }
+
+    private var sseTaskKey: String {
+        "\(current.sourceSession ?? "")-\(current.isOpen)-\(liveTrigger)"
+    }
 
     init(task: DesktopTask, desktopID: UUID? = nil) {
         self.task = task
@@ -48,6 +62,7 @@ struct DesktopTaskView: View {
     var body: some View {
         List {
             summarySection
+            if !pendingRequests.isEmpty { pendingRequestsSection }
             if !liveStep.isEmpty || !liveText.isEmpty { liveSection }
             if hasActions { actionsSection }
             if let detail, !detail.events.isEmpty { timelineSection(detail.events) }
@@ -56,25 +71,78 @@ struct DesktopTaskView: View {
                 followUpSection(sessionID: sessionID)
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("任务 #\(current.id)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
-        .task { await load() }
-        .task(id: current.sourceSession) { await subscribeLiveIfOpen() }
-        .refreshable { await load() }
-        .sheet(item: Binding(get: { exportURL.map { ShareItem(url: $0) } }, set: { if $0 == nil { exportURL = nil } })) { item in
-            ShareLink(item: item.url)
+        .task {
+            refreshLiveActivityStatus()
+            await load()
         }
-        .sheet(item: Binding(get: { quickLookURL.map { ShareItem(url: $0) } }, set: { if $0 == nil { quickLookURL = nil } })) { item in
+        .task(id: sseTaskKey) { await subscribeLiveIfOpen() }
+        .refreshable { await load() }
+        .sheet(item: Binding(get: { exportURL.map { URLSheetBox(url: $0) } }, set: { if $0 == nil { exportURL = nil } })) { item in
+            ActivityShareSheet(url: item.url)
+        }
+        .sheet(item: Binding(get: { quickLookURL.map { URLSheetBox(url: $0) } }, set: { if $0 == nil { quickLookURL = nil } })) { item in
             QuickLookPreview(url: item.url)
         }
         .sheet(item: $officePreview) { item in
             OfficePreviewSheet(title: item.title, html: item.html)
         }
+        .sheet(item: $activeRequest) { req in
+            RequestDecisionSheet(request: req) { decision, answer in
+                await decideRequest(req, decision: decision, answer: answer)
+            }
+        }
+        .confirmationDialog("停止这个桌面任务？", isPresented: $confirmingCancel, titleVisibility: .visible) {
+            Button("停止任务", role: .destructive) {
+                _Concurrency.Task { await cancelTask() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("Mac 上的执行会被立即中止，已完成的部分成果会保留。")
+        }
     }
 
-    private struct ShareItem: Identifiable { let id = UUID(); let url: URL }
+    private struct URLSheetBox: Identifiable {
+        var id: String { url.absoluteString }
+        let url: URL
+    }
     private struct OfficePreviewItem: Identifiable { let id = UUID(); let title: String; let html: String }
+
+    private var pendingRequestsSection: some View {
+        Section {
+            ForEach(pendingRequests) { req in
+                Button {
+                    activeRequest = req
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: req.isHighRisk ? "exclamationmark.shield.fill" : "hand.raised.fill")
+                            .foregroundStyle(req.isHighRisk ? .red : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(req.parsedDetail.actionHeadline)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            Text("点这里审批或回复")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            Text("等你处理（\(pendingRequests.count)）")
+                .foregroundStyle(.orange)
+        }
+    }
 
     private var summarySection: some View {
         Section {
@@ -118,21 +186,34 @@ struct DesktopTaskView: View {
     }
 
     private var actionsSection: some View {
-        Section("控制") {
+        Section {
             if current.isOpen {
                 Button(role: .destructive) {
-                    _Concurrency.Task { await cancelTask() }
+                    confirmingCancel = true
                 } label: {
                     Label(acting ? "正在取消…" : "停止任务", systemImage: "stop.circle")
                 }
                 .disabled(acting)
 
                 if ActivityAuthorizationInfo().areActivitiesEnabled {
-                    Button {
-                        startOrUpdateLiveActivity(step: liveStep.isEmpty ? current.label : liveStep)
-                    } label: {
-                        Label("在灵动岛 / 锁屏跟踪进度", systemImage: "rectangle.badge.checkmark")
+                    if trackingLiveActivity {
+                        Button {
+                            stopLiveActivityManually()
+                        } label: {
+                            Label("停止灵动岛跟踪", systemImage: "rectangle.badge.minus")
+                        }
+                    } else {
+                        Button {
+                            startLiveActivityManually()
+                        } label: {
+                            Label("在灵动岛 / 锁屏跟踪进度", systemImage: "rectangle.badge.checkmark")
+                        }
                     }
+                }
+                if let liveActivityNotice {
+                    Text(liveActivityNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } else if ["failed", "partial", "cancelled"].contains(current.status) {
                 Button {
@@ -142,7 +223,7 @@ struct DesktopTaskView: View {
                 }
                 .disabled(acting)
             }
-        }
+        } header: { Text("控制") }
     }
 
     private func timelineSection(_ events: [DesktopTaskEvent]) -> some View {
@@ -162,8 +243,16 @@ struct DesktopTaskView: View {
                         .frame(width: 7, height: 7)
                         .padding(.top, 5)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(Self.eventLabel(ev.eventType))
-                            .font(.caption.weight(.semibold))
+                        HStack(spacing: 6) {
+                            Text(Self.eventLabel(ev.eventType))
+                                .font(.caption.weight(.semibold))
+                            if let time = Self.formatEventTime(ev.createdAt) {
+                                Spacer()
+                                Text(time)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
                         if let s = ev.summary, !s.isEmpty {
                             Text(s)
                                 .font(.caption2)
@@ -208,6 +297,41 @@ struct DesktopTaskView: View {
         }
     }
 
+    private static func formatEventTime(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var date = iso.date(from: raw)
+        if date == nil {
+            iso.formatOptions = [.withInternetDateTime]
+            date = iso.date(from: raw)
+        }
+        guard let date else { return nil }
+        return date.formatted(Date.FormatStyle().hour().minute().second().locale(Locale(identifier: "zh_CN")))
+    }
+
+    private static func artifactStatusLabel(_ status: String) -> String {
+        switch status.lowercased() {
+        case "available", "ready": return "可下载"
+        case "pending", "generating": return "生成中"
+        case "missing", "deleted": return "已移除"
+        default: return status
+        }
+    }
+
+    private static func taskStatusLabel(_ status: String) -> String {
+        switch status.lowercased() {
+        case "pending": return "排队中"
+        case "in_progress": return "执行中"
+        case "waiting_user": return "等你处理"
+        case "done": return "已完成"
+        case "partial": return "部分完成"
+        case "failed": return "执行失败"
+        case "cancelled": return "已取消"
+        default: return status
+        }
+    }
+
     private var artifactsSection: some View {
         Section("成果") {
             if loading { ProgressView() }
@@ -217,7 +341,7 @@ struct DesktopTaskView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(artifact.fileName).lineLimit(1)
                         if let version = artifact.version {
-                            Text("v\(version) · \(artifact.status)").font(.caption2).foregroundStyle(.secondary)
+                            Text("v\(version) · \(Self.artifactStatusLabel(artifact.status))").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
@@ -296,6 +420,7 @@ struct DesktopTaskView: View {
                 if let fresh = try? await link.task(id: task.id) { current = fresh }
                 artifacts = try await link.artifacts(taskID: task.id)
             }
+            await refreshPendingRequests()
             error = nil
             if !current.isOpen { endLiveActivity(finalStatus: current.status, summary: current.resultSummary ?? current.label) }
         } catch let e as DesktopLinkError {
@@ -306,34 +431,69 @@ struct DesktopTaskView: View {
         loading = false
     }
 
+    private func refreshPendingRequests() async {
+        let fetched = (try? await link.fetchPendingRequests(sessionID: current.sourceSession)) ?? []
+        pendingRequests = fetched.filter { req in
+            req.taskID == current.id || (current.sourceSession != nil && req.sessionID == current.sourceSession)
+        }
+    }
+
+    private func decideRequest(_ request: DesktopRequest, decision: DesktopLink.Decision, answer: String) async -> String? {
+        do {
+            try await link.decide(request, decision: decision, answer: answer)
+            await refreshPendingRequests()
+            await load()
+            if pendingRequests.isEmpty && trackingLiveActivity {
+                updateExistingLiveActivity(step: "已提交审批，继续执行…", pendingApprovals: 0)
+            }
+            return nil
+        } catch let e as DesktopLinkError {
+            return e.message
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     private func subscribeLiveIfOpen() async {
-        guard current.isOpen, let sessionID = current.sourceSession, !sessionID.isEmpty,
+        guard (current.isOpen || liveTrigger > 0), let sessionID = current.sourceSession, !sessionID.isEmpty,
               let stream = link.eventStream(sessionID: sessionID) else { return }
         do {
             for try await event in stream {
                 switch event {
-                case .textDelta(let s): liveText += s
+                case .textDelta(let s):
+                    liveText += s
                 case .toolCall(_, let name, _):
                     liveStep = "正在执行：\(name)"
-                    startOrUpdateLiveActivity(step: liveStep)
+                    updateExistingLiveActivity(step: liveStep)
                 case .subAgentStart(_, _, let display, _):
                     liveStep = "子 Agent：\(display)"
-                    startOrUpdateLiveActivity(step: liveStep)
+                    updateExistingLiveActivity(step: liveStep)
                 case .confirmRequest(_, let title, _, _):
                     liveStep = "等待你审批：\(title)"
-                    startOrUpdateLiveActivity(step: liveStep, pendingApprovals: 1)
+                    await refreshPendingRequests()
+                    updateExistingLiveActivity(step: liveStep, pendingApprovals: max(1, pendingRequests.count))
+                case .requestResolved:
+                    await refreshPendingRequests()
+                    if pendingRequests.isEmpty {
+                        liveStep = "继续执行中…"
+                        updateExistingLiveActivity(step: liveStep, pendingApprovals: 0)
+                    }
                 case .taskUpdated(let tid, let status, let summary) where tid == current.id:
-                    liveStep = status
+                    liveStep = Self.taskStatusLabel(status)
                     if !["pending", "in_progress", "waiting_user"].contains(status) {
-                        endLiveActivity(finalStatus: status, summary: summary.isEmpty ? status : summary)
+                        endLiveActivity(finalStatus: status, summary: summary.isEmpty ? Self.taskStatusLabel(status) : summary)
+                        liveStep = ""
+                        liveTrigger = 0
                         await load()
                         return
                     }
                 case .turnDone:
                     liveStep = ""
+                    liveTrigger = 0
                     await load()
                 case .error(let msg):
                     error = msg
+                    liveStep = ""
                 default:
                     break
                 }
@@ -349,6 +509,7 @@ struct DesktopTaskView: View {
         do {
             current = try await link.cancelTask(id: current.id)
             endLiveActivity(finalStatus: "cancelled", summary: "已取消")
+            liveStep = ""
             await load()
         } catch let e as DesktopLinkError { error = e.message }
         catch { self.error = error.localizedDescription }
@@ -359,6 +520,9 @@ struct DesktopTaskView: View {
         defer { acting = false }
         do {
             current = try await link.retryTask(id: current.id)
+            liveText = ""
+            liveStep = "已重新启动任务，等待桌面响应…"
+            liveTrigger &+= 1
             await load()
         } catch let e as DesktopLinkError { error = e.message }
         catch { self.error = error.localizedDescription }
@@ -372,7 +536,9 @@ struct DesktopTaskView: View {
         defer { sendingFollowUp = false }
         do {
             try await link.sendPrompt(sessionID: sessionID, message: text, agentName: current.ownerName)
+            liveText = ""
             liveStep = "已发送追问，等待桌面响应…"
+            liveTrigger &+= 1
         } catch let e as DesktopLinkError {
             error = e.message
             followUpDraft = text
@@ -418,8 +584,49 @@ struct DesktopTaskView: View {
         }
     }
 
-    private func startOrUpdateLiveActivity(step: String, pendingApprovals: Int = 0) {
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+    private func refreshLiveActivityStatus() {
+        let taskID = current.id
+        trackingLiveActivity = Activity<DesktopTaskActivityAttributes>.activities.contains { $0.attributes.taskID == taskID }
+    }
+
+    private func startLiveActivityManually() {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            liveActivityNotice = "请在系统设置中允许 CrabAgent 显示实时活动。"
+            return
+        }
+        let step = liveStep.isEmpty ? current.label : liveStep
+        let state = DesktopTaskActivityAttributes.ContentState(
+            status: pendingRequests.isEmpty ? current.status : "waiting_user",
+            stepSummary: step,
+            pendingApprovals: pendingRequests.count,
+            updatedAt: .now
+        )
+        let taskID = current.id
+        let name = desktopName
+        let host = desktopHost
+        let title = current.title
+        _Concurrency.Task {
+            let ok = await Self.applyLiveActivityUpdate(
+                taskID: taskID, desktopName: name, desktopHost: host, title: title, state: state, createIfMissing: true
+            )
+            if ok {
+                trackingLiveActivity = true
+                liveActivityNotice = "已开启灵动岛跟踪（仅在 App 前台活跃时实时更新）。"
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                liveActivityNotice = "无法开启灵动岛，请检查系统「实时活动」权限。"
+            }
+        }
+    }
+
+    private func stopLiveActivityManually() {
+        trackingLiveActivity = false
+        liveActivityNotice = "已停止灵动岛跟踪。"
+        endLiveActivity(finalStatus: current.status, summary: "已停止跟踪", immediate: true)
+    }
+
+    private func updateExistingLiveActivity(step: String, pendingApprovals: Int = 0) {
+        guard trackingLiveActivity, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let state = DesktopTaskActivityAttributes.ContentState(
             status: pendingApprovals > 0 ? "waiting_user" : current.status,
             stepSummary: step,
@@ -428,38 +635,56 @@ struct DesktopTaskView: View {
         )
         let taskID = current.id
         let name = desktopName
+        let host = desktopHost
         let title = current.title
         _Concurrency.Task.detached {
-            await Self.applyLiveActivityUpdate(taskID: taskID, desktopName: name, title: title, state: state)
+            _ = await Self.applyLiveActivityUpdate(
+                taskID: taskID, desktopName: name, desktopHost: host, title: title, state: state, createIfMissing: false
+            )
         }
     }
 
-    private func endLiveActivity(finalStatus: String, summary: String) {
+    private func endLiveActivity(finalStatus: String, summary: String, immediate: Bool = false) {
+        trackingLiveActivity = false
         let state = DesktopTaskActivityAttributes.ContentState(
             status: finalStatus, stepSummary: summary, pendingApprovals: 0, updatedAt: .now
         )
         let taskID = current.id
         _Concurrency.Task.detached {
-            await Self.applyLiveActivityEnd(taskID: taskID, state: state)
+            await Self.applyLiveActivityEnd(taskID: taskID, state: state, immediate: immediate)
         }
     }
 
     private nonisolated static func applyLiveActivityUpdate(
-        taskID: Int, desktopName: String, title: String, state: DesktopTaskActivityAttributes.ContentState
-    ) async {
+        taskID: Int, desktopName: String, desktopHost: String?, title: String,
+        state: DesktopTaskActivityAttributes.ContentState, createIfMissing: Bool
+    ) async -> Bool {
         if let existing = Activity<DesktopTaskActivityAttributes>.activities.first(where: { $0.attributes.taskID == taskID }) {
             await existing.update(ActivityContent(state: state, staleDate: nil))
-        } else {
-            let attrs = DesktopTaskActivityAttributes(desktopName: desktopName, taskID: taskID, taskTitle: title)
-            _ = try? Activity.request(attributes: attrs, content: ActivityContent(state: state, staleDate: nil))
+            return true
+        } else if createIfMissing {
+            let attrs = DesktopTaskActivityAttributes(desktopName: desktopName, desktopHost: desktopHost, taskID: taskID, taskTitle: title)
+            return (try? Activity.request(attributes: attrs, content: ActivityContent(state: state, staleDate: nil))) != nil
         }
+        return false
     }
 
     private nonisolated static func applyLiveActivityEnd(
-        taskID: Int, state: DesktopTaskActivityAttributes.ContentState
+        taskID: Int, state: DesktopTaskActivityAttributes.ContentState, immediate: Bool
     ) async {
+        let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .after(.now.addingTimeInterval(300))
         for activity in Activity<DesktopTaskActivityAttributes>.activities where activity.attributes.taskID == taskID {
-            await activity.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .after(.now.addingTimeInterval(300)))
+            await activity.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: policy)
         }
     }
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

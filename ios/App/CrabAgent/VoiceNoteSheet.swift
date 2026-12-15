@@ -19,54 +19,100 @@ struct VoiceNoteSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var recorder = VoiceRecorder()
+    @State private var mode: VoiceNoteStructure.Mode = .quickNote
     @State private var phase: Phase = .recording
-    @State private var output: VoiceNoteStructure.Output?
+    @State private var rawTranscript = ""
+    @State private var structureTask: _Concurrency.Task<Void, Never>?
     @State private var error: String?
     @State private var saving = false
+    @State private var confirmingDiscard = false
     /// Working copies the user edits in the review card.
     @State private var draftTodos: [VoiceNoteStructure.Todo] = []
     @State private var draftQuestions: [String] = []
     @State private var draftNotes = ""
     @State private var people: [String] = []
 
+    private var hasSavableContent: Bool {
+        let hasValidTodo = draftTodos.contains { $0.keep && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let hasNoteContent = !draftNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !people.isEmpty || !draftQuestions.isEmpty
+        return hasValidTodo || hasNoteContent
+    }
+
+    private var isPermissionError: Bool {
+        guard let error else { return false }
+        return error.contains("权限")
+    }
+
     var body: some View {
         NavigationStack {
             Group {
                 switch phase {
                 case .recording: recordingView
-                case .structuring: ProgressView("正在整理…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .structuring: structuringView
                 case .review: reviewView
                 }
             }
-            .navigationTitle("语音速记")
+            .navigationTitle(mode.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
-                        if recorder.isRecording { recorder.cancel() }
-                        dismiss()
+                        if phase == .review && hasSavableContent {
+                            confirmingDiscard = true
+                        } else {
+                            cancelAndDismiss()
+                        }
                     }
+                    .disabled(saving)
                 }
                 if phase == .review {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("保存") { _Concurrency.Task { await save() } }
-                            .disabled(saving || (!draftTodos.contains { $0.keep } && draftNotes.isEmpty))
+                        Button(saving ? "保存中…" : "保存") { _Concurrency.Task { await save() } }
+                            .disabled(saving || !hasSavableContent)
                             .accessibilityIdentifier("voice-save")
                     }
                 }
             }
-            .interactiveDismissDisabled(recorder.isRecording || phase == .structuring)
+            .interactiveDismissDisabled(recorder.isRecording || phase == .structuring || saving || (phase == .review && hasSavableContent))
+            .confirmationDialog("放弃这次速记内容？", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("放弃并关闭", role: .destructive) { cancelAndDismiss() }
+                Button("继续编辑", role: .cancel) {}
+            }
             .alert("语音速记", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                if isPermissionError {
+                    Button("打开系统设置") { openAppSettings() }
+                }
                 Button("好", role: .cancel) {}
             } message: { Text(error ?? "") }
+            .onChange(of: recorder.error) { _, err in
+                if let err, !err.isEmpty { error = err }
+            }
         }
-        .onDisappear { if recorder.isRecording { recorder.cancel() } }
+        .onDisappear {
+            structureTask?.cancel()
+            if recorder.isRecording { recorder.cancel() }
+        }
+    }
+
+    private func cancelAndDismiss() {
+        structureTask?.cancel()
+        if recorder.isRecording { recorder.cancel() }
+        dismiss()
     }
 
     // MARK: - Recording
 
     private var recordingView: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: 20) {
+            Picker("记录模式", selection: $mode) {
+                ForEach(VoiceNoteStructure.Mode.allCases) { m in
+                    Text(m.title).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(recorder.isRecording)
+
             Spacer()
             VStack(spacing: 10) {
                 Image(systemName: recorder.isRecording ? "waveform" : "mic.circle.fill")
@@ -74,37 +120,64 @@ struct VoiceNoteSheet: View {
                     .foregroundStyle(recorder.isRecording ? .red : .teal)
                     .scaleEffect(recorder.isRecording ? 1 + CGFloat(recorder.audioLevel) * 0.8 : 1)
                     .animation(.easeOut(duration: 0.12), value: recorder.audioLevel)
+                if recorder.phase == .listening {
+                    Text(formattedElapsed)
+                        .font(.title2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.red)
+                }
                 Text(statusLine).font(.subheadline).foregroundStyle(.secondary)
+                if recorder.isRecording {
+                    Label("支持锁屏或切换 App 继续录音（灵动岛显示进度）", systemImage: "lock.open.display")
+                        .font(.caption2)
+                        .foregroundStyle(.teal)
+                }
                 if recorder.onServer {
                     Label("当前语言没有离线模型，这段会经过苹果服务器识别。", systemImage: "network")
                         .font(.caption).foregroundStyle(.orange)
                 }
             }
 
-            ScrollView {
-                Text(recorder.transcript.isEmpty ? "点下面的按钮开始说话" : recorder.transcript)
-                    .font(recorder.transcript.isEmpty ? .body : .body.leading(.tight))
-                    .foregroundStyle(recorder.transcript.isEmpty ? .secondary : .primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Text(recorder.transcript.isEmpty ? "点下面的按钮开始说话" : recorder.transcript)
+                        .font(recorder.transcript.isEmpty ? .body : .body.leading(.tight))
+                        .foregroundStyle(recorder.transcript.isEmpty ? .secondary : .primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                        .id("transcript-tail")
+                }
+                .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                .frame(minHeight: 140, maxHeight: 240)
+                .onChange(of: recorder.transcript) { _, _ in
+                    proxy.scrollTo("transcript-tail", anchor: .bottom)
+                }
             }
-            .frame(minHeight: 140, maxHeight: 240)
 
             Spacer()
 
-            Button {
-                _Concurrency.Task { await toggleRecording() }
-            } label: {
-                Label(recorder.isRecording ? "说完，点这里结束" : "点一下开始说话",
-                      systemImage: recorder.isRecording ? "stop.circle.fill" : "mic.fill")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 54)
+            VStack(spacing: 10) {
+                Button {
+                    _Concurrency.Task { await toggleRecording() }
+                } label: {
+                    Label(recorder.isRecording ? "说完，点这里结束" : "点一下开始说话",
+                          systemImage: recorder.isRecording ? "stop.circle.fill" : "mic.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(recorder.isRecording ? .red : .teal)
+                .disabled(recorder.phase == .requestingPermission || recorder.phase == .preparingModel || recorder.phase == .finishing)
+                .accessibilityIdentifier("voice-toggle")
+
+                if recorder.isRecording {
+                    Button("放弃本次录音，重新说") {
+                        recorder.cancel()
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(recorder.isRecording ? .red : .teal)
-            .disabled(recorder.phase == .requestingPermission || recorder.phase == .preparingModel)
-            .accessibilityIdentifier("voice-toggle")
 
             Text("点一下开始，再点一下结束。助手会把待办、人名、截止时间整理出来，你确认后才保存。")
                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -112,43 +185,74 @@ struct VoiceNoteSheet: View {
         .padding(20)
     }
 
+    private var structuringView: some View {
+        VStack(spacing: 16) {
+            ProgressView("正在整理待办与要点…")
+            Button("直接按原文保存为笔记") {
+                structureTask?.cancel()
+                draftNotes = rawTranscript
+                draftTodos = []
+                draftQuestions = []
+                people = []
+                phase = .review
+            }
+            .font(.footnote)
+            .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var formattedElapsed: String {
+        let mins = recorder.elapsedSeconds / 60
+        let secs = recorder.elapsedSeconds % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
     private var statusLine: String {
         switch recorder.phase {
-        case .idle: return "点一下开始"
+        case .idle: return mode == .meeting ? "点一下开始录制会议" : "点一下开始"
         case .requestingPermission: return "正在请求权限…"
         case .preparingModel: return "正在准备离线识别模型（首次需要下载）…"
-        case .listening: return "正在听…"
+        case .listening: return mode == .meeting ? "正在持续录音并离线转写…" : "正在听…"
         case .finishing: return "正在收尾…"
         }
     }
 
     private func toggleRecording() async {
         if recorder.isRecording {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             let text = await recorder.stop()
             guard !text.isEmpty else { error = "没有听到内容。"; return }
+            rawTranscript = text
             phase = .structuring
-            switch await model.structureVoiceNote(text) {
-            case .structured(let out):
-                draftTodos = out.todos
-                draftQuestions = out.questions
-                draftNotes = out.notes
-                people = out.people
-                phase = .review
-            case .noProvider:
-                // Keep the transcript as a plain note the user can still use.
-                draftNotes = text
-                error = "没有配置模型，这段话只保留为笔记，不会提取待办。"
-                phase = .review
-            case .empty:
-                error = "没有听到内容。"
-                phase = .recording
-            case .failed(let reason):
-                draftNotes = text
-                error = "整理失败（\(reason)），这段话只保留为笔记。"
-                phase = .review
+            structureTask?.cancel()
+            let selectedMode = mode
+            structureTask = _Concurrency.Task {
+                let result = await model.structureVoiceNote(text, mode: selectedMode)
+                guard !_Concurrency.Task.isCancelled else { return }
+                switch result {
+                case .structured(let out):
+                    draftTodos = out.todos
+                    draftQuestions = out.questions
+                    draftNotes = out.notes
+                    people = out.people
+                    phase = .review
+                case .noProvider:
+                    draftNotes = text
+                    error = "没有配置模型，这段话只保留为笔记，不会提取待办。"
+                    phase = .review
+                case .empty:
+                    error = "没有听到内容。"
+                    phase = .recording
+                case .failed(let reason):
+                    draftNotes = text
+                    error = "整理失败（\(reason)），这段话只保留为笔记。"
+                    phase = .review
+                }
             }
         } else {
-            await recorder.start()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            await recorder.start(modeTitle: mode.title, enableLiveActivity: true)
             if let failure = recorder.error { error = failure }
         }
     }
@@ -185,24 +289,40 @@ struct VoiceNoteSheet: View {
                 TextField("这段话讲了什么", text: $draftNotes, axis: .vertical)
                     .lineLimit(2...6)
             } header: { Text("笔记") }
+            Section {
+                Button("放弃整理，重新录音") {
+                    draftTodos = []
+                    draftQuestions = []
+                    draftNotes = ""
+                    people = []
+                    phase = .recording
+                }
+                .foregroundStyle(.secondary)
+            }
         }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func save() async {
         guard !saving else { return }
         saving = true
         defer { saving = false }
-        for todo in draftTodos where todo.keep && !todo.title.trimmingCharacters(in: .whitespaces).isEmpty {
-            _ = await model.addTodo(Todo(
-                title: todo.title, notes: todo.person.map { "相关人：\($0)" } ?? "",
+        var hadFailure = false
+        for todo in draftTodos where todo.keep && !todo.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let ok = await model.addTodo(Todo(
+                title: todo.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                notes: todo.person.map { "相关人：\($0)" } ?? "",
                 dueAt: todo.due, conversationID: nil, source: .voice
             ))
+            if ok == nil { hadFailure = true }
         }
-        if !draftNotes.isEmpty {
-            let title = "语音速记 " + Date.now.formatted(Date.FormatStyle(date: .numeric, time: .shortened).locale(Locale(identifier: "zh_CN")))
+        let trimmedNotes = draftNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNotes.isEmpty || !people.isEmpty || !draftQuestions.isEmpty {
+            let prefix = mode == .meeting ? "会议纪要 " : "语音速记 "
+            let title = prefix + Date.now.formatted(Date.FormatStyle(date: .numeric, time: .shortened).locale(Locale(identifier: "zh_CN")))
             let note = Note(
                 title: title,
-                body: draftNotes,
+                body: trimmedNotes,
                 people: people,
                 openQuestions: draftQuestions,
                 source: .voice,
@@ -210,9 +330,16 @@ struct VoiceNoteSheet: View {
             )
             if let savedNote = await model.addNote(note) {
                 SpotlightIndexer.index(note: savedNote)
+            } else {
+                hadFailure = true
             }
         }
-        dismiss()
+        if hadFailure {
+            error = "部分内容保存失败，请重试。"
+        } else {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            dismiss()
+        }
     }
 }
 
@@ -223,11 +350,13 @@ private struct TodoDraftRow: View {
     @State private var editingDue = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 10) {
             Button { todo.keep.toggle() } label: {
                 Image(systemName: todo.keep ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(todo.keep ? .teal : .secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(todo.keep ? "保留 \(todo.title)" : "不保存 \(todo.title)")
@@ -238,11 +367,16 @@ private struct TodoDraftRow: View {
                         Label(person, systemImage: "person").font(.caption).foregroundStyle(.secondary)
                     }
                     Button {
+                        if !editingDue && todo.due == nil {
+                            todo.due = Date().addingTimeInterval(3600)
+                        }
                         editingDue.toggle()
                     } label: {
                         Label(todo.due.map { $0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(Locale(identifier: "zh_CN"))) } ?? "加时间",
                               systemImage: "clock")
-                            .font(.caption).foregroundStyle(todo.due == nil ? Color.secondary : Color.teal)
+                            .font(.caption)
+                            .foregroundStyle(todo.due == nil ? Color.secondary : Color.teal)
+                            .padding(.vertical, 4)
                     }
                     .buttonStyle(.plain)
                 }

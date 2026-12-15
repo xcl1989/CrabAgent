@@ -46,16 +46,19 @@ public struct MorningBriefingService: Sendable {
         public let recentConversations: [Conversation]
         public let recentNotes: [Note]
         public let memories: [Memory]
+        public let locationLabel: String?
 
         public init(
             scheduleLines: [String], openTodos: [Todo],
-            recentConversations: [Conversation], recentNotes: [Note], memories: [Memory]
+            recentConversations: [Conversation], recentNotes: [Note], memories: [Memory],
+            locationLabel: String? = nil
         ) {
             self.scheduleLines = scheduleLines
             self.openTodos = openTodos
             self.recentConversations = recentConversations
             self.recentNotes = recentNotes
             self.memories = memories
+            self.locationLabel = locationLabel
         }
     }
 
@@ -125,6 +128,9 @@ public struct MorningBriefingService: Sendable {
         }
         // Require at least 2 active signals so the card is genuinely cross-source.
         guard sections.count >= 2 else { return "" }
+        if let loc = input.locationLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
+            sections.insert("【当前位置】\(loc)", at: 0)
+        }
         return sections.joined(separator: "\n\n")
     }
 

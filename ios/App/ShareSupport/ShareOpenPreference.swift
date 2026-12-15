@@ -7,7 +7,7 @@ import Foundation
 enum ShareOpenPreference {
     static let key = "openAppAfterShare"
     static let groupID = "group.com.crabagent.ios"
-    static let scheme = "crabagent://assistant"
+    static let scheme = "crabagent://share-inbox"
 
     static var defaults: UserDefaults {
         UserDefaults(suiteName: groupID) ?? .standard

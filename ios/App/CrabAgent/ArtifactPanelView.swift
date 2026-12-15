@@ -99,6 +99,8 @@ struct ApprovalSheet: ViewModifier {
         switch request.toolName {
         case "handoff_to_desktop": return "转交给电脑"
         case "create_reminder": return "添加提醒"
+        case "create_calendar_event": return "添加日程"
+        case "complete_system_reminder": return "完成系统提醒"
         case "create_todo": return "添加待办"
         case "complete_todo": return "标记待办完成"
         case "create_skill": return "保存技能"
@@ -226,27 +228,66 @@ extension View {
     }
 }
 
-/// Artifacts produced in the active conversation (roadmap §2.3): newest
-/// first, grouped by filename with version badges. Tap to preview; share
-/// to export to Files or another app.
+/// Artifacts produced in conversations (roadmap §2.3): newest first, grouped
+/// by filename with version badges. Supports viewing either the active
+/// conversation's artifacts or all conversations' artifacts.
 struct ArtifactPanelView: View {
     @Environment(AppModel.self) private var model
+    @State private var scope: Scope = .all
     @State private var groups: [ArtifactGroup] = []
     @State private var preview: Artifact?
     @State private var previewText = ""
     @State private var shareURL: URL?
+    @State private var shareError: String?
+
+    private enum Scope: String, CaseIterable, Identifiable {
+        case all = "全部对话"
+        case active = "当前对话"
+        var id: Self { self }
+    }
 
     private struct ArtifactGroup: Identifiable {
         let id: String
         let filename: String
         let format: String
+        let conversationTitle: String?
+        let latestDate: Date
         let versions: [Artifact]
+    }
+
+    private var reloadKey: String {
+        "\(scope.rawValue)-\(model.activeConversationID ?? "")-\(model.transcriptRevision)-\(model.conversationsRevision)"
     }
 
     var body: some View {
         List {
+            Section {
+                Picker("范围", selection: $scope) {
+                    ForEach(Scope.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
+            if scope == .active, let title = model.activeConversation?.title, !title.isEmpty {
+                Section {
+                    Label("当前对话：\(title)", systemImage: "bubble.left")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if groups.isEmpty {
-                ContentUnavailableView("还没有成果", systemImage: "doc.badge.plus", description: Text("让助手把内容整理成 Markdown 或 JSON 保存，会出现在这里。"))
+                ContentUnavailableView(
+                    "还没有成果",
+                    systemImage: "doc.badge.plus",
+                    description: Text(scope == .active
+                        ? "当前对话还没有保存成果。可切换到「全部对话」，或让助手把内容整理保存为 Markdown / JSON。"
+                        : "让助手把内容整理成 Markdown 或 JSON 保存，或生成周报存为成果，都会出现在这里。")
+                )
             }
             ForEach(groups) { group in
                 Section {
@@ -254,18 +295,18 @@ struct ArtifactPanelView: View {
                         versionRow(artifact)
                     }
                 } header: {
-                    Text(verbatim: group.filename + "." + group.format)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: group.filename + "." + group.format)
+                        if scope == .all, let convTitle = group.conversationTitle, !convTitle.isEmpty {
+                            Text("来自：\(convTitle)").font(.caption2).foregroundStyle(.tertiary)
+                        }
+                    }
                 }
             }
         }
         .navigationTitle("成果")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Image(systemName: "folder.badge.gearshape").foregroundStyle(.secondary)
-                    .accessibilityLabel("成果保存在 App 容器内")
-            }
-        }
-        .task(id: model.transcriptRevision) { await reload() }
+        .refreshable { await reload() }
+        .task(id: reloadKey) { await reload() }
         .sheet(isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } })) {
             if let preview {
                 ArtifactPreview(artifact: preview, text: previewText, url: artifactURL(preview))
@@ -274,34 +315,55 @@ struct ArtifactPanelView: View {
         .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
             if let url = shareURL { ShareSheet(items: [url]) }
         }
+        .alert("无法导出", isPresented: Binding(get: { shareError != nil }, set: { if !$0 { shareError = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(shareError ?? "")
+        }
     }
 
     private func reload() async {
-        guard let conversationID = model.activeConversationID else { groups = []; return }
-        let artifacts = (try? await model.work.read { state in
-            state.artifacts.values.filter { $0.taskID.hasPrefix(conversationID + ":") }
+        let activeID = model.activeConversationID
+        let allConvs = model.activeConversations + model.archivedConversations
+        let convTitleMap = Dictionary(uniqueKeysWithValues: allConvs.map { ($0.id, $0.title) })
+        let currentScope = scope
+        let artifacts: [Artifact] = (try? await model.work.read { state -> [Artifact] in
+            if currentScope == .active {
+                guard let activeID else { return [] }
+                return state.artifacts.values.filter { $0.taskID.hasPrefix(activeID + ":") }
+            }
+            return Array(state.artifacts.values)
         }) ?? []
-        var byName: [String: [Artifact]] = [:]
+        var byKey: [String: (convID: String, filename: String, format: String, list: [Artifact])] = [:]
         for a in artifacts {
+            let convID = a.taskID.split(separator: ":").first.map(String.init) ?? ""
             let name = a.relativePath.split(separator: "/").last.map(String.init) ?? a.id
             let stem = name.replacingOccurrences(of: ".v\(a.version).\(a.format)", with: "")
-            byName["\(stem).\(a.format)", default: []].append(a)
+            let key = "\(convID)|\(stem).\(a.format)"
+            var entry = byKey[key] ?? (convID: convID, filename: stem, format: a.format, list: [])
+            entry.list.append(a)
+            byKey[key] = entry
         }
-        groups = byName.map { key, list in
-            let parts = key.split(separator: ".").map(String.init)
+        groups = byKey.map { key, entry in
+            let sortedVersions = entry.list.sorted { $0.version > $1.version }
+            let latest = sortedVersions.first.map(artifactVersionDate) ?? .distantPast
             return ArtifactGroup(
-                id: key, filename: parts.dropLast().joined(separator: "."), format: parts.last ?? "",
-                versions: list.sorted { $0.version > $1.version }
+                id: key,
+                filename: entry.filename,
+                format: entry.format,
+                conversationTitle: convTitleMap[entry.convID],
+                latestDate: latest,
+                versions: sortedVersions
             )
         }
-        .sorted { $0.versions.first.map(\.version) ?? 0 > $1.versions.first.map(\.version) ?? 0 }
+        .sorted { $0.latestDate > $1.latestDate }
     }
 
     private func versionRow(_ artifact: Artifact) -> some View {
         Button { open(artifact) } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: "v\(artifact.version)").font(.body.weight(.medium))
+                    Text(verbatim: "v\(artifact.version)").font(.body.weight(.medium)).foregroundStyle(.primary)
                     Text(verbatim: metaLine(artifact)).font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -311,15 +373,26 @@ struct ArtifactPanelView: View {
         .swipeActions(edge: .trailing) {
             Button("分享", systemImage: "square.and.arrow.up") { share(artifact) }.tint(.blue)
         }
+        .contextMenu {
+            Button { open(artifact) } label: { Label("预览", systemImage: "eye") }
+            Button {
+                let store = ArtifactStore(root: model.container.supportDirectory)
+                if let content = try? store.read(artifact) {
+                    UIPasteboard.general.string = content
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+            } label: { Label("复制全文", systemImage: "doc.on.doc") }
+            Button { share(artifact) } label: { Label("导出或分享", systemImage: "square.and.arrow.up") }
+        }
     }
 
     private func metaLine(_ a: Artifact) -> String {
-        let relative = Date.RelativeFormatStyle(presentation: .named).format(artifactVersionDate(a))
-        return "\(a.byteCount) 字节 · \(relative)"
+        let size = ByteCountFormatter.string(fromByteCount: Int64(a.byteCount), countStyle: .file)
+        let relative = Date.RelativeFormatStyle(presentation: .named, locale: Locale(identifier: "zh_CN")).format(artifactVersionDate(a))
+        return "\(size) · \(relative)"
     }
 
     private func artifactVersionDate(_ a: Artifact) -> Date {
-        // Artifacts carry no timestamp; use the file's modification date.
         let url = model.container.supportDirectory.appendingPathComponent(a.relativePath)
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         return (attrs?[.modificationDate] as? Date) ?? Date()
@@ -335,26 +408,63 @@ struct ArtifactPanelView: View {
         ArtifactStore(root: model.container.supportDirectory).url(for: artifact)
     }
 
-    private func share(_ artifact: Artifact) { shareURL = artifactURL(artifact) }
+    private func share(_ artifact: Artifact) {
+        if let url = artifactURL(artifact) {
+            shareURL = url
+        } else {
+            shareError = "找不到该成果的本地文件，可能已被清理。"
+        }
+    }
 }
 
 private struct ArtifactPreview: View {
+    @Environment(\.dismiss) private var dismiss
     let artifact: Artifact
     let text: String
     let url: URL?
+    @State private var copied = false
+
+    private var cleanTitle: String {
+        let raw = artifact.relativePath.split(separator: "/").last.map(String.init) ?? artifact.id
+        let stem = raw.replacingOccurrences(of: ".v\(artifact.version).\(artifact.format)", with: "")
+        return "\(stem).\(artifact.format) (v\(artifact.version))"
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(text)
-                    .font(artifact.format == "json" ? .system(.footnote, design: .monospaced) : .body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+                Group {
+                    if artifact.format.lowercased() == "json" {
+                        Text(text)
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                    } else {
+                        MarkdownMessageView(text: text)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
             }
-            .navigationTitle("\(artifact.relativePath.split(separator: "/").last.map(String.init) ?? "") · v\(artifact.version)")
+            .navigationTitle(cleanTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        UIPasteboard.general.string = text
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        copied = true
+                        _Concurrency.Task {
+                            try? await _Concurrency.Task.sleep(for: .seconds(1.5))
+                            copied = false
+                        }
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .accessibilityLabel("复制全文")
+
                     if let url {
                         ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
                             .accessibilityLabel("导出")

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WidgetKit
 
 /// One-tap entry to the assistant from Lock Screen / Home Screen.
@@ -24,18 +25,67 @@ struct AssistantWidgetView: View {
     @Environment(\.widgetFamily) private var family
 
     var body: some View {
-        Link(destination: URL(string: "crabagent://assistant")!) {
-            VStack(spacing: 4) {
-                Image(systemName: "sparkles").font(.title2.weight(.semibold))
-                if family != .accessoryCircular {
-                    Text(entry.name).font(family == .systemSmall ? .subheadline.weight(.semibold) : .headline)
-                    if family == .systemMedium {
-                        Text("说点什么…").font(.caption).foregroundStyle(.secondary)
-                    }
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .containerBackground(for: .widget) {
+                if family == .accessoryCircular || family == .accessoryRectangular {
+                    Color.clear
+                } else {
+                    Color(uiColor: .secondarySystemGroupedBackground)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .containerBackground(.background.tertiary, for: .widget)
+            .widgetURL(URL(string: "crabagent://assistant")!)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch family {
+        case .accessoryCircular:
+            ZStack {
+                AccessoryWidgetBackground()
+                Image(systemName: "sparkles").font(.title3.weight(.semibold))
+            }
+        case .accessoryRectangular:
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles").font(.headline)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.name).font(.headline).lineLimit(1)
+                    Text("轻点开始对话").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+        case .systemMedium:
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Color.teal.opacity(0.16))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "sparkles")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.teal)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text("点这里直接提问、整理待办或交办任务…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+        default:
+            VStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.teal)
+                Text(entry.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
         }
     }
 }
@@ -58,9 +108,11 @@ struct CrabAgentWidgetBundle: WidgetBundle {
         TodoWidget()
         DesktopStatusWidget()
         DesktopTaskLiveActivity()
+        VoiceRecordingLiveActivity()
         if #available(iOS 18.0, *) {
             AssistantControlWidget()
             VoiceNoteControlWidget()
+            ScanDocumentControlWidget()
         }
     }
 }

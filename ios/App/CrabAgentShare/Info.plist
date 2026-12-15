@@ -25,15 +25,19 @@
 		<key>NSExtensionAttributes</key>
 		<dict>
 			<key>NSExtensionActivationRule</key>
-			<string>extensionItems.@count == 1 AND SUBQUERY(extensionItems, $item,
-  ($item.attachments.@count == 1 AND SUBQUERY($item.attachments, $attachment,
+			<string>extensionItems.@count &gt;= 1 AND extensionItems.@count &lt;= 10 AND SUBQUERY(extensionItems, $item,
+  ($item.attachments.@count &gt;= 1 AND $item.attachments.@count &lt;= 10 AND SUBQUERY($item.attachments, $attachment,
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf" OR
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.openxmlformats.wordprocessingml.document" OR
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.openxmlformats.spreadsheetml.sheet" OR
+    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.openxmlformats.presentationml.presentation" OR
+    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.mail.email" OR
+    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.email-message" OR
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR
+    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" OR
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text"
-  ).@count == 1) OR ($item.attachments.@count == 0 AND $item.attributedContentText != nil)
-).@count == 1</string>
+  ).@count &gt;= 1) OR ($item.attachments.@count == 0 AND $item.attributedContentText != nil)
+).@count &gt;= 1</string>
 		</dict>
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.share-services</string>

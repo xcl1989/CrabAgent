@@ -8,16 +8,33 @@ import UIKit
 /// edit, and model-send privacy toggle.
 struct MemoryPanelView: View {
     @Environment(AppModel.self) private var model
+    var initialSearch: String = ""
+    var includeSensitiveOnOpen: Bool = false
     var onOpenConversation: ((String) -> Void)? = nil
 
     @State private var sections: [AppModel.MemorySection] = []
-    @State private var showSensitive = false
+    @State private var loaded = false
+    @State private var showSensitive: Bool
     @State private var runningExtraction = false
+    @State private var batchWorking = false
     @State private var message: String?
-    @State private var searchText = ""
+    @State private var searchText: String
     @State private var adding = false
     @State private var editing: Memory?
+    @State private var deleting: Memory?
     @State private var confirmingClearPending = false
+
+    init(
+        initialSearch: String = "",
+        includeSensitiveOnOpen: Bool = false,
+        onOpenConversation: ((String) -> Void)? = nil
+    ) {
+        self.initialSearch = initialSearch
+        self.includeSensitiveOnOpen = includeSensitiveOnOpen
+        self.onOpenConversation = onOpenConversation
+        _searchText = State(initialValue: initialSearch)
+        _showSensitive = State(initialValue: includeSensitiveOnOpen)
+    }
 
     private var filteredSections: [AppModel.MemorySection] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -38,17 +55,27 @@ struct MemoryPanelView: View {
             if let message {
                 Section {
                     HStack(spacing: 8) {
-                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                        Text(message).font(.footnote).foregroundStyle(.teal)
                         Spacer()
                         Button { self.message = nil } label: {
-                            Image(systemName: "xmark").font(.caption2).foregroundStyle(.tertiary)
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("关闭提示")
                     }
                 }
             }
 
-            if sections.isEmpty {
+            if !loaded {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取记忆…").font(.footnote).foregroundStyle(.secondary)
+                }
+            } else if sections.isEmpty {
                 ContentUnavailableView {
                     Label("还没有记忆", systemImage: "brain")
                 } description: {
@@ -68,13 +95,14 @@ struct MemoryPanelView: View {
                                 Button {
                                     _Concurrency.Task { await resolveBatch(section.items, keep: true) }
                                 } label: {
-                                    Label("全部确认 (\(section.items.count))", systemImage: "checkmark.circle.fill")
+                                    Label(batchWorking ? "处理中…" : "全部确认 (\(section.items.count))", systemImage: "checkmark.circle.fill")
                                         .font(.caption.weight(.semibold))
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 6)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.teal)
+                                .disabled(batchWorking)
 
                                 Button(role: .destructive) {
                                     confirmingClearPending = true
@@ -85,6 +113,7 @@ struct MemoryPanelView: View {
                                         .padding(.vertical, 6)
                                 }
                                 .buttonStyle(.bordered)
+                                .disabled(batchWorking)
                             }
                             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                         }
@@ -93,14 +122,21 @@ struct MemoryPanelView: View {
                             MemoryRow(
                                 memory: memory,
                                 isInbox: isInbox,
+                                isBusy: model.isRunning,
                                 onResolve: resolve,
                                 onEdit: { editing = memory },
+                                onRequestDelete: { deleting = memory },
                                 onToggleSendable: { toggleSendable(memory) },
+                                onToggleSyncScope: { toggleSyncScope(memory) },
                                 onOpenConversation: onOpenConversation
                             )
-                            .swipeActions(edge: .trailing) {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button("删除", role: .destructive) {
-                                    _Concurrency.Task { await resolve(memory.id, false) }
+                                    if isInbox {
+                                        _Concurrency.Task { await resolve(memory.id, false) }
+                                    } else {
+                                        deleting = memory
+                                    }
                                 }
                                 if memory.confidence == .pending {
                                     Button("确认") {
@@ -124,6 +160,7 @@ struct MemoryPanelView: View {
         }
         .navigationTitle("记忆")
         .searchable(text: $searchText, prompt: "搜索记忆内容")
+        .refreshable { await reload() }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
@@ -162,8 +199,13 @@ struct MemoryPanelView: View {
             ProfileEditorSheet(existingSummary: nil) { result in
                 adding = false
                 switch result {
-                case .success:
-                    message = "已记住。"
+                case .success(let mem):
+                    if !mem.allowsModelSend && !showSensitive {
+                        showSensitive = true
+                        message = "已记住（含敏感信息，已自动显示「不发模型」条目）。"
+                    } else {
+                        message = "已记住。"
+                    }
                     _Concurrency.Task { await reload() }
                 case .failure(let rejection):
                     message = rejection.message
@@ -180,6 +222,17 @@ struct MemoryPanelView: View {
                     await reload()
                 }
             }
+        }
+        .confirmationDialog("删除这条记忆？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let mem = deleting {
+                    _Concurrency.Task { await resolve(mem.id, false) }
+                }
+                deleting = nil
+            }
+            Button("取消", role: .cancel) { deleting = nil }
+        } message: {
+            Text(deleting?.content ?? "")
         }
         .confirmationDialog("忽略全部 \(pendingItems.count) 条待确认记忆？", isPresented: $confirmingClearPending, titleVisibility: .visible) {
             Button("全部忽略", role: .destructive) {
@@ -219,12 +272,27 @@ struct MemoryPanelView: View {
         }
     }
 
+    private func toggleSyncScope(_ memory: Memory) {
+        _Concurrency.Task {
+            let next: MemorySyncScope = memory.syncScope == .sharedWithDesktop ? .deviceOnly : .sharedWithDesktop
+            if await model.setMemorySyncScope(memory.id, next) {
+                message = next == .sharedWithDesktop ? "已允许同步到 Mac。" : "已改为仅保留本机。"
+            } else {
+                message = "含敏感信息的记忆不允许同步到桌面。"
+            }
+            await reload()
+        }
+    }
+
     private func resolve(_ id: UUID, _ keep: Bool) async {
         if !(await model.resolveMemory(id, keep: keep)) { message = "没有保存这次更改，请再试一次。" }
         await reload()
     }
 
     private func resolveBatch(_ items: [Memory], keep: Bool) async {
+        guard !batchWorking else { return }
+        batchWorking = true
+        defer { batchWorking = false }
         var count = 0
         for item in items {
             if await model.resolveMemory(item.id, keep: keep) {
@@ -237,15 +305,19 @@ struct MemoryPanelView: View {
 
     private func reload() async {
         sections = await model.memorySections(includeUnsent: showSensitive)
+        loaded = true
     }
 }
 
 private struct MemoryRow: View {
     let memory: Memory
     let isInbox: Bool
+    let isBusy: Bool
     let onResolve: (UUID, Bool) async -> Void
     let onEdit: () -> Void
+    let onRequestDelete: () -> Void
     let onToggleSendable: () -> Void
+    let onToggleSyncScope: () -> Void
     let onOpenConversation: ((String) -> Void)?
 
     private var sourceConversationID: String? {
@@ -266,20 +338,28 @@ private struct MemoryRow: View {
                 }
 
             if isInbox {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Button("确认") { _Concurrency.Task { await onResolve(memory.id, true) } }
                         .tint(.green)
-                    Button("否决") { _Concurrency.Task { await onResolve(memory.id, false) } }
+                    Button("忽略") { _Concurrency.Task { await onResolve(memory.id, false) } }
                         .tint(.red)
                     Button("编辑") { onEdit() }
                         .tint(.teal)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
+                .font(.caption.weight(.semibold))
             }
 
             HStack(spacing: 6) {
                 confidenceBadge
+                if memory.syncScope == .sharedWithDesktop {
+                    Text("同步 Mac")
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .background(.blue.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.blue)
+                }
                 Text(sourceLabel).font(.caption2).foregroundStyle(.secondary)
                 if let cid = sourceConversationID, let onOpenConversation {
                     Button {
@@ -288,8 +368,10 @@ private struct MemoryRow: View {
                         Label(sourcePointer, systemImage: "arrow.up.right.square")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.teal)
+                            .padding(.vertical, 4)
                     }
                     .buttonStyle(.plain)
+                    .disabled(isBusy)
                 } else if isInbox {
                     Text(sourcePointer).font(.caption2).foregroundStyle(.tertiary)
                 }
@@ -305,13 +387,26 @@ private struct MemoryRow: View {
             Button { onToggleSendable() } label: {
                 Label(memory.allowsModelSend ? "不再发给模型" : "允许发给模型", systemImage: memory.allowsModelSend ? "eye.slash" : "eye")
             }
+            if memory.allowsModelSend && memory.sensitivity != .private {
+                Button { onToggleSyncScope() } label: {
+                    Label(
+                        memory.syncScope == .sharedWithDesktop ? "改为仅保留本机" : "允许同步到 Mac",
+                        systemImage: memory.syncScope == .sharedWithDesktop ? "iphone" : "desktopcomputer"
+                    )
+                }
+            }
             if let cid = sourceConversationID, let onOpenConversation {
                 Button { onOpenConversation(cid) } label: { Label("查看原对话", systemImage: "bubble.left") }
+                    .disabled(isBusy)
             }
             Button { UIPasteboard.general.string = memory.content } label: { Label("复制", systemImage: "doc.on.doc") }
             Divider()
             Button(role: .destructive) {
-                _Concurrency.Task { await onResolve(memory.id, false) }
+                if isInbox {
+                    _Concurrency.Task { await onResolve(memory.id, false) }
+                } else {
+                    onRequestDelete()
+                }
             } label: { Label("删除", systemImage: "trash") }
         }
     }

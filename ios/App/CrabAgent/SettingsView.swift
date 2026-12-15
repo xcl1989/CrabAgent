@@ -5,6 +5,9 @@ import UIKit
 
 enum SettingsRoute: Hashable {
     case schedule
+    case capabilities
+    case providers
+    case desktop
 }
 
 /// Main Settings screen: core connections up top with live status, secondary
@@ -13,6 +16,8 @@ struct SettingsView: View {
     @Binding var path: [SettingsRoute]
     @Environment(AppModel.self) private var model
     @Environment(SystemSchedule.self) private var schedule
+    @Environment(SystemContacts.self) private var contacts
+    @Environment(SystemLocation.self) private var location
     @Environment(AssistantIdentity.self) private var identity
     @State private var openAfterShare = ShareOpenPreference.enabled
 
@@ -34,17 +39,17 @@ struct SettingsView: View {
                     }
                     NavigationLink(destination: DesktopSettingsView()) {
                         HStack {
-                            Label("手机联动", systemImage: "desktopcomputer")
+                            Label("桌面端联动", systemImage: "desktopcomputer")
                             Spacer()
                             Text(desktopStatusText)
                                 .font(.subheadline)
-                                .foregroundStyle(desktopOnline ? Color.teal : Color.secondary)
+                                .foregroundStyle(desktopStatusColor)
                                 .lineLimit(1)
                         }
                     }
                 }
 
-                Section("偏好") {
+                Section {
                     NavigationLink(destination: ScheduleSettingsView(schedule: schedule)) {
                         HStack {
                             Label("日程与提醒", systemImage: "calendar.badge.clock")
@@ -55,6 +60,17 @@ struct SettingsView: View {
                         }
                     }
                     .accessibilityIdentifier("settings-schedule")
+
+                    NavigationLink(destination: SystemCapabilitiesSettingsView()) {
+                        HStack {
+                            Label("通讯录与位置", systemImage: "person.text.rectangle")
+                            Spacer()
+                            Text(capabilitiesStatusText)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings-capabilities")
 
                     NavigationLink(destination: AssistantNameView()) {
                         HStack {
@@ -77,15 +93,23 @@ struct SettingsView: View {
                         Label("分享后自动打开", systemImage: "square.and.arrow.up")
                     }
                     .accessibilityIdentifier("open-app-after-share")
+                } header: {
+                    Text("偏好")
+                } footer: {
+                    Text("开启「分享后自动打开」后，在其他 App 点分享保存到 CrabAgent 时会直接跳回并自动总结内容。")
                 }
 
-                Section("数据") {
+                Section {
                     NavigationLink(destination: UsageStatsView()) {
                         Label("用量统计", systemImage: "chart.bar")
                     }
                     NavigationLink(destination: DiagnosticsView()) {
                         Label("存储与维护", systemImage: "internaldrive")
                     }
+                } header: {
+                    Text("数据")
+                } footer: {
+                    Text(appVersionFooter)
                 }
             }
             .navigationTitle("设置")
@@ -93,10 +117,31 @@ struct SettingsView: View {
                 switch route {
                 case .schedule:
                     ScheduleSettingsView(schedule: schedule)
+                case .capabilities:
+                    SystemCapabilitiesSettingsView()
+                case .providers:
+                    ProviderSettingsView()
+                case .desktop:
+                    DesktopSettingsView()
                 }
             }
             .onAppear { openAfterShare = ShareOpenPreference.enabled }
         }
+    }
+
+    private var capabilitiesStatusText: String {
+        let count = (contacts.isAuthorizedForContacts ? 1 : 0) + (location.isAuthorizedForLocation ? 1 : 0)
+        switch count {
+        case 2: return "已开启 2 项"
+        case 1: return "已开启 1 项"
+        default: return "未开启"
+        }
+    }
+
+    private var appVersionFooter: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "CrabAgent iOS v\(short) (\(build))"
     }
 
     private var modelConfigured: Bool {
@@ -110,17 +155,25 @@ struct SettingsView: View {
         return instance.defaultModel.isEmpty ? instance.displayName : instance.defaultModel
     }
 
-    private var desktopOnline: Bool {
-        if case .reachable = activeLink.reachability, activeLink.config != nil { return true }
-        return false
+    private var desktopStatusColor: Color {
+        if activeLink.config == nil {
+            return model.desktops.hasDesktop ? .orange : .secondary
+        }
+        switch activeLink.reachability {
+        case .reachable: return .teal
+        case .checking: return .secondary
+        case .unreachable: return .orange
+        }
     }
 
     private var desktopStatusText: String {
-        guard activeLink.config != nil else { return "未连接" }
+        if activeLink.config == nil {
+            return model.desktops.hasDesktop ? "配对已失效" : "未连接"
+        }
         switch activeLink.reachability {
         case .reachable: return "Mac 在线"
         case .checking: return "连接中…"
-        case .unreachable: return "已配对"
+        case .unreachable: return "桌面离线"
         }
     }
 }
@@ -161,7 +214,11 @@ struct AssistantNameView: View {
                         .disabled(!canSave)
                         .accessibilityIdentifier("assistant-name-save")
                 }
-                if isTooLong {
+                if trimmed.isEmpty {
+                    Text("名字不能为空")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if isTooLong {
                     Text("最多 \(AssistantIdentity.maxLength) 个字")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -221,7 +278,12 @@ struct AssistantNameView: View {
                                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                             Button {
                                 UIPasteboard.general.string = "crabagent://assistant?text="
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 copiedURL = true
+                                _Concurrency.Task {
+                                    try? await _Concurrency.Task.sleep(for: .seconds(1.5))
+                                    copiedURL = false
+                                }
                             } label: {
                                 Label(copiedURL ? "已复制" : "复制", systemImage: copiedURL ? "checkmark" : "doc.on.doc")
                                     .font(.caption)
@@ -241,7 +303,7 @@ struct AssistantNameView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("操作按钮 / 锁屏 / 控制中心")
                             .font(.subheadline)
-                        Text("添加「找助理」或「语音速记」控制按钮，不方便出声时一键直达。")
+                        Text("添加「找助理」「语音速记」或「扫描文稿」控制按钮，不方便出声时一键直达。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -342,7 +404,39 @@ struct ScheduleSettingsView: View {
             } header: {
                 Text("日历")
             } footer: {
-                Text("详情仅保存在本机，不会发送给 AI。")
+                Text("日程详情仅在本机显示。开启日历后，助手可查询空闲时间段（仅看起止时间，不读取标题）并在你确认后新建日程。")
+            }
+
+            Section {
+                Toggle(isOn: Binding(
+                    get: { schedule.allowsReminderRead },
+                    set: { on in
+                        if on {
+                            _Concurrency.Task {
+                                _ = await schedule.connectRemindersForRead()
+                            }
+                        } else {
+                            schedule.setAllowsReminderRead(false)
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("允许助手读取系统提醒")
+                        Text("对话中可查看未完成提醒，并在你确认后勾选完成")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("reminder-read-toggle")
+
+                if schedule.reminderAccessState == .blocked {
+                    Button("提醒事项权限已关闭，去系统设置开启") { openAppSettings() }
+                        .font(.footnote)
+                }
+            } header: {
+                Text("系统提醒事项")
+            } footer: {
+                Text("关闭后，助手仍可在你确认时新增提醒，但不能读取现有提醒列表。")
             }
 
             Section {
@@ -356,7 +450,11 @@ struct ScheduleSettingsView: View {
                             }
                             Task {
                                 if on, kind.notifies, center.authorization == .notDetermined {
-                                    _ = await center.requestNotificationAccess()
+                                    let granted = await center.requestNotificationAccess()
+                                    if !granted {
+                                        deniedHint = true
+                                        return
+                                    }
                                 }
                                 center.setEnabled(kind, on)
                             }
@@ -371,7 +469,7 @@ struct ScheduleSettingsView: View {
                     .accessibilityIdentifier("suggestion-toggle-\(kind.rawValue)")
                 }
 
-                if center.preferences.isEnabled(.event) {
+                if center.preferences.isEnabled(.event) && schedule.mode == .detailed {
                     Picker("提前提醒", selection: Binding(
                         get: { center.preferences.eventLeadMinutes },
                         set: { center.setLeadMinutes($0) }
@@ -411,6 +509,88 @@ struct ScheduleSettingsView: View {
         case .event: schedule.mode == .detailed ? "开始前发送系统通知" : "需开启「本机显示详情」"
         case .followUp: "超过一天未处理的跟进事项"
         case .memoryInbox: "待确认记忆达到 3 条时提示"
+        }
+    }
+}
+
+/// Settings → 通讯录与位置: opt-in privacy-bounded system capabilities.
+struct SystemCapabilitiesSettingsView: View {
+    @Environment(SystemContacts.self) private var contacts
+    @Environment(SystemLocation.self) private var location
+    @State private var requestingContacts = false
+    @State private var requestingLocation = false
+
+    var body: some View {
+        Form {
+            Section {
+                HStack {
+                    Label("通讯录按需检索", systemImage: "person.crop.rectangle")
+                    Spacer()
+                    Text(contacts.accessState.title)
+                        .font(.subheadline)
+                        .foregroundStyle(contacts.isAuthorizedForContacts ? .teal : .secondary)
+                }
+                if contacts.accessState == .notDetermined {
+                    Button {
+                        requestingContacts = true
+                        _Concurrency.Task {
+                            defer { requestingContacts = false }
+                            _ = await contacts.requestAccess()
+                        }
+                    } label: {
+                        Text(requestingContacts ? "正在请求授权…" : "授权通讯录访问")
+                    }
+                    .disabled(requestingContacts)
+                } else if contacts.accessState == .denied {
+                    Button("前往系统设置开启通讯录权限") { openAppSettings() }
+                }
+            } header: {
+                Text("通讯录")
+            } footer: {
+                Text("仅在对话中按姓名或公司关键词局部检索（每次最多返回 5 条），绝不导出或上传整本通讯录。")
+            }
+
+            Section {
+                HStack {
+                    Label("单次位置获取", systemImage: "location")
+                    Spacer()
+                    Text(location.accessState.title)
+                        .font(.subheadline)
+                        .foregroundStyle(location.isAuthorizedForLocation ? .teal : .secondary)
+                }
+                if let label = location.cachedDisplayLabel {
+                    HStack {
+                        Text("最近位置")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(label)
+                            .font(.subheadline)
+                    }
+                }
+                if location.accessState == .notDetermined {
+                    Button {
+                        requestingLocation = true
+                        _Concurrency.Task {
+                            defer { requestingLocation = false }
+                            _ = await location.requestAccess()
+                        }
+                    } label: {
+                        Text(requestingLocation ? "正在请求授权…" : "授权使用期间定位")
+                    }
+                    .disabled(requestingLocation)
+                } else if location.accessState == .denied {
+                    Button("前往系统设置开启定位权限") { openAppSettings() }
+                }
+            } header: {
+                Text("位置")
+            } footer: {
+                Text("仅在你询问天气、周边或生成早报时单次获取当前城市与粗略位置，不开启后台持续定位。")
+            }
+        }
+        .navigationTitle("通讯录与位置")
+        .onAppear {
+            contacts.refreshAuthorization()
+            location.refreshAuthorization()
         }
     }
 }

@@ -885,7 +885,7 @@ public final class DesktopLink {
         config = nil
         requests = []
         tasks = []
-        reachability = .checking
+        reachability = .unreachable("未配对")
     }
 
     /// Probe candidates concurrently; return the first that answers /health.
@@ -977,7 +977,7 @@ public final class DesktopLink {
                 // Capabilities & recent sessions are best-effort so older desktop
                 // builds that do not serve `/api/mobile/capabilities` keep working.
                 async let capsTask = try? fetchCapabilities()
-                async let sessionsTask = try? fetchSessions(limit: 12)
+                async let sessionsTask = try? fetchSessions(limit: 30)
                 if let caps = await capsTask { capabilities = caps }
                 if let recent = await sessionsTask { sessions = recent }
                 lastError = nil
@@ -987,6 +987,7 @@ public final class DesktopLink {
                 if case .unauthorized = error, !current.token.isEmpty {
                     lastError = error.message
                     unpair()
+                    reachability = .unreachable("设备授权已失效")
                     return
                 }
                 if attempt == 0, cfg.candidateURLs.count > 1 {
@@ -1142,6 +1143,14 @@ public final class DesktopLink {
         let body = try JSONSerialization.data(withJSONObject: payload)
         let (data, status) = try await transport.send(try makeRequest(
             path: "/api/sessions/\(sessionID)/prompt", method: "POST", body: body, base: cfg.serverURL
+        ))
+        guard (200...299).contains(status) else { throw mapFailure(status, data) }
+    }
+
+    public func abortSession(sessionID: String) async throws {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(try makeRequest(
+            path: "/api/sessions/\(sessionID)/abort", method: "POST", body: nil, base: cfg.serverURL
         ))
         guard (200...299).contains(status) else { throw mapFailure(status, data) }
     }
@@ -1851,10 +1860,33 @@ public struct DesktopMessage: Codable, Equatable, Sendable, Identifiable {
     public let role: String
     public let content: String
     public let createdAt: String?
+    public let reasoningContent: String?
+    public let name: String?
+    public let hasImages: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, role, content
+        case id, role, content, name
         case createdAt = "created_at"
+        case reasoningContent = "reasoning_content"
+        case hasImages = "has_images"
+    }
+
+    public init(
+        id: Int,
+        role: String,
+        content: String,
+        createdAt: String? = nil,
+        reasoningContent: String? = nil,
+        name: String? = nil,
+        hasImages: Bool? = nil
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.createdAt = createdAt
+        self.reasoningContent = reasoningContent
+        self.name = name
+        self.hasImages = hasImages
     }
 
     /// Agent replies are the ones worth showing on the phone.

@@ -15,22 +15,40 @@ struct SearchView: View {
     @Binding var tab: RootView.Tab
     @State private var query = ""
     @State private var hits: [GlobalSearch.Hit] = []
+    @State private var selectedKind: GlobalSearch.Kind? = nil
     @State private var searching = false
-    @State private var searchPresented = false
+    @State private var busyNotice: String?
     @State private var debounceTask: _Concurrency.Task<Void, Never>?
     @State private var activeSearchTask: _Concurrency.Task<Void, Never>?
-    /// Set when the user taps a conversation hit; RootView consumes it.
+
     let onOpenConversation: (String) -> Void
-    let onOpenMemories: () -> Void
+    let onOpenMemories: (String?) -> Void
     var onOpenNotes: ((String?) -> Void)? = nil
-    var onOpenSkills: (() -> Void)? = nil
-    var onOpenTodo: (() -> Void)? = nil
+    var onOpenSkills: ((String?) -> Void)? = nil
+    var onOpenArtifacts: (() -> Void)? = nil
+    var onOpenTodo: ((String?) -> Void)? = nil
 
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var availableKinds: [GlobalSearch.Kind] {
+        GlobalSearch.Kind.allCases.filter { kind in hits.contains { $0.kind == kind } }
+    }
+
+    private var visibleKinds: [GlobalSearch.Kind] {
+        if let selectedKind, availableKinds.contains(selectedKind) { return [selectedKind] }
+        return availableKinds
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                if let busyNotice {
+                    Section {
+                        Label(busyNotice, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
                 if trimmed.isEmpty {
                     emptyState
                 } else if searching && hits.isEmpty {
@@ -44,21 +62,66 @@ struct SearchView: View {
                 } else if hits.isEmpty {
                     ContentUnavailableView.search(text: trimmed)
                 } else {
+                    if availableKinds.count > 1 {
+                        Section {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    filterChip("全部 \(hits.count)", active: selectedKind == nil) {
+                                        selectedKind = nil
+                                    }
+                                    ForEach(availableKinds) { kind in
+                                        let count = hits.filter { $0.kind == kind }.count
+                                        filterChip("\(kind.title) \(count)", active: selectedKind == kind) {
+                                            selectedKind = (selectedKind == kind) ? nil : kind
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                            .listRowSeparator(.hidden)
+                        }
+                    }
+                    if searching {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在更新结果…").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .listRowSeparator(.hidden)
+                    }
                     grouped
                 }
             }
             .listStyle(.plain)
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, isPresented: $searchPresented, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜对话、待办、笔记、技能、记忆")
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜对话、待办、笔记、技能、记忆")
             .autocorrectionDisabled()
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
             }
             .onChange(of: query) { _, _ in schedule() }
             .onSubmit(of: .search) { run() }
-            .task(id: "initial") { searchPresented = true }
+            .onDisappear {
+                debounceTask?.cancel()
+                activeSearchTask?.cancel()
+            }
         }
+    }
+
+    private func filterChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { action() }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(active ? .white : .secondary)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(active ? Color.teal : Color(uiColor: .tertiarySystemFill), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var emptyState: some View {
@@ -67,25 +130,30 @@ struct SearchView: View {
                 .font(.headline)
             Text("搜一个词，就能找到相关的对话、待办、笔记、技能、分享过的文件和助手记住的事。")
                 .font(.subheadline).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(suggestions, id: \.self) { term in
-                    Button { query = term } label: {
-                        HStack {
-                            Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
-                            Text(term).foregroundStyle(.primary)
-                            Spacer()
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("常用标签")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(suggestions, id: \.self) { term in
+                        Button { query = term } label: {
+                            HStack {
+                                Image(systemName: "tag").foregroundStyle(.teal)
+                                Text(term).foregroundStyle(.primary)
+                                Spacer()
+                            }
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
                         }
                     }
                 }
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
         }
         .padding(.vertical, 12)
         .listRowSeparator(.hidden)
     }
 
-    /// Recent tags are the best "try this" hints: they are the user's own
-    /// vocabulary. Falls back to nothing when the archive has not run yet.
     private var suggestions: [String] {
         var seen: Set<String> = []
         var out: [String] = []
@@ -99,7 +167,7 @@ struct SearchView: View {
     }
 
     private var grouped: some View {
-        ForEach(GlobalSearch.Kind.allCases) { kind in
+        ForEach(visibleKinds) { kind in
             let items = hits.filter { $0.kind == kind }
             if !items.isEmpty {
                 Section {
@@ -136,7 +204,8 @@ struct SearchView: View {
                     Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
                 HStack(spacing: 8) {
-                    Text(hit.date, style: .relative).font(.caption2).foregroundStyle(.tertiary)
+                    Text(hit.date.formatted(Date.RelativeFormatStyle(presentation: .named, locale: Locale(identifier: "zh_CN"))))
+                        .font(.caption2).foregroundStyle(.tertiary)
                     if !hit.tags.isEmpty { TagRow(tags: hit.tags, max: 3, compact: true) }
                 }
             }
@@ -152,7 +221,7 @@ struct SearchView: View {
         case .memory:
             dismiss()
             tab = .personal
-            onOpenMemories()
+            onOpenMemories(hit.title)
         case .note:
             dismiss()
             tab = .personal
@@ -160,19 +229,34 @@ struct SearchView: View {
         case .skill:
             dismiss()
             tab = .personal
-            onOpenSkills?()
+            onOpenSkills?(hit.title)
         case .todo:
-            dismiss()
             if let id = hit.conversationID {
-                onOpenConversation(id)
-            } else {
-                tab = .today
-                onOpenTodo?()
-            }
-        default:
-            if let id = hit.conversationID {
+                guard !model.isRunning || id == model.activeConversationID else {
+                    busyNotice = "助手正在回复中，请稍候再切换到其他对话。"
+                    return
+                }
                 dismiss()
                 onOpenConversation(id)
+            } else {
+                dismiss()
+                tab = .today
+                onOpenTodo?(hit.id)
+            }
+        case .artifact:
+            dismiss()
+            tab = .personal
+            onOpenArtifacts?()
+        default:
+            if let id = hit.conversationID {
+                guard !model.isRunning || id == model.activeConversationID else {
+                    busyNotice = "助手正在回复中，请稍候再切换到其他对话。"
+                    return
+                }
+                dismiss()
+                onOpenConversation(id)
+            } else {
+                dismiss()
             }
         }
     }
@@ -183,6 +267,7 @@ struct SearchView: View {
         if trimmed.isEmpty {
             activeSearchTask?.cancel()
             hits = []
+            selectedKind = nil
             searching = false
             return
         }
@@ -203,6 +288,9 @@ struct SearchView: View {
             let result = await model.search(q)
             guard !_Concurrency.Task.isCancelled, q == trimmed else { return }
             hits = result
+            if let selectedKind, !result.contains(where: { $0.kind == selectedKind }) {
+                self.selectedKind = nil
+            }
             searching = false
         }
     }

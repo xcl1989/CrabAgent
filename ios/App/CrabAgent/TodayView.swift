@@ -7,35 +7,58 @@ import WorkStore
 struct TodayView: View {
     @Environment(AppModel.self) private var model
     @Environment(SystemSchedule.self) private var schedule
+    @Environment(SystemContacts.self) private var contacts
+    @Environment(SystemLocation.self) private var location
     @Environment(SuggestionCenter.self) private var suggestions
     let onChat: () -> Void
     let onContinue: (String) -> Void
     let onMemories: () -> Void
-    let onNotes: () -> Void
+    let onNotes: (String?) -> Void
     let onSettings: () -> Void
+    var onOpenProviders: (() -> Void)? = nil
+    var onOpenDesktop: (() -> Void)? = nil
     let onOpenSuggestion: (String) -> Void
     let onOpenEvent: (SystemSchedule.Entry) -> Void
     let onTellAssistant: () -> Void
     let onSearch: () -> Void
+    var onConsumePrefill: (() -> Void)? = nil
+    var onConsumeOpenTodo: (() -> Void)? = nil
     @State private var addReminder = false
     @State private var showVoiceNote = false
     @State private var showWeeklyReview = false
     @State private var showFullSchedule = false
     @State private var morningBriefing: MorningBriefing?
+    @State private var briefingError: String?
     @State private var loadingBriefing = false
     @State private var pending = 0
     @State private var notice: String?
-    @State private var workError = false
+    @State private var noticeDismissTask: _Concurrency.Task<Void, Never>?
+    @State private var workErrorMessage: String?
     @State private var showingNewTodo = false
     @State private var editingTodo: Todo?
+    @State private var deletingTodo: Todo?
     @State private var showCompletedTodos = false
     @State private var undoCompletedTodo: Todo?
     @State private var undoDismissTask: _Concurrency.Task<Void, Never>?
+    @AppStorage("onboardingCardDismissed") private var dismissedOnboarding = false
     /// Set by the owner (e.g. from a briefing "加提醒"); consumed once.
     var prefillReminder: ReminderDraft? = nil
     /// Bumped by `crabagent://voice` from Control Center / Widget.
     var openVoiceRequest: Int = 0
+    /// Deep-link from Search to open a specific standalone todo.
+    var openTodoID: String? = nil
     @State private var pendingPrefill: ReminderDraft?
+
+    private var needsOnboarding: Bool {
+        !dismissedOnboarding && !model.canChat && !model.desktops.hasDesktop && !model.desktop.isPaired
+    }
+
+    private var suggestionHasMemoryInbox: Bool {
+        suggestions.current.prefix(4).contains {
+            if case .memoryInbox = $0 { return true }
+            return false
+        }
+    }
 
     /// Open todos from the store (follow-ups first). Re-reads on every
     /// todo mutation through `todoRevision`.
@@ -53,6 +76,9 @@ struct TodayView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.sectionSpacing) {
                     header
+                    if needsOnboarding {
+                        onboardingCard
+                    }
                     if let briefing = morningBriefing, !briefing.insights.isEmpty {
                         morningBriefingCard(briefing)
                     } else if model.canChat && (todos.count + recent.count >= 2) {
@@ -67,13 +93,20 @@ struct TodayView: View {
                         VStack(spacing: 10) { shortcuts }
                     }
                     if let notice {
-                        Label(notice, systemImage: "checkmark.circle.fill")
-                            .font(.subheadline).foregroundStyle(.teal)
-                            .accessibilityIdentifier("reminder-saved")
+                        HStack {
+                            Label(notice, systemImage: "checkmark.circle.fill")
+                                .font(.subheadline).foregroundStyle(.teal)
+                                .accessibilityIdentifier("reminder-saved")
+                            Spacer()
+                            Button { self.notice = nil } label: {
+                                Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                     if !suggestions.current.isEmpty { suggestionList }
                     workSection
-                    if pending > 0 {
+                    if pending > 0 && !suggestionHasMemoryInbox {
                         Button(action: onMemories) {
                             Label("\(pending) 条记忆待确认", systemImage: "checkmark.bubble")
                                 .frame(minHeight: 44)
@@ -94,9 +127,43 @@ struct TodayView: View {
             .task(id: model.todoRevision) { syncWidgetSnapshot() }
             .task { await loadMorningBriefing(force: false) }
             .onChange(of: openVoiceRequest) { _, v in if v > 0 { showVoiceNote = true } }
-            .alert("没有更新跟进状态", isPresented: $workError) { Button("好", role: .cancel) {} }
-            .onChange(of: prefillReminder?.title) { _, _ in
-                if let draft = prefillReminder { pendingPrefill = draft; addReminder = true }
+            .onChange(of: openTodoID) { _, id in
+                guard let id else { return }
+                if let todo = model.openTodos.first(where: { $0.id == id }) {
+                    editingTodo = todo
+                } else if let done = model.recentCompletedTodos.first(where: { $0.id == id }) {
+                    showCompletedTodos = true
+                    editingTodo = done
+                }
+                onConsumeOpenTodo?()
+            }
+            .alert(workErrorMessage ?? "操作失败", isPresented: Binding(get: { workErrorMessage != nil }, set: { if !$0 { workErrorMessage = nil } })) {
+                Button("好", role: .cancel) {}
+            }
+            .confirmationDialog(
+                "删除这条待办？",
+                isPresented: Binding(get: { deletingTodo != nil }, set: { if !$0 { deletingTodo = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("删除待办", role: .destructive) {
+                    if let todo = deletingTodo {
+                        _Concurrency.Task {
+                            if !(await model.deleteTodo(todo.id)) {
+                                workErrorMessage = "没有删除待办，请稍后再试。"
+                            }
+                        }
+                    }
+                    deletingTodo = nil
+                }
+                Button("取消", role: .cancel) { deletingTodo = nil }
+            } message: {
+                Text(deletingTodo?.title ?? "")
+            }
+            .onChange(of: prefillReminder) { _, draft in
+                if let draft {
+                    pendingPrefill = draft
+                    addReminder = true
+                }
             }
             .sheet(isPresented: $showVoiceNote) {
                 VoiceNoteSheet()
@@ -116,10 +183,14 @@ struct TodayView: View {
                     }
                 )
             }
-            .sheet(isPresented: $addReminder) {
+            .sheet(isPresented: $addReminder, onDismiss: {
+                pendingPrefill = nil
+                onConsumePrefill?()
+            }) {
                 ReminderEditor(initialTitle: pendingPrefill?.title ?? "", initialDue: pendingPrefill?.due ?? .now.addingTimeInterval(3600)) { draft in
                     pendingPrefill = nil
-                    notice = "已添加提醒：\(draft.title)"
+                    onConsumePrefill?()
+                    showTransientNotice("已添加提醒：\(draft.title)")
                     addReminder = false
                 }
             }
@@ -142,7 +213,9 @@ struct TodayView: View {
                             undoDismissTask?.cancel()
                             undoCompletedTodo = nil
                             _Concurrency.Task {
-                                if !(await model.completeTodo(undoTodo.id, false)) { workError = true }
+                                if !(await model.completeTodo(undoTodo.id, false)) {
+                                    workErrorMessage = "没有恢复待办，请稍后再试。"
+                                }
                             }
                         }
                         .font(.footnote.weight(.semibold))
@@ -184,6 +257,65 @@ struct TodayView: View {
         }
     }
 
+    private var onboardingCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                Label("欢迎使用 CrabAgent", systemImage: "sparkles")
+                    .font(.headline)
+                    .foregroundStyle(.teal)
+                Spacer()
+                Button {
+                    dismissedOnboarding = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭引导")
+            }
+            Text("连上任意模型即可随时对话、语音整理待办；扫码配对 Mac 还能远程交办与审批桌面任务。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                if let onOpenProviders {
+                    Button {
+                        onOpenProviders()
+                    } label: {
+                        Label("配置 AI 模型", systemImage: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+                }
+                if let onOpenDesktop {
+                    Button {
+                        onOpenDesktop()
+                    } label: {
+                        Label("连接 Mac", systemImage: "desktopcomputer")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .themeCard(inset: 16)
+    }
+
+    private func showTransientNotice(_ text: String) {
+        noticeDismissTask?.cancel()
+        notice = text
+        noticeDismissTask = _Concurrency.Task {
+            try? await _Concurrency.Task.sleep(for: .seconds(4))
+            guard !_Concurrency.Task.isCancelled else { return }
+            if notice == text { notice = nil }
+        }
+    }
+
     private var workSection: some View {
         let completed = model.recentCompletedTodos
         return VStack(alignment: .leading, spacing: 12) {
@@ -196,6 +328,8 @@ struct TodayView: View {
                     Label("记待办", systemImage: "plus.circle")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.teal)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("today-add-todo")
@@ -238,7 +372,7 @@ struct TodayView: View {
                             Spacer()
                         }
                         .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
+                        .frame(minHeight: 36)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -269,16 +403,19 @@ struct TodayView: View {
                                     }
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.teal)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 36)
+                                    .contentShape(Rectangle())
                                     .buttonStyle(.plain)
                                 }
                                 .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
+                                .padding(.vertical, 8)
                                 .contextMenu {
                                     Button {
                                         _Concurrency.Task { _ = await model.completeTodo(item.id, false) }
                                     } label: { Label("重新打开", systemImage: "arrow.uturn.backward") }
                                     Button(role: .destructive) {
-                                        _Concurrency.Task { _ = await model.deleteTodo(item.id) }
+                                        deletingTodo = item
                                     } label: { Label("删除", systemImage: "trash") }
                                 }
                             }
@@ -306,7 +443,7 @@ struct TodayView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .disabled(model.isRunning && todo.conversationID != model.activeConversationID)
+            .disabled(todo.conversationID != nil && model.isRunning && todo.conversationID != model.activeConversationID)
             Button {
                 completeTodoWithUndo(todo)
             } label: {
@@ -323,7 +460,7 @@ struct TodayView: View {
             Button { completeTodoWithUndo(todo) } label: { Label("标记完成", systemImage: "checkmark.circle") }
             Divider()
             Button(role: .destructive) {
-                _Concurrency.Task { _ = await model.deleteTodo(todo.id) }
+                deletingTodo = todo
             } label: { Label("删除待办", systemImage: "trash") }
         }
     }
@@ -342,7 +479,7 @@ struct TodayView: View {
                     }
                 }
             } else {
-                workError = true
+                workErrorMessage = "没有更新待办状态，请稍后再试。"
             }
         }
     }
@@ -397,7 +534,9 @@ struct TodayView: View {
             if marked {
                 Button {
                     _Concurrency.Task {
-                        if !(await model.setFollowUp(item.id, marked: false)) { workError = true }
+                        if !(await model.setFollowUp(item.id, marked: false)) {
+                            workErrorMessage = "没有更新跟进状态，请稍后再试。"
+                        }
                     }
                 } label: {
                     Image(systemName: "checkmark.circle").font(.title3).frame(width: 44, height: 44)
@@ -416,7 +555,13 @@ struct TodayView: View {
             ForEach(suggestions.current.prefix(4)) { item in
                 HStack(spacing: 12) {
                     Image(systemName: icon(for: item)).foregroundStyle(.orange).frame(width: 22)
-                    Button(action: { onOpenSuggestion(item.id) }) {
+                    Button {
+                        if case .memoryInbox = item {
+                            onMemories()
+                        } else {
+                            onOpenSuggestion(item.id)
+                        }
+                    } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(primary(item)).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                             Text(secondary(item)).font(.caption).foregroundStyle(.secondary)
@@ -433,8 +578,14 @@ struct TodayView: View {
                 .accessibilityElement(children: .contain)
             }
             if suggestions.current.count > 4 {
-                Text("还有 \(suggestions.current.count - 4) 条，在设置里调整提醒方式。")
-                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    onSettings()
+                } label: {
+                    Text("还有 \(suggestions.current.count - 4) 条，点此调整提醒方式")
+                        .font(.caption)
+                        .foregroundStyle(.teal)
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -572,13 +723,14 @@ struct TodayView: View {
             if totalItems > Self.maxInlineScheduleItems {
                 Button { showFullSchedule = true } label: {
                     HStack {
-                        Text("查看全部 \(totalItems) 项日程")
+                        Text("查看未来 7 天全部日程")
                             .font(.subheadline.weight(.medium))
                         Spacer()
                         Image(systemName: "chevron.right").font(.caption)
                     }
                     .foregroundStyle(.teal)
-                    .padding(.top, 2)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("schedule-show-all")
@@ -685,18 +837,25 @@ struct TodayView: View {
     }
 
     private var morningBriefingTrigger: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
-                Label("今日洞察", systemImage: "sparkles").font(.subheadline.weight(.semibold))
-                Text("跨日程、待办、笔记和近 3 天对话提炼今天最该关注的事。")
-                    .font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("今日洞察", systemImage: "sparkles").font(.subheadline.weight(.semibold))
+                    Text("跨日程、待办、笔记和近 3 天对话提炼今天最该关注的事。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if loadingBriefing {
+                    ProgressView()
+                } else {
+                    Button("生成") { _Concurrency.Task { await loadMorningBriefing(force: true) } }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
             }
-            Spacer()
-            if loadingBriefing {
-                ProgressView()
-            } else {
-                Button("生成") { _Concurrency.Task { await loadMorningBriefing(force: true) } }
-                    .buttonStyle(.bordered).controlSize(.small)
+            if let briefingError {
+                Text(briefingError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
         }
         .themeCard(inset: 14)
@@ -711,26 +870,55 @@ struct TodayView: View {
                     ProgressView().controlSize(.small)
                 } else {
                     Button { _Concurrency.Task { await loadMorningBriefing(force: true) } } label: {
-                        Image(systemName: "arrow.clockwise").font(.caption)
-                    }.accessibilityLabel("刷新今日洞察")
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("刷新今日洞察")
                 }
             }
+            if let briefingError {
+                Text(briefingError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             ForEach(briefing.insights) { insight in
-                Button { openInsight(insight) } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(insight.headline).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                        if !insight.rationale.isEmpty {
-                            Text(insight.rationale).font(.caption).foregroundStyle(.secondary)
+                let tappable = insight.targetKind != .none
+                Group {
+                    if tappable {
+                        Button { openInsight(insight) } label: {
+                            HStack(alignment: .center, spacing: 8) {
+                                insightText(insight)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(.teal.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
+                        .buttonStyle(.plain)
+                    } else {
+                        insightText(insight)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(.teal.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .buttonStyle(.plain)
             }
         }
         .themeCard(inset: 14)
+    }
+
+    private func insightText(_ insight: MorningBriefing.Insight) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(insight.headline).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+            if !insight.rationale.isEmpty {
+                Text(insight.rationale).font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var weeklyReviewCard: some View {
@@ -754,7 +942,15 @@ struct TodayView: View {
         case .conversation:
             if let id = insight.targetID { onContinue(id) }
         case .note:
-            onNotes()
+            onNotes(insight.targetID)
+        case .todo:
+            if let id = insight.targetID, let todo = model.openTodos.first(where: { $0.id == id }) {
+                if let cid = todo.conversationID {
+                    onContinue(cid)
+                } else {
+                    editingTodo = todo
+                }
+            }
         default:
             break
         }
@@ -763,6 +959,7 @@ struct TodayView: View {
     private func loadMorningBriefing(force: Bool) async {
         guard model.canChat, !loadingBriefing else { return }
         loadingBriefing = true
+        if force { briefingError = nil }
         defer { loadingBriefing = false }
         let scheduleLines: [String]
         if schedule.state == .ready {
@@ -797,22 +994,29 @@ struct TodayView: View {
         } else {
             scheduleLines = []
         }
-        if let result = await model.generateMorningBriefing(scheduleLines: scheduleLines, force: force) {
+        if let result = await model.generateMorningBriefing(
+            scheduleLines: scheduleLines,
+            locationLabel: location.cachedDisplayLabel,
+            force: force
+        ) {
             morningBriefing = result
+            briefingError = nil
+        } else if force {
+            briefingError = "信息来源还不够丰富（需至少包含日程/待办/笔记/近期对话中的两类），或模型暂不可用。"
         }
     }
 
     private func syncWidgetSnapshot() {
         let link = model.desktops.activeLink
         let online: Bool = {
-            if case .reachable = link?.reachability { return true }
+            if case .reachable = link?.reachability, link?.config != nil { return true }
             return false
         }()
         let snap = WidgetSnapshot(
             todos: model.openTodos.prefix(6).map { .init(id: $0.id, title: $0.title, dueAt: $0.dueAt) },
             desktopName: model.desktops.active?.name,
             desktopOnline: online,
-            openDesktopTasks: link?.tasks.filter { $0.source != "email" && $0.isActive }.count ?? 0,
+            openDesktopTasks: link?.tasks.filter { $0.source != "email" && $0.isOpen }.count ?? 0,
             pendingApprovals: link?.requests.count ?? 0
         )
         WidgetSnapshotStore.save(snap)
@@ -856,6 +1060,7 @@ struct ReminderEditor: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("记个提醒").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(saving) }
@@ -958,6 +1163,7 @@ struct ScheduleDetailSheet: View {
                     }
                 }
             }
+            .refreshable { schedule.refresh() }
             .navigationTitle("未来 7 天日程")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -984,6 +1190,9 @@ private struct TodoEditorSheet: View {
     @State private var hasDue: Bool
     @State private var dueAt: Date
     @State private var saving = false
+    @State private var saveError: String?
+    @State private var confirmingDelete = false
+    @State private var confirmingDiscard = false
 
     init(todo: Todo?) {
         self.todo = todo
@@ -991,6 +1200,15 @@ private struct TodoEditorSheet: View {
         _notes = State(initialValue: todo?.notes ?? "")
         _hasDue = State(initialValue: todo?.dueAt != nil)
         _dueAt = State(initialValue: todo?.dueAt ?? Date().addingTimeInterval(3600))
+    }
+
+    private var isDirty: Bool {
+        if let todo {
+            return title != todo.title || notes != todo.notes || hasDue != (todo.dueAt != nil)
+        }
+        return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || hasDue
     }
 
     private var canSave: Bool {
@@ -1013,27 +1231,56 @@ private struct TodoEditorSheet: View {
                         DatePicker("时间", selection: $dueAt, displayedComponents: [.date, .hourAndMinute])
                     }
                 }
-                if let todo {
+                if let saveError {
+                    Section {
+                        Label(saveError, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+                if todo != nil {
                     Section {
                         Button("删除待办", role: .destructive) {
-                            _Concurrency.Task {
-                                _ = await model.deleteTodo(todo.id)
-                                dismiss()
-                            }
+                            confirmingDelete = true
                         }
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .interactiveDismissDisabled(saving || isDirty)
             .navigationTitle(todo == nil ? "新建待办" : "编辑待办")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        if isDirty { confirmingDiscard = true } else { dismiss() }
+                    }
+                    .disabled(saving)
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
+                    Button(saving ? "保存中…" : "保存") {
                         _Concurrency.Task { await save() }
                     }
                     .disabled(!canSave)
                 }
+            }
+            .confirmationDialog("放弃未保存的待办？", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("放弃更改", role: .destructive) { dismiss() }
+                Button("继续编辑", role: .cancel) {}
+            }
+            .confirmationDialog("删除这条待办？", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                Button("删除待办", role: .destructive) {
+                    if let todo {
+                        _Concurrency.Task {
+                            if await model.deleteTodo(todo.id) {
+                                dismiss()
+                            } else {
+                                saveError = "删除失败，请重试。"
+                            }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) {}
             }
         }
         .presentationDetents([.medium, .large])
@@ -1041,12 +1288,14 @@ private struct TodoEditorSheet: View {
 
     private func save() async {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !saving else { return }
         saving = true
+        saveError = nil
         defer { saving = false }
         let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok: Bool
         if let todo {
-            _ = await model.updateTodo(
+            ok = await model.updateTodo(
                 id: todo.id,
                 title: trimmed,
                 notes: trimmedNotes,
@@ -1060,8 +1309,13 @@ private struct TodoEditorSheet: View {
                 dueAt: hasDue ? dueAt : nil,
                 source: .manual
             )
-            _ = await model.addTodo(item)
+            ok = await model.addTodo(item) != nil
         }
-        dismiss()
+        if ok {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            dismiss()
+        } else {
+            saveError = "保存失败，请稍后重试。"
+        }
     }
 }

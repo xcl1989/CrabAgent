@@ -364,6 +364,21 @@ public actor RunCoordinator {
         if call.name == "create_reminder" {
             return ReminderDraft.parse(title: dict["title"] as? String, due: dict["due_at"] as? String)?.summary ?? "提醒时间无效，请重新选择。"
         }
+        if call.name == "create_calendar_event" {
+            return CalendarEventDraft.parse(
+                title: dict["title"] as? String,
+                start: dict["start_at"] as? String,
+                end: dict["end_at"] as? String,
+                location: dict["location"] as? String,
+                notes: dict["notes"] as? String,
+                isAllDay: (dict["is_all_day"] as? Bool) ?? false
+            )?.summary ?? "日程时间无效，请检查起止时间。"
+        }
+        if call.name == "complete_system_reminder" {
+            let title = (dict["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (dict["reminder_id"] as? String) ?? ""
+            return "在系统「提醒事项」中勾选完成：\(title)"
+        }
         if call.name == "create_todo" {
             let t = (dict["title"] as? String) ?? "待办"
             let due = (dict["due_at"] as? String).flatMap { $0.isEmpty ? nil : "（截止 \($0)）" } ?? ""

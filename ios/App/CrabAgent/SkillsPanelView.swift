@@ -9,19 +9,32 @@ import UniformTypeIdentifiers
 struct SkillsPanelView: View {
     @Environment(AppModel.self) private var model
     @Environment(SkillScriptTrustStore.self) private var scriptTrust
+    var initialSearch: String = ""
     var onUseSkill: ((Skill) -> Void)? = nil
 
     @State private var selectedSkill: Skill?
     @State private var duplicatingSkill: Skill?
+    @State private var deletingSkill: Skill?
     @State private var creatingNew = false
     @State private var importingFile = false
     @State private var showingSelectiveSync = false
+    @State private var confirmingAutoRunAll = false
     @State private var syncing = false
     @State private var notice: String?
     @State private var noticeIsError = false
-    @State private var searchText = ""
+    @State private var searchText: String
     @State private var filter: SkillFilter = .all
     @State private var showTrustedList = false
+
+    init(initialSearch: String = "", onUseSkill: ((Skill) -> Void)? = nil) {
+        self.initialSearch = initialSearch
+        self.onUseSkill = onUseSkill
+        _searchText = State(initialValue: initialSearch)
+    }
+
+    private var hasAnyScripts: Bool {
+        model.skills.contains { !model.skillPackages.entryPoints(skill: $0.name).isEmpty }
+    }
 
     private enum SkillFilter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -97,7 +110,7 @@ struct SkillsPanelView: View {
                 }
             }
 
-            if !model.skills.isEmpty {
+            if !model.skills.isEmpty && (hasAnyScripts || scriptTrust.autoRunAll || !scriptTrust.trustedSkills.isEmpty) {
                 scriptPermissionSection
             }
 
@@ -108,11 +121,15 @@ struct SkillsPanelView: View {
                     } description: {
                         Text("你可以新建技能、导入 SKILL.md，或在对话里让助手把一套流程存成技能。")
                     } actions: {
-                        HStack(spacing: 12) {
-                            Button("新建技能") { creatingNew = true }
-                                .buttonStyle(.borderedProminent)
+                        VStack(spacing: 10) {
+                            HStack(spacing: 12) {
+                                Button("新建技能") { creatingNew = true }
+                                    .buttonStyle(.borderedProminent)
+                                Button("导入 SKILL.md") { importingFile = true }
+                                    .buttonStyle(.bordered)
+                            }
                             if model.desktops.hasDesktop {
-                                Button(syncing ? "同步中…" : "从 Mac 同步") {
+                                Button(syncing ? "同步中…" : "从 Mac 选择同步") {
                                     showingSelectiveSync = true
                                 }
                                 .buttonStyle(.bordered)
@@ -174,7 +191,7 @@ struct SkillsPanelView: View {
                     let total = model.skills.count
                     Text(enabledCount == total ? "已安装技能（\(total)）" : "已安装技能（\(enabledCount) 启用 / 共 \(total)）")
                 } footer: {
-                    Text("左滑可快速停用或直接在对话中使用。停用的技能及其脚本不会暴露给助手，且重新同步 Mac 技能时保留停用状态。")
+                    Text("右滑可快速停用或直接在对话中使用；左滑可删除技能。停用的技能及其脚本不会暴露给助手，且重新同步 Mac 技能时保留停用状态。")
                 }
             }
         }
@@ -226,11 +243,32 @@ struct SkillsPanelView: View {
             if !availableFilters.contains(filter) { filter = .all }
         }
         .refreshable {
-            if model.desktops.hasDesktop {
-                await syncFromDesktop()
-            } else {
-                model.reloadSkills()
+            model.reloadSkills()
+        }
+        .confirmationDialog(
+            "删除技能「\(deletingSkill?.name ?? "")」？",
+            isPresented: Binding(get: { deletingSkill != nil }, set: { if !$0 { deletingSkill = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("删除技能", role: .destructive) {
+                if let skill = deletingSkill { deleteSkill(skill) }
+                deletingSkill = nil
             }
+            Button("取消", role: .cancel) { deletingSkill = nil }
+        } message: {
+            Text("会同时移除本机缓存的脚本包，此操作不可撤销。")
+        }
+        .confirmationDialog(
+            "开启自动运行全部技能脚本？",
+            isPresented: $confirmingAutoRunAll,
+            titleVisibility: .visible
+        ) {
+            Button("确认开启", role: .destructive) {
+                scriptTrust.setAutoRunAll(true)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("开启后，所有已启用技能包含的 Python 脚本将不再逐次弹窗询问。你也可以保持关闭，仅按技能单独信任。")
         }
         .sheet(isPresented: $creatingNew) {
             SkillEditorSheet(skill: nil, onUseSkill: onUseSkill) { msg, isErr in
@@ -267,7 +305,13 @@ struct SkillsPanelView: View {
         Section {
             Toggle(isOn: Binding(
                 get: { scriptTrust.autoRunAll },
-                set: { scriptTrust.setAutoRunAll($0) }
+                set: { newValue in
+                    if newValue {
+                        confirmingAutoRunAll = true
+                    } else {
+                        scriptTrust.setAutoRunAll(false)
+                    }
+                }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("自动运行全部技能脚本")
@@ -375,9 +419,9 @@ struct SkillsPanelView: View {
                 .tint(.teal)
             }
         }
-        .swipeActions(edge: .trailing) {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("删除", role: .destructive) {
-                deleteSkill(skill)
+                deletingSkill = skill
             }
         }
         .contextMenu {
@@ -393,7 +437,7 @@ struct SkillsPanelView: View {
                 Label("复制为新技能", systemImage: "doc.on.doc")
             }
             Divider()
-            Button(role: .destructive) { deleteSkill(skill) } label: {
+            Button(role: .destructive) { deletingSkill = skill } label: {
                 Label("删除", systemImage: "trash")
             }
         }
@@ -633,11 +677,34 @@ struct SkillEditorSheet: View {
         SkillStore.normalizeName(name)
     }
 
+    private var nameConflictExists: Bool {
+        guard skill == nil, let normalized = normalizedName else { return false }
+        return model.skills.contains { $0.name == normalized }
+    }
+
+    private var isEditorDirty: Bool {
+        if let current = liveSkill {
+            return descriptionText != current.description || content != current.content
+        }
+        if let dup = duplicateFrom {
+            return name != "\(dup.name)-copy" || descriptionText != dup.description || content != dup.content
+        }
+        return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var canSave: Bool {
         normalizedName != nil
             && !descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    @State private var confirmingDiscard = false
+    @State private var confirmingOverwriteName = false
+    @State private var pendingTemplate: SkillTemplate?
+    @State private var auxInfoNotice: String?
+    @FocusState private var editorFieldFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -650,18 +717,33 @@ struct SkillEditorSheet: View {
             }
             .navigationTitle(skill == nil ? (duplicateFrom != nil ? "复制为新技能" : "新建技能") : (previewMode ? "技能详情" : "编辑技能"))
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(!previewMode && isEditorDirty)
             .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { editorFieldFocused = false }
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     if !previewMode && skill != nil {
                         Button("取消") {
-                            if let current = liveSkill {
-                                descriptionText = current.description
-                                content = current.content
+                            if isEditorDirty {
+                                confirmingDiscard = true
+                            } else {
+                                if let current = liveSkill {
+                                    descriptionText = current.description
+                                    content = current.content
+                                }
+                                previewMode = true
                             }
-                            previewMode = true
                         }
                     } else {
-                        Button("关闭") { dismiss() }
+                        Button("关闭") {
+                            if !previewMode && isEditorDirty {
+                                confirmingDiscard = true
+                            } else {
+                                dismiss()
+                            }
+                        }
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -674,10 +756,51 @@ struct SkillEditorSheet: View {
                             previewMode = false
                         }
                     } else {
-                        Button("保存") { save() }
-                            .disabled(!canSave)
+                        Button("保存") {
+                            if nameConflictExists {
+                                confirmingOverwriteName = true
+                            } else {
+                                save()
+                            }
+                        }
+                        .disabled(!canSave)
                     }
                 }
+            }
+            .confirmationDialog("放弃未保存的技能修改？", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("放弃更改", role: .destructive) {
+                    if let current = liveSkill {
+                        descriptionText = current.description
+                        content = current.content
+                        previewMode = true
+                    } else {
+                        dismiss()
+                    }
+                }
+                Button("继续编辑", role: .cancel) {}
+            }
+            .confirmationDialog("同名技能「\(normalizedName ?? "")」已存在", isPresented: $confirmingOverwriteName, titleVisibility: .visible) {
+                Button("覆盖已有技能", role: .destructive) { save() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("继续保存会覆盖本机已有的同名技能指令。")
+            }
+            .confirmationDialog("用模板替换当前输入？", isPresented: Binding(get: { pendingTemplate != nil }, set: { if !$0 { pendingTemplate = nil } }), titleVisibility: .visible) {
+                Button("替换内容", role: .destructive) {
+                    if let tpl = pendingTemplate {
+                        name = tpl.name
+                        descriptionText = tpl.description
+                        content = tpl.content
+                        errorMessage = nil
+                    }
+                    pendingTemplate = nil
+                }
+                Button("取消", role: .cancel) { pendingTemplate = nil }
+            }
+            .alert("文件说明", isPresented: Binding(get: { auxInfoNotice != nil }, set: { if !$0 { auxInfoNotice = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(auxInfoNotice ?? "")
             }
             .sheet(item: $selectedScript) { script in
                 SkillScriptInspectorSheet(script: script)
@@ -901,7 +1024,13 @@ struct SkillEditorSheet: View {
                 ForEach(Array(auxFiles.enumerated()), id: \.element.id) { idx, file in
                     let canOpen = !file.isSensitive && file.byteCount <= 128 * 1024
                     Button {
-                        if canOpen { selectedAuxFile = file }
+                        if canOpen {
+                            selectedAuxFile = file
+                        } else if file.isSensitive {
+                            auxInfoNotice = "「\(file.relativePath)」属于敏感凭据/配置文件，已在本机隐藏展示以防泄露。如需更新密钥，请在 Mac 端修改后点右上角「从 Mac 重新同步」。"
+                        } else {
+                            auxInfoNotice = "「\(file.relativePath)」体积超过 128 KB，手机端不支持直接文本预览。"
+                        }
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: auxFileIcon(file))
@@ -926,6 +1055,10 @@ struct SkillEditorSheet: View {
                                 Image(systemName: "chevron.right")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
+                            } else {
+                                Text("过大")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         .padding(.horizontal, 12)
@@ -933,7 +1066,6 @@ struct SkillEditorSheet: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!canOpen)
 
                     if idx < auxFiles.count - 1 {
                         Divider().padding(.leading, 46)
@@ -1050,16 +1182,28 @@ struct SkillEditorSheet: View {
                 }
             } else {
                 Form {
+                    if let errorMessage {
+                        Section {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle")
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                        }
+                    }
+
                     if skill == nil && duplicateFrom == nil {
                         Section {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
                                     ForEach(Self.templates) { tpl in
                                         Button {
-                                            name = tpl.name
-                                            descriptionText = tpl.description
-                                            content = tpl.content
-                                            errorMessage = nil
+                                            if isEditorDirty {
+                                                pendingTemplate = tpl
+                                            } else {
+                                                name = tpl.name
+                                                descriptionText = tpl.description
+                                                content = tpl.content
+                                                errorMessage = nil
+                                            }
                                         } label: {
                                             Label(tpl.title, systemImage: "sparkles")
                                                 .font(.caption.weight(.medium))
@@ -1084,7 +1228,17 @@ struct SkillEditorSheet: View {
                             TextField("名称（如 weekly-report）", text: $name)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                            if let normalized = normalizedName, normalized != name.trimmingCharacters(in: .whitespacesAndNewlines) {
+                                .focused($editorFieldFocused)
+                            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmedName.isEmpty && normalizedName == nil {
+                                Text("名称仅支持英文字母、数字和连字符（如 weekly-report），不支持中文或空格。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            } else if nameConflictExists {
+                                Text("同名技能「\(normalizedName ?? "")」已存在，保存时会提示是否覆盖。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            } else if let normalized = normalizedName, normalized != trimmedName {
                                 Text("将保存为：\(normalized)")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
@@ -1093,10 +1247,13 @@ struct SkillEditorSheet: View {
                         }
                         TextField("简介（用于让助手判断何时启用）", text: $descriptionText, axis: .vertical)
                             .lineLimit(2...4)
+                            .focused($editorFieldFocused)
                     } header: {
                         Text("基本信息")
                     } footer: {
-                        if skill?.source == .desktop {
+                        if let dup = duplicateFrom, !model.skillPackages.entryPoints(skill: dup.name).isEmpty {
+                            Text("注意：复制技能只复制 SKILL.md 指令文本，不包含原技能附带的 Python 脚本和配置文件。")
+                        } else if skill?.source == .desktop {
                             Text("编辑保存后会转为本机版本，后续从 Mac 同步时不会覆盖你的修改；如需还原可在详情菜单选择「从 Mac 恢复」。")
                         }
                     }
@@ -1105,14 +1262,10 @@ struct SkillEditorSheet: View {
                         TextEditor(text: $content)
                             .font(.body)
                             .frame(minHeight: 240)
-                    }
-
-                    if let errorMessage {
-                        Section {
-                            Text(errorMessage).font(.footnote).foregroundStyle(.red)
-                        }
+                            .focused($editorFieldFocused)
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
         }
     }
@@ -1178,18 +1331,21 @@ private struct SkillScriptInspectorSheet: View {
 
     @State private var argumentsInput = ""
     @State private var isRunning = false
+    @State private var runTask: _Concurrency.Task<Void, Never>?
     @State private var runResult: ScriptRunResult?
     @State private var runElapsedMs: Int?
     @State private var runError: String?
     @State private var sourceCode: String?
     @State private var copiedOutput = false
     @State private var copiedSource = false
+    @FocusState private var argsFocused: Bool
 
     private var detectedFlags: [String] {
-        script.arguments
+        var seen: Set<String> = []
+        return script.arguments
             .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-            .filter { !$0.isEmpty }
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "[]()|,;")) }
+            .filter { $0.hasPrefix("-") && $0.count > 1 && seen.insert($0).inserted }
     }
 
     var body: some View {
@@ -1217,6 +1373,7 @@ private struct SkillScriptInspectorSheet: View {
                             TextField("命令行参数（可选，如 --month 2026-12）", text: $argumentsInput)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
+                                .focused($argsFocused)
                                 .font(.footnote.monospaced())
                                 .padding(10)
                                 .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1241,24 +1398,41 @@ private struct SkillScriptInspectorSheet: View {
                                 }
                             }
 
-                            Button {
-                                _Concurrency.Task { await executeScript() }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    if isRunning {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Image(systemName: "play.fill")
+                            HStack(spacing: 10) {
+                                Button {
+                                    argsFocused = false
+                                    startScriptRun()
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        if isRunning {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "play.fill")
+                                        }
+                                        Text(isRunning ? "正在运行…" : "运行脚本")
+                                            .font(.subheadline.weight(.semibold))
                                     }
-                                    Text(isRunning ? "正在运行…" : "运行脚本")
-                                        .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
                                 }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
+                                .buttonStyle(.borderedProminent)
+                                .tint(.teal)
+                                .disabled(isRunning)
+
+                                if isRunning {
+                                    Button(role: .destructive) {
+                                        runTask?.cancel()
+                                        isRunning = false
+                                        runError = "已取消等待脚本输出。"
+                                    } label: {
+                                        Text("取消")
+                                            .font(.subheadline.weight(.semibold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.teal)
-                            .disabled(isRunning)
                         }
 
                         if let runError {
@@ -1385,15 +1559,20 @@ private struct SkillScriptInspectorSheet: View {
                 }
                 .padding()
             }
+            .scrollDismissesKeyboard(.interactively)
+            .interactiveDismissDisabled(isRunning)
             .navigationTitle("脚本详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") { dismiss() }.disabled(isRunning)
                 }
             }
             .task {
                 sourceCode = model.skillPackages.readTextFile(skill: script.skillName, relativePath: script.relativePath)
+            }
+            .onDisappear {
+                runTask?.cancel()
             }
         }
     }
@@ -1407,6 +1586,14 @@ private struct SkillScriptInspectorSheet: View {
         }
     }
 
+    private func startScriptRun() {
+        guard !isRunning else { return }
+        runTask?.cancel()
+        runTask = _Concurrency.Task {
+            await executeScript()
+        }
+    }
+
     private func executeScript() async {
         guard !isRunning else { return }
         isRunning = true
@@ -1416,9 +1603,13 @@ private struct SkillScriptInspectorSheet: View {
         let argv = SkillPackageStore.parseCommandArguments(argumentsInput)
         do {
             let result = try await model.runSkillScript(script, arguments: argv)
+            guard !_Concurrency.Task.isCancelled else { return }
             runResult = result
             runElapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+        } catch is CancellationError {
+            runError = "已取消运行。"
         } catch {
+            guard !_Concurrency.Task.isCancelled else { return }
             runError = error.localizedDescription
         }
     }
@@ -1505,6 +1696,7 @@ private struct DesktopSkillSyncSheet: View {
     @State private var selectedNames: Set<String> = []
     @State private var overwriteLocal = false
     @State private var loadError: String?
+    @State private var syncError: String?
 
     private enum SyncState {
         case notInstalled
@@ -1543,6 +1735,13 @@ private struct DesktopSkillSyncSheet: View {
                     )
                 } else {
                     List {
+                        if let syncError {
+                            Section {
+                                Label(syncError, systemImage: "exclamationmark.triangle")
+                                    .font(.footnote)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
                         Section {
                             HStack(spacing: 12) {
                                 Button("全选") {
@@ -1579,6 +1778,12 @@ private struct DesktopSkillSyncSheet: View {
                                 }
                             }
                             .tint(.teal)
+                            let skippedCount = remoteSkills.filter { selectedNames.contains($0.name) && syncState(for: $0) == .localModified }.count
+                            if !overwriteLocal && skippedCount > 0 {
+                                Text("已选中 \(skippedCount) 个「本机已修改」技能，未开启覆盖时会被自动跳过。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
                         }
 
                         Section("Mac 端技能（\(remoteSkills.count)）") {
@@ -1705,6 +1910,7 @@ private struct DesktopSkillSyncSheet: View {
     private func runSelectedSync() async {
         guard !syncing, !selectedNames.isEmpty else { return }
         syncing = true
+        syncError = nil
         defer { syncing = false }
         do {
             let report = try await model.syncSkillsFromDesktop(
@@ -1721,9 +1927,9 @@ private struct DesktopSkillSyncSheet: View {
             }
             dismiss()
         } catch let err as DesktopLinkError {
-            loadError = err.message
+            syncError = "同步失败：\(err.message)"
         } catch {
-            loadError = error.localizedDescription
+            syncError = "同步失败：\(error.localizedDescription)"
         }
     }
 }

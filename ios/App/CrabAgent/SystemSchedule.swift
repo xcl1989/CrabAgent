@@ -5,7 +5,7 @@ import SwiftUI
 
 @MainActor
 @Observable
-final class SystemSchedule: ReminderWriting {
+final class SystemSchedule: ReminderWriting, CalendarWriting, ScheduleFreeSlotProviding, ReminderReading {
     enum Mode: String, CaseIterable, Identifiable {
         case off, basic, detailed
         var id: Self { self }
@@ -91,14 +91,22 @@ final class SystemSchedule: ReminderWriting {
     }
 
     enum Failure: LocalizedError {
-        case reminderNotConnected, reminderPermission, noDefaultReminderList, invalidTime, saveFailed
+        case reminderNotConnected, reminderPermission, reminderReadDisabled, reminderNotFound
+        case noDefaultReminderList, invalidTime, saveFailed
+        case calendarNotConnected, calendarPermission, noDefaultCalendar, invalidEventRange
         var errorDescription: String? {
             switch self {
-            case .reminderNotConnected: "还未连接提醒事项。先到「今天 → 记个提醒」授权，再请助手设置。"
+            case .reminderNotConnected: "还未连接提醒事项。先在「设置 → 日程与提醒」授权，再请助手操作。"
             case .reminderPermission: "没有提醒事项权限。请在系统设置允许后再试。"
+            case .reminderReadDisabled: "尚未开启「允许助手读取系统提醒事项」。请前往「设置 → 日程与提醒」开启。"
+            case .reminderNotFound: "在系统提醒事项中找不到这条提醒，可能已被删除或完成。"
             case .noDefaultReminderList: "找不到可写的默认提醒列表。请在「提醒事项」中配置列表后再试。"
             case .invalidTime: "提醒时间已过，请选择未来的时间。"
-            case .saveFailed: "没有写入提醒事项，请稍后再试。"
+            case .saveFailed: "保存失败，请稍后再试。"
+            case .calendarNotConnected: "还未连接系统日历。请先在「设置 → 日程与提醒」开启日历。"
+            case .calendarPermission: "没有日历权限。请在系统设置允许 CrabAgent 访问日历后再试。"
+            case .noDefaultCalendar: "找不到可写的默认日历。请在系统「日历」中配置默认账户后再试。"
+            case .invalidEventRange: "日程起止时间无效。"
             }
         }
     }
@@ -108,6 +116,10 @@ final class SystemSchedule: ReminderWriting {
     private(set) var mode: Mode
     private(set) var horizon: Horizon
     private(set) var state: CalendarState = .unconnected
+    /// Opt-in toggle allowing the assistant to read & complete iOS Reminders.
+    private(set) var allowsReminderRead: Bool
+    var allowsModelRead: Bool { allowsReminderRead }
+    private(set) var reminderAccessState: CalendarState = .unconnected
     private(set) var busy: [BusyBlock] = []
     private(set) var entries: [Entry] = []
     /// Multi-day schedule buckets starting at today (up to 7 days).
@@ -122,6 +134,7 @@ final class SystemSchedule: ReminderWriting {
 
     static let maxLookaheadDays = Horizon.sevenDays.rawValue
     private static let horizonKey = "localCalendarHorizonDays"
+    private static let reminderReadKey = "allowSystemReminderRead"
 
     var visibleDays: [DayBucket] {
         Array(days.prefix(horizon.rawValue))
@@ -131,15 +144,42 @@ final class SystemSchedule: ReminderWriting {
         self.defaults = defaults
         let savedHorizon = defaults.integer(forKey: Self.horizonKey)
         self.horizon = Horizon(rawValue: savedHorizon) ?? .threeDays
+        self.allowsReminderRead = defaults.bool(forKey: Self.reminderReadKey)
         #if DEBUG
         if let forced = ProcessInfo.processInfo.environment["UITEST_CALENDAR_MODE"],
            let forcedMode = Mode(rawValue: forced) {
             mode = forcedMode
             defaults.set(forced, forKey: "localCalendarMode")
+            refreshReminderAccessState()
             return
         }
         #endif
         mode = Mode(rawValue: defaults.string(forKey: "localCalendarMode") ?? "") ?? .off
+        refreshReminderAccessState()
+    }
+
+    func setAllowsReminderRead(_ enabled: Bool) {
+        allowsReminderRead = enabled
+        defaults.set(enabled, forKey: Self.reminderReadKey)
+        refreshReminderAccessState()
+    }
+
+    func connectRemindersForRead() async -> Bool {
+        if EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
+            _ = try? await store.requestFullAccessToReminders()
+        }
+        refreshReminderAccessState()
+        let ok = EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
+        setAllowsReminderRead(ok)
+        return ok
+    }
+
+    func refreshReminderAccessState() {
+        switch EKEventStore.authorizationStatus(for: .reminder) {
+        case .fullAccess: reminderAccessState = .ready
+        case .denied, .restricted, .writeOnly: reminderAccessState = .blocked
+        default: reminderAccessState = .unconnected
+        }
     }
 
     func setMode(_ mode: Mode) {
@@ -312,6 +352,101 @@ final class SystemSchedule: ReminderWriting {
         reminder.addAlarm(EKAlarm(absoluteDate: draft.due))
         do { try store.save(reminder, commit: true) }
         catch { throw Failure.saveFailed }
+    }
+
+    // MARK: - Calendar Writing & Privacy-Safe Free Slots
+
+    func saveAuthorizedEvent(_ draft: CalendarEventDraft) throws {
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if status == .notDetermined { throw Failure.calendarNotConnected }
+        guard status == .fullAccess || status == .writeOnly else { throw Failure.calendarPermission }
+        guard draft.end > draft.start else { throw Failure.invalidEventRange }
+        guard let calendar = store.defaultCalendarForNewEvents, calendar.allowsContentModifications else {
+            throw Failure.noDefaultCalendar
+        }
+        let event = EKEvent(eventStore: store)
+        event.calendar = calendar
+        event.title = draft.title
+        event.startDate = draft.start
+        event.endDate = draft.end
+        event.isAllDay = draft.isAllDay
+        event.location = draft.location
+        event.notes = draft.notes
+        if !draft.isAllDay {
+            event.addAlarm(EKAlarm(relativeOffset: -15 * 60))
+        }
+        do {
+            try store.save(event, span: .thisEvent, commit: true)
+            refresh()
+        } catch {
+            throw Failure.saveFailed
+        }
+    }
+
+    func busyBlocks(from start: Date, to end: Date) throws -> [BusyBlock] {
+        guard mode != .off else { throw Failure.calendarNotConnected }
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if status == .notDetermined { throw Failure.calendarNotConnected }
+        guard status == .fullAccess else { throw Failure.calendarPermission }
+        guard end > start else { return [] }
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        let blocks = store.events(matching: predicate)
+            .filter { $0.status != .canceled && $0.availability != .free && !$0.isAllDay }
+            .compactMap { BusyBlock(start: $0.startDate, end: $0.endDate) }
+        return BusyBlock.merged(blocks, within: DateInterval(start: start, end: end))
+    }
+
+    // MARK: - Opt-in System Reminder Reading & Completion
+
+    func fetchIncompleteReminders(limit: Int) async throws -> [SystemReminderItem] {
+        guard allowsReminderRead else { throw Failure.reminderReadDisabled }
+        let status = EKEventStore.authorizationStatus(for: .reminder)
+        if status == .notDetermined { throw Failure.reminderNotConnected }
+        guard status == .fullAccess else { throw Failure.reminderPermission }
+        let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
+        let fetched: [SystemReminderItem] = await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: predicate) { reminders in
+                let items = (reminders ?? []).map { r -> SystemReminderItem in
+                    let due: Date? = r.dueDateComponents.flatMap { Calendar.current.date(from: $0) }
+                    return SystemReminderItem(
+                        id: r.calendarItemIdentifier,
+                        title: r.title ?? "未命名提醒",
+                        dueAt: due,
+                        listName: r.calendar?.title ?? "",
+                        notes: r.notes
+                    )
+                }
+                continuation.resume(returning: items)
+            }
+        }
+        let sorted = fetched.sorted { lhs, rhs in
+            switch (lhs.dueAt, rhs.dueAt) {
+            case let (a?, b?): return a < b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return lhs.title < rhs.title
+            }
+        }
+        return Array(sorted.prefix(max(1, limit)))
+    }
+
+    func completeAuthorizedReminder(id: String) async throws {
+        guard allowsReminderRead else { throw Failure.reminderReadDisabled }
+        let status = EKEventStore.authorizationStatus(for: .reminder)
+        if status == .notDetermined { throw Failure.reminderNotConnected }
+        guard status == .fullAccess else { throw Failure.reminderPermission }
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let item = store.calendarItem(withIdentifier: trimmed) as? EKReminder else {
+            throw Failure.reminderNotFound
+        }
+        item.isCompleted = true
+        item.completionDate = Date()
+        do {
+            try store.save(item, commit: true)
+        } catch {
+            throw Failure.saveFailed
+        }
     }
 
     #if DEBUG

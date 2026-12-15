@@ -16,9 +16,16 @@ struct RootView: View {
     @State private var showingConversations = false
     @State private var personalPath: [PersonalPage] = []
     @State private var settingsPath: [SettingsRoute] = []
-    private enum PersonalPage: Hashable { case memories, artifacts, skills, notes(String?) }
+    private enum PersonalPage: Hashable {
+        case memories(search: String?, includeSensitive: Bool)
+        case artifacts
+        case skills(search: String?)
+        case notes(String?)
+    }
     @State private var ready = false
     @State private var voiceTrigger = 0
+    @State private var scanTrigger = 0
+    @State private var openTodoID: String?
     @State private var showBriefing = false
     @State private var prefillDraft: String?
     @State private var autoSend: AssistantAutoSend?
@@ -37,20 +44,32 @@ struct RootView: View {
             TodayView(
                 onChat: startChat,
                 onContinue: continueChat,
-                onMemories: { tab = .personal; personalPath = [.memories] },
-                onNotes: { tab = .personal; personalPath = [.notes(nil)] },
+                onMemories: { tab = .personal; personalPath = [.memories(search: nil, includeSensitive: false)] },
+                onNotes: { noteID in tab = .personal; personalPath = [.notes(noteID)] },
                 onSettings: { tab = .settings; settingsPath = [.schedule] },
+                onOpenProviders: { tab = .settings; settingsPath = [.providers] },
+                onOpenDesktop: { tab = .desktop },
                 onOpenSuggestion: { openBriefing(id: $0) },
                 onOpenEvent: { openBriefing(for: $0) },
                 onTellAssistant: { tab = .personal; profileAddingRequested += 1 },
                 onSearch: { showingSearch = true },
+                onConsumePrefill: { todayReminder = nil },
+                onConsumeOpenTodo: { openTodoID = nil },
                 prefillReminder: todayReminder,
-                openVoiceRequest: voiceTrigger
+                openVoiceRequest: voiceTrigger,
+                openTodoID: openTodoID
             )
             .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
             DesktopView(pendingNavigation: $pendingDesktopNav, pendingPair: $pendingDesktopPair)
                 .tabItem { Label("桌面", systemImage: "desktopcomputer") }.tag(Tab.desktop)
-            ChatView(tab: $tab, ready: ready, autoSend: $autoSend) { showingConversations = true }
+            ChatView(
+                tab: $tab,
+                ready: ready,
+                autoSend: $autoSend,
+                openScanRequest: scanTrigger,
+                onConversations: { showingConversations = true },
+                onOpenProviders: { tab = .settings; settingsPath = [.providers] }
+            )
                 .sheet(isPresented: $showingConversations) { ConversationListView() }
                 .tabItem { Label("助手", systemImage: "bubble.left.and.bubble.right") }.tag(Tab.chat)
             personalView
@@ -65,13 +84,26 @@ struct RootView: View {
             error: $shareError, hasFailedItems: !failedShares.isEmpty, discard: discardFailedShares
         ))
         .approvalSheet(isOnChatTab: tab == .chat, onGoToChat: { tab = .chat })
+        .alert(
+            "提示",
+            isPresented: Binding(
+                get: { tab != .chat && model.lastError != nil },
+                set: { if !$0 { model.lastError = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) { model.lastError = nil }
+        } message: {
+            Text(model.lastError ?? "")
+        }
         .sheet(isPresented: $showingSearch) {
             SearchView(
                 tab: $tab,
                 onOpenConversation: { id in continueChat(id) },
-                onOpenMemories: { personalPath = [.memories] },
+                onOpenMemories: { query in personalPath = [.memories(search: query, includeSensitive: true)] },
                 onOpenNotes: { noteID in personalPath = [.notes(noteID)] },
-                onOpenSkills: { personalPath = [.skills] }
+                onOpenSkills: { query in personalPath = [.skills(search: query)] },
+                onOpenArtifacts: { personalPath = [.artifacts] },
+                onOpenTodo: { todoID in openTodoID = todoID }
             )
         }
         .sheet(isPresented: $showBriefing, onDismiss: { briefings.close() }) {
@@ -86,6 +118,11 @@ struct RootView: View {
                     showBriefing = false
                     tab = .chat
                     prefillDraft = text
+                },
+                onOpenSettings: {
+                    showBriefing = false
+                    tab = .settings
+                    settingsPath = [.providers]
                 }
             )
         }
@@ -101,15 +138,30 @@ struct RootView: View {
             guard ready else { return }
             _Concurrency.Task { await refreshSuggestions() }
         }
-        .onChange(of: prefillDraft) { _, text in if let text { model.draft = text; prefillDraft = nil } }
+        .onChange(of: prefillDraft) { _, text in
+            guard let text else { return }
+            let existing = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            model.draft = existing.isEmpty ? text : (existing + "\n" + text)
+            prefillDraft = nil
+        }
         .onAppear { suggestions.onOpenSuggestion = { id in openBriefing(id: id) } }
         .onOpenURL { url in
             if OpenInInbox.handle(url: url) {
                 // "用其他应用打开" (WeChat → CrabAgent). Cold start: drained
                 // once bootstrapped; warm: triggered reactively via didReceive.
+            } else if url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "share-inbox" {
+                // Opened from Share Extension: drain the shared file into chat
+                // without creating a blank conversation on top of it.
+                tab = .chat
+                drainSharesIfReady()
+            } else if url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "today" {
+                tab = .today
             } else if url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "voice" {
                 tab = .today
                 voiceTrigger &+= 1
+            } else if url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "scan" {
+                tab = .chat
+                scanTrigger &+= 1
             } else if DesktopLinkInbox.handle(url: url) {
                 drainDesktopLinkIfReady()
             } else if AssistantInbox.handle(url: url) {
@@ -185,14 +237,39 @@ struct RootView: View {
                 for id in pending {
                     guard scenePhase == .active, !model.isRunning else { break }
                     do {
-                        let (entry, url) = try shareInbox.read(id)
-                        if let doc = try await model.importShare(id: id, from: url, displayName: entry.name) {
-                            showingConversations = false
-                            showBriefing = false
-                            tab = .chat
-                            // "Share → conclusion": the answer is ready before the
-                            // user types. Fire-and-forget; the card shows a skeleton.
-                            _Concurrency.Task { await model.digestDocument(doc) }
+                        let (title, batchItems) = try shareInbox.readBatch(id)
+                        if batchItems.count == 1, let only = batchItems.first, only.kind == .url {
+                            let rawURL = (try? String(contentsOf: only.url, encoding: .utf8))?
+                                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            guard let parsedURL = URL(string: rawURL) else { throw ShareInbox.Failure.invalid }
+                            if let doc = try await model.importSharedURL(id: id, url: parsedURL, fallbackTitle: only.name) {
+                                showingConversations = false
+                                showBriefing = false
+                                tab = .chat
+                                _Concurrency.Task { await model.digestDocument(doc) }
+                            }
+                        } else if batchItems.count > 1 {
+                            let filePairs = batchItems
+                                .filter { $0.kind != .url }
+                                .map { (url: $0.url, displayName: $0.name) }
+                            let docs = try await model.importShareBatch(id: id, title: title, items: filePairs)
+                            if !docs.isEmpty {
+                                showingConversations = false
+                                showBriefing = false
+                                tab = .chat
+                                for doc in docs {
+                                    _Concurrency.Task { await model.digestDocument(doc) }
+                                }
+                            }
+                        } else if let only = batchItems.first {
+                            if let doc = try await model.importShare(id: id, from: only.url, displayName: only.name) {
+                                showingConversations = false
+                                showBriefing = false
+                                tab = .chat
+                                // "Share → conclusion": the answer is ready before the
+                                // user types. Fire-and-forget; the card shows a skeleton.
+                                _Concurrency.Task { await model.digestDocument(doc) }
+                            }
                         }
                         try shareInbox.remove(id)
                     } catch ContainerError.busy {
@@ -280,8 +357,15 @@ struct RootView: View {
         }
         if phase == .background {
             _Concurrency.Task {
-                await model.runMemoryExtraction()
-                await model.runAutoArchive()
+                await BackgroundRunManager.shared.runProtected(
+                    name: "crabagent-bg-housekeeping",
+                    title: "整理对话记忆与归档",
+                    enableContinuedProcessing: false,
+                    notifyOnBackgroundCompletion: false
+                ) {
+                    await model.runMemoryExtraction()
+                    await model.runAutoArchive()
+                }
             }
         }
         if phase == .active {
@@ -426,16 +510,27 @@ struct RootView: View {
             )
                 .navigationDestination(for: PersonalPage.self) { page in
                     switch page {
-                    case .memories: MemoryPanelView(onOpenConversation: continueChat)
-                    case .artifacts: ArtifactPanelView()
-                    case .skills: SkillsPanelView(onUseSkill: { skill in
-                        tab = .chat
-                        prefillDraft = "请使用「\(skill.name)」技能帮我："
-                    })
-                    case .notes(let id): NotesPanelView(initialNoteID: id, onAskAssistant: { draft in
-                        tab = .chat
-                        prefillDraft = draft
-                    })
+                    case .memories(let search, let includeSensitive):
+                        MemoryPanelView(
+                            initialSearch: search ?? "",
+                            includeSensitiveOnOpen: includeSensitive,
+                            onOpenConversation: continueChat
+                        )
+                    case .artifacts:
+                        ArtifactPanelView()
+                    case .skills(let search):
+                        SkillsPanelView(
+                            initialSearch: search ?? "",
+                            onUseSkill: { skill in
+                                tab = .chat
+                                prefillDraft = "请使用「\(skill.name)」技能帮我："
+                            }
+                        )
+                    case .notes(let id):
+                        NotesPanelView(initialNoteID: id, onAskAssistant: { draft in
+                            tab = .chat
+                            prefillDraft = draft
+                        })
                     }
                 }
         }

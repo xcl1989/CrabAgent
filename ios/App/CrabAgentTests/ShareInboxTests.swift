@@ -47,3 +47,27 @@ import UniformTypeIdentifiers
     }
     #expect(try inbox.pending().isEmpty)
 }
+
+@Test func shareInboxSupportsPptxEmlUrlAndMultiItemBatches() throws {
+    let pptxType = try #require(UTType("org.openxmlformats.presentationml.presentation"))
+    #expect(ShareInbox.Kind(type: pptxType) == .pptx)
+    #expect(ShareInbox.Kind(type: .url) == .url)
+    if let emlType = UTType(filenameExtension: "eml") {
+        #expect(ShareInbox.Kind(type: emlType) == .eml)
+    }
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let inbox = ShareInbox(root: root)
+    try inbox.enqueueBatch([
+        .init(data: Data("img1".utf8), kind: .image, name: "shot1.png"),
+        .init(data: Data("img2".utf8), kind: .image, name: "shot2.png"),
+    ])
+    let id = try #require(inbox.pending().first)
+    let batch = try inbox.readBatch(id)
+    #expect(batch.items.count == 2)
+    #expect(batch.items[0].name == "shot1.png")
+    #expect(batch.items[1].name == "shot2.png")
+    #expect(try Data(contentsOf: batch.items[0].url) == Data("img1".utf8))
+    #expect(try Data(contentsOf: batch.items[1].url) == Data("img2".utf8))
+}

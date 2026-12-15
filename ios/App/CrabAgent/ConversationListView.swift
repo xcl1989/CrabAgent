@@ -11,6 +11,7 @@ struct ConversationListView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var renaming: Conversation?
     @State private var newName = ""
+    @State private var deleting: Conversation?
     @State private var showArchived = false
     @State private var searchText = ""
     @State private var followUpOnly = false
@@ -103,6 +104,19 @@ struct ConversationListView: View {
                 renaming = nil
             }
         }
+        .confirmationDialog(
+            "删除这段对话？",
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("删除对话", role: .destructive) {
+                if let id = deleting?.id { _Concurrency.Task { await model.delete(id) } }
+                deleting = nil
+            }
+            Button("取消", role: .cancel) { deleting = nil }
+        } message: {
+            Text("「\(deleting?.title ?? "")」中的消息与关联附件将从本机移除，无法恢复。")
+        }
         }
     }
 
@@ -156,7 +170,7 @@ struct ConversationListView: View {
         .buttonStyle(.plain)
         .disabled(model.isRunning)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button("删除", role: .destructive) { _Concurrency.Task { await model.delete(conversation.id) } }
+            Button("删除", role: .destructive) { deleting = conversation }
             if conversation.archived {
                 Button("取消归档") { _Concurrency.Task { await model.setArchived(conversation.id, false) } }.tint(.green)
             } else {
@@ -173,7 +187,7 @@ struct ConversationListView: View {
             } else {
                 Button("归档", systemImage: "archivebox") { _Concurrency.Task { await model.setArchived(conversation.id, true) } }
             }
-            Button("删除", systemImage: "trash", role: .destructive) { _Concurrency.Task { await model.delete(conversation.id) } }
+            Button("删除", systemImage: "trash", role: .destructive) { deleting = conversation }
         }
     }
 }

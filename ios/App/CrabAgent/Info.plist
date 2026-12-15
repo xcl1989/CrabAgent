@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.crabagent.ios.continued-run.*</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -45,6 +49,18 @@
 			<array>
 				<string>org.openxmlformats.wordprocessingml.document</string>
 				<string>org.openxmlformats.spreadsheetml.sheet</string>
+				<string>org.openxmlformats.presentationml.presentation</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>邮件文件</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.apple.mail.email</string>
+				<string>public.email-message</string>
 			</array>
 		</dict>
 		<dict>
@@ -127,17 +143,21 @@
 		<true/>
 	</dict>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>用于在「今天」显示你的日历。基础模式只显示忙碌时段，详细模式仅在本机显示活动信息。日历内容不会发送给 AI。</string>
+	<string>用于在「今天」显示日程、隐私安全地查询空闲时段（仅看起止时间），以及在你确认后创建新日程。日程标题与详情不会主动发送给 AI。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描桌面配对二维码、扫描纸质文稿或拍照向助手提问。照片仅在用户主动发送时传给所选模型，不会自动上传。</string>
+	<key>NSContactsUsageDescription</key>
+	<string>用于在对话中按姓名或公司关键词局部检索通讯录（每次最多 5 条），绝不导出或上传整本通讯录。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于在同一 Wi-Fi 局域网内直接连接你的 Mac CrabAgent。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>用于在你询问天气、周边或生成早报时单次获取当前城市与粗略位置，不开启后台持续定位。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>用于语音速记：按住说话，转成文字后可以整理成待办。录音不会保存，也不会上传。</string>
+	<string>用于语音速记与会议记录：支持锁屏或切换应用继续录音并实时转写。录音不会保存，也不会上传。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>用于把你确认的提醒存入 iPhone 提醒事项，并由系统按时提醒。CrabAgent 不读取你的提醒列表。</string>
+	<string>用于把你确认的提醒存入 iPhone 提醒事项；若你在设置中主动开启读取，助手也可查看未完成提醒并在你确认后勾选完成。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>用于把你说的话转成文字。识别优先在本机完成；只有系统没有当前语言的离线模型时才会经过苹果的服务器，此时界面会提示。录音不会保存。</string>
+	<string>用于把你说的话或会议内容转成文字。识别优先在本机完成；只有系统没有当前语言的离线模型时才会经过苹果的服务器，此时界面会提示。录音不会保存。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
@@ -145,6 +165,11 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>processing</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

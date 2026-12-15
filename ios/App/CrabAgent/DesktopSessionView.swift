@@ -4,22 +4,44 @@ import UIKit
 
 /// Full-screen pushed viewer & follow-up composer for an existing desktop
 /// conversation. Supports switching desktop Agent (including ACP), model,
-/// thinking level, and handling live approval requests inline.
+/// thinking level, aborting in-flight turns, live SSE reconnection, dictation,
+/// and handling live approval requests inline.
 struct DesktopSessionView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     let session: DesktopSessionSummary
     let desktopID: UUID?
 
+    private struct ActiveTool: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let summary: String
+    }
+
+    private struct ActiveSubAgent: Identifiable, Equatable {
+        let id: String
+        let displayName: String
+        let task: String
+    }
+
     @State private var messages: [DesktopMessage] = []
+    @State private var optimisticUserMessage: String?
     @State private var streamingText = ""
     @State private var streamingThinking = ""
-    @State private var activeTools: [String] = []
+    @State private var activeTools: [ActiveTool] = []
+    @State private var activeSubAgents: [ActiveSubAgent] = []
+    @State private var awaitingResponse = false
     @State private var thinkingExpanded = false
     @State private var draft = ""
     @State private var loading = true
     @State private var sending = false
+    @State private var aborting = false
     @State private var error: String?
     @State private var isNearBottom = true
+    @State private var sseConnected = false
+    @State private var sseGeneration = 0
+    @State private var recorder = VoiceRecorder()
+    @State private var dictationBaseDraft = ""
     @FocusState private var composerFocused: Bool
 
     // Agent / Model / Thinking selection
@@ -27,6 +49,7 @@ struct DesktopSessionView: View {
     @State private var selectedModel: String
     @State private var selectedProvider: String
     @State private var selectedThinkingLevel: String = ""
+    @State private var selectedLLMThinkingLevels: [String] = []
     @State private var showingModelPicker = false
     @State private var providers: [DesktopProviderInfo] = []
     @State private var acpModelsCache: [String: DesktopACPModels] = [:]
@@ -70,12 +93,19 @@ struct DesktopSessionView: View {
         acpModelsCache[selectedAgent]
     }
 
+    private var availableThinkingLevels: [String] {
+        if isACPAgent {
+            return currentACPModels?.thinkingLevels ?? []
+        }
+        return selectedLLMThinkingLevels
+    }
+
     private var isStreaming: Bool {
-        !streamingThinking.isEmpty || !streamingText.isEmpty || !activeTools.isEmpty
+        awaitingResponse || !streamingThinking.isEmpty || !streamingText.isEmpty || !activeTools.isEmpty || !activeSubAgents.isEmpty
     }
 
     private var canSend: Bool {
-        if sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        if sending || isStreaming || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
         if let agent = currentAgentObj, !agent.isReady { return false }
         return true
     }
@@ -109,6 +139,10 @@ struct DesktopSessionView: View {
         return "桌面默认模型"
     }
 
+    private var scrollSignal: String {
+        "\(messages.count)-\(optimisticUserMessage != nil)-\(streamingText.count)-\(streamingThinking.count)-\(activeTools.count)-\(activeSubAgents.count)-\(awaitingResponse)"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
@@ -122,14 +156,35 @@ struct DesktopSessionView: View {
                         ForEach(messages) { msg in
                             DesktopMessageRow(message: msg).id(msg.id)
                         }
+                        if let optimisticUserMessage {
+                            HStack {
+                                Spacer(minLength: 48)
+                                Text(optimisticUserMessage)
+                                    .lineSpacing(2)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(.teal.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .strokeBorder(.teal.opacity(0.22), lineWidth: 0.5)
+                                    )
+                            }
+                            .id("optimistic-user")
+                        }
                         if isStreaming {
                             streamingRow
                                 .id("streaming")
                         }
                         if let error {
-                            Label(error, systemImage: "exclamationmark.triangle")
-                                .font(.footnote)
-                                .foregroundStyle(.orange)
+                            HStack(spacing: 8) {
+                                Label(error, systemImage: "exclamationmark.triangle")
+                                    .font(.footnote)
+                                    .foregroundStyle(.orange)
+                                Spacer(minLength: 4)
+                                Button("关闭") { self.error = nil }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -148,13 +203,15 @@ struct DesktopSessionView: View {
                 } action: { _, near in
                     isNearBottom = near
                 }
-                .onChange(of: messages.count) { _, _ in
-                    guard isNearBottom, let last = messages.last else { return }
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last.id, anchor: .bottom) }
-                }
-                .onChange(of: streamingText) { _, _ in
+                .onChange(of: scrollSignal) { _, _ in
                     guard isNearBottom else { return }
-                    proxy.scrollTo("streaming", anchor: .bottom)
+                    if isStreaming {
+                        proxy.scrollTo("streaming", anchor: .bottom)
+                    } else if optimisticUserMessage != nil {
+                        proxy.scrollTo("optimistic-user", anchor: .bottom)
+                    } else if let last = messages.last {
+                        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if !isNearBottom && (!messages.isEmpty || isStreaming) {
@@ -186,9 +243,33 @@ struct DesktopSessionView: View {
                 .animation(.easeInOut(duration: 0.18), value: isNearBottom)
             }
 
-            if let firstApproval = pendingRequests.first {
-                inlineApprovalBanner(firstApproval, total: pendingRequests.count)
+            if !pendingRequests.isEmpty {
+                inlineApprovalStrip
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if recorder.isRecording {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform").foregroundStyle(.red)
+                    Text(recorder.onServer ? "正在语音输入（经苹果服务器）…" : "正在本机语音输入…")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消") {
+                        recorder.cancel()
+                        draft = dictationBaseDraft
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Button("完成") {
+                        _Concurrency.Task { await stopDictation() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.red)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(.red.opacity(0.08), in: Capsule())
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
             }
 
             composerBar
@@ -201,13 +282,13 @@ struct DesktopSessionView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     _Concurrency.Task {
-                        await loadMessages()
-                        await refreshPendingRequests()
+                        await loadInitialData()
+                        sseGeneration &+= 1
                     }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .accessibilityLabel("刷新消息")
+                .accessibilityLabel("刷新并重连")
                 .disabled(loading)
             }
         }
@@ -222,26 +303,64 @@ struct DesktopSessionView: View {
                 selectedProvider: $selectedProvider,
                 selectedModel: $selectedModel,
                 selectedThinkingLevel: $selectedThinkingLevel,
-                onUpdateACPModels: { acpModelsCache[selectedAgent] = $0 }
+                onUpdateACPModels: { acpModelsCache[selectedAgent] = $0 },
+                onUpdateLLMEfforts: { selectedLLMThinkingLevels = $0 },
+                onUpdateProviders: { providers = $0 }
             )
         }
         .sheet(item: $activeApproval) { req in
             RequestDecisionSheet(request: req) { decision, answer in
-                _Concurrency.Task { await decideInline(req, decision: decision, answer: answer) }
+                await decideInline(req, decision: decision, answer: answer)
             }
         }
         .task {
             await loadInitialData()
         }
-        .task { await subscribeSSE() }
+        .task(id: sseGeneration) {
+            await subscribeSSE()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            _Concurrency.Task {
+                await loadMessages()
+                await refreshPendingRequests()
+                sseGeneration &+= 1
+            }
+        }
+        .onChange(of: recorder.transcript) { _, newText in
+            guard recorder.isRecording, !newText.isEmpty else { return }
+            draft = dictationBaseDraft.isEmpty ? newText : dictationBaseDraft + " " + newText
+        }
+        .onChange(of: recorder.error) { _, err in
+            if let err, !err.isEmpty { error = err }
+        }
+        .onDisappear {
+            if recorder.isRecording { recorder.cancel() }
+        }
     }
 
-    // MARK: - Top Control Strip (Agent + Model + Thinking)
+    // MARK: - Top Control Strip (Connection + Agent + Model + Thinking)
 
     private var topControlStrip: some View {
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    // Live SSE status pill
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(sseConnected ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        if !sseConnected {
+                            Text("重连中")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(.horizontal, sseConnected ? 6 : 8)
+                    .padding(.vertical, 6)
+                    .background(Color(uiColor: .quaternarySystemFill), in: Capsule())
+                    .accessibilityLabel(sseConnected ? "实时连接正常" : "实时连接断开，正在重连")
+
                     // Agent picker menu
                     Menu {
                         ForEach(agents) { agent in
@@ -299,8 +418,8 @@ struct DesktopSessionView: View {
                     .disabled(sending || isStreaming)
                     .accessibilityLabel("选择桌面模型")
 
-                    // Thinking level pill (shown for ACP or when explicitly set)
-                    if isACPAgent, let levels = currentACPModels?.thinkingLevels, !levels.isEmpty {
+                    // Thinking level pill (ACP or LLM with reasoning_efforts or explicit clear)
+                    if !availableThinkingLevels.isEmpty {
                         Menu {
                             Button {
                                 selectedThinkingLevel = ""
@@ -311,7 +430,7 @@ struct DesktopSessionView: View {
                                     Text("默认强度")
                                 }
                             }
-                            ForEach(levels, id: \.self) { level in
+                            ForEach(availableThinkingLevels, id: \.self) { level in
                                 Button {
                                     selectedThinkingLevel = level
                                 } label: {
@@ -341,12 +460,23 @@ struct DesktopSessionView: View {
                         }
                         .disabled(sending || isStreaming)
                     } else if !selectedThinkingLevel.isEmpty {
-                        Text("思考：\(Self.thinkingLabel(selectedThinkingLevel))")
+                        Button {
+                            selectedThinkingLevel = ""
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("思考：\(Self.thinkingLabel(selectedThinkingLevel))")
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption2)
+                            }
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.teal)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(Color.teal.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sending || isStreaming)
+                        .accessibilityLabel("清除思考强度设置")
                     }
 
                     if let ws = session.workspace, !ws.isEmpty {
@@ -371,9 +501,28 @@ struct DesktopSessionView: View {
         .background(.background)
     }
 
-    // MARK: - Inline Approval Banner
+    // MARK: - Inline Approval Strip
 
-    private func inlineApprovalBanner(_ request: DesktopRequest, total: Int) -> some View {
+    private var inlineApprovalStrip: some View {
+        VStack(spacing: 6) {
+            if pendingRequests.count == 1, let req = pendingRequests.first {
+                inlineApprovalBanner(req, index: nil, total: 1)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(pendingRequests.enumerated()), id: \.element.id) { idx, req in
+                            inlineApprovalBanner(req, index: idx + 1, total: pendingRequests.count)
+                                .frame(width: 300)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
+            }
+        }
+        .padding(.top, 6)
+    }
+
+    private func inlineApprovalBanner(_ request: DesktopRequest, index: Int?, total: Int) -> some View {
         let detail = request.parsedDetail
         let accent: Color = request.isHighRisk ? .red : .orange
         return Button {
@@ -389,8 +538,8 @@ struct DesktopSessionView: View {
                         Text("等待你审批")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(accent)
-                        if total > 1 {
-                            Text("\(total) 项")
+                        if let index, total > 1 {
+                            Text("\(index)/\(total)")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 6)
@@ -420,8 +569,7 @@ struct DesktopSessionView: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(accent.opacity(0.28), lineWidth: 0.75)
             )
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
+            .padding(.horizontal, index == nil ? 12 : 0)
         }
         .buttonStyle(.plain)
     }
@@ -430,48 +578,73 @@ struct DesktopSessionView: View {
 
     private var streamingRow: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !activeTools.isEmpty || !streamingThinking.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) { thinkingExpanded.toggle() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.teal)
-                            Text(streamingHeaderTitle)
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    guard hasStreamingDetails else { return }
+                    withAnimation(.easeInOut(duration: 0.18)) { thinkingExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.teal)
+                        Text(streamingHeaderTitle)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        if hasStreamingDetails {
+                            Image(systemName: thinkingExpanded ? "chevron.up" : "chevron.down")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 6)
-                            if !streamingThinking.isEmpty {
-                                Image(systemName: thinkingExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if thinkingExpanded && hasStreamingDetails {
+                    Divider().padding(.horizontal, 12)
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(activeSubAgents) { sub in
+                            HStack(spacing: 6) {
+                                Image(systemName: "person.2.wave.2")
+                                    .font(.caption2)
+                                    .foregroundStyle(.teal)
+                                Text("子 Agent：\(sub.displayName)" + (sub.task.isEmpty ? "" : " · \(sub.task)"))
+                                    .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(2)
                             }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
+                        ForEach(activeTools) { tool in
+                            HStack(spacing: 6) {
+                                Image(systemName: "wrench.and.screwdriver")
+                                    .font(.caption2)
+                                    .foregroundStyle(.teal)
+                                Text("\(tool.name)" + (tool.summary.isEmpty ? "" : " · \(tool.summary)"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        if !streamingThinking.isEmpty {
+                            Text(streamingThinking)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
-                    .buttonStyle(.plain)
-
-                    if thinkingExpanded && !streamingThinking.isEmpty {
-                        Divider().padding(.horizontal, 12)
-                        Text(streamingThinking)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12)
-                    }
+                    .padding(12)
                 }
-                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
-                )
             }
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
             if !streamingText.isEmpty {
                 MarkdownMessageView(text: streamingText)
             }
@@ -479,14 +652,21 @@ struct DesktopSessionView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var hasStreamingDetails: Bool {
+        !streamingThinking.isEmpty || !activeTools.isEmpty || !activeSubAgents.isEmpty
+    }
+
     private var streamingHeaderTitle: String {
+        if let sub = activeSubAgents.last {
+            return "子 Agent 执行中：\(sub.displayName)"
+        }
         if let tool = activeTools.last {
-            return "正在执行：\(tool)"
+            return "正在执行：\(tool.name)"
         }
         if !streamingThinking.isEmpty {
             return "正在思考（\(streamingThinking.count) 字）"
         }
-        return "正在处理…"
+        return "正在等待桌面响应…"
     }
 
     private var composerBar: some View {
@@ -498,29 +678,54 @@ struct DesktopSessionView: View {
                 .padding(.leading, 14)
                 .padding(.vertical, 9)
 
-            Button {
-                _Concurrency.Task { await sendFollowUp() }
-            } label: {
-                Group {
-                    if sending {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(canSend ? Color.white : Color.secondary.opacity(0.6))
+            HStack(spacing: 4) {
+                if !isStreaming {
+                    Button {
+                        _Concurrency.Task { await toggleDictation() }
+                    } label: {
+                        Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(recorder.isRecording ? .red : .secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Circle())
                     }
+                    .buttonStyle(.plain)
+                    .disabled(sending)
+                    .accessibilityLabel(recorder.isRecording ? "结束语音输入" : "语音输入")
                 }
-                .frame(width: 32, height: 32)
-                .background(
-                    (canSend || sending) ? Color.teal : Color.primary.opacity(0.08),
-                    in: Circle()
-                )
+
+                Button {
+                    if isStreaming {
+                        _Concurrency.Task { await abortTurn() }
+                    } else {
+                        _Concurrency.Task { await sendFollowUp() }
+                    }
+                } label: {
+                    Group {
+                        if sending || aborting {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else if isStreaming {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(canSend ? Color.white : Color.secondary.opacity(0.6))
+                        }
+                    }
+                    .frame(width: 32, height: 32)
+                    .background(
+                        (isStreaming || canSend || sending) ? Color.teal : Color.primary.opacity(0.08),
+                        in: Circle()
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isStreaming ? aborting : !canSend)
+                .accessibilityLabel(isStreaming ? "停止桌面生成" : "发送")
             }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
-            .accessibilityLabel("发送")
             .padding(.trailing, 4)
             .padding(.bottom, 4)
         }
@@ -539,15 +744,32 @@ struct DesktopSessionView: View {
 
     // MARK: - Actions & Data Loading
 
+    private func toggleDictation() async {
+        if recorder.isRecording {
+            await stopDictation()
+        } else {
+            dictationBaseDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            await recorder.start()
+            if let err = recorder.error { error = err }
+        }
+    }
+
+    private func stopDictation() async {
+        let finalText = await recorder.stop()
+        if !finalText.isEmpty {
+            draft = dictationBaseDraft.isEmpty ? finalText : dictationBaseDraft + " " + finalText
+        }
+    }
+
     private func switchAgent(to agent: DesktopAgentCapability) {
         let wasACP = isACPAgent
         let willBeACP = agent.runtime == "acp"
         selectedAgent = agent.name
         if wasACP != willBeACP {
-            // Clear runtime-specific model/provider when crossing LLM <-> ACP boundary.
             selectedModel = ""
             selectedProvider = ""
             selectedThinkingLevel = ""
+            selectedLLMThinkingLevels = []
         }
         if willBeACP && acpModelsCache[agent.name] == nil {
             _Concurrency.Task {
@@ -577,7 +799,12 @@ struct DesktopSessionView: View {
 
     private func loadMessages() async {
         do {
-            messages = try await link.messages(sessionID: session.sessionID)
+            let loaded = try await link.messages(sessionID: session.sessionID)
+            messages = loaded
+            if let pending = optimisticUserMessage,
+               loaded.last(where: { $0.role == "user" })?.content.trimmingCharacters(in: .whitespacesAndNewlines) == pending {
+                optimisticUserMessage = nil
+            }
             error = nil
         } catch let e as DesktopLinkError {
             error = e.message
@@ -593,11 +820,108 @@ struct DesktopSessionView: View {
         }
     }
 
-    private func decideInline(_ request: DesktopRequest, decision: DesktopLink.Decision, answer: String) async {
+    private func decideInline(_ request: DesktopRequest, decision: DesktopLink.Decision, answer: String) async -> String? {
         do {
             try await link.decide(request, decision: decision, answer: answer)
             pendingRequests.removeAll { $0.requestKey == request.requestKey }
             await link.refresh()
+            return nil
+        } catch let e as DesktopLinkError {
+            return e.message
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private func subscribeSSE() async {
+        var attempt = 0
+        while !_Concurrency.Task.isCancelled {
+            guard let stream = link.eventStream(sessionID: session.sessionID) else {
+                sseConnected = false
+                return
+            }
+            do {
+                for try await event in stream {
+                    sseConnected = true
+                    attempt = 0
+                    switch event {
+                    case .connected(let running):
+                        if running { awaitingResponse = true }
+                    case .thinkingDelta(let s):
+                        awaitingResponse = true
+                        streamingThinking += s
+                    case .textDelta(let s):
+                        awaitingResponse = true
+                        streamingText += s
+                    case .toolCall(let id, let name, let summary):
+                        awaitingResponse = true
+                        activeTools.append(ActiveTool(id: id, name: name, summary: summary))
+                    case .toolResult(let id, let name, _, _):
+                        if let idx = activeTools.firstIndex(where: { !id.isEmpty && $0.id == id }) {
+                            activeTools.remove(at: idx)
+                        } else if let idx = activeTools.lastIndex(where: { $0.name == name }) {
+                            activeTools.remove(at: idx)
+                        }
+                    case .subAgentStart(let id, _, let displayName, let task):
+                        awaitingResponse = true
+                        activeSubAgents.append(ActiveSubAgent(id: id.isEmpty ? UUID().uuidString : id, displayName: displayName, task: task))
+                    case .subAgentDone(let id, let name):
+                        if let idx = activeSubAgents.firstIndex(where: { !id.isEmpty && $0.id == id }) {
+                            activeSubAgents.remove(at: idx)
+                        } else if let idx = activeSubAgents.lastIndex(where: { $0.displayName == name }) {
+                            activeSubAgents.remove(at: idx)
+                        }
+                    case .confirmRequest, .inputRequest:
+                        await refreshPendingRequests()
+                    case .requestResolved(let key, _):
+                        pendingRequests.removeAll { $0.requestKey == key }
+                    case .messageCreated:
+                        // Reload persisted messages (e.g. user turn or intermediate bubble) without
+                        // wiping active thinking/tool state mid-turn.
+                        await loadMessages()
+                    case .turnDone:
+                        awaitingResponse = false
+                        optimisticUserMessage = nil
+                        streamingText = ""
+                        streamingThinking = ""
+                        activeTools = []
+                        activeSubAgents = []
+                        await loadMessages()
+                        await refreshPendingRequests()
+                    case .error(let msg):
+                        awaitingResponse = false
+                        streamingText = ""
+                        streamingThinking = ""
+                        activeTools = []
+                        activeSubAgents = []
+                        error = msg
+                    case .keepalive, .taskUpdated:
+                        break
+                    }
+                }
+            } catch {
+                if _Concurrency.Task.isCancelled { return }
+            }
+            sseConnected = false
+            attempt = min(attempt + 1, 5)
+            let delay = min(20.0, pow(2.0, Double(attempt)))
+            try? await _Concurrency.Task.sleep(for: .seconds(delay))
+        }
+    }
+
+    private func abortTurn() async {
+        guard !aborting else { return }
+        aborting = true
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        defer { aborting = false }
+        do {
+            try await link.abortSession(sessionID: session.sessionID)
+            awaitingResponse = false
+            streamingText = ""
+            streamingThinking = ""
+            activeTools = []
+            activeSubAgents = []
+            await loadMessages()
         } catch let e as DesktopLinkError {
             error = e.message
         } catch {
@@ -605,41 +929,17 @@ struct DesktopSessionView: View {
         }
     }
 
-    private func subscribeSSE() async {
-        guard let stream = link.eventStream(sessionID: session.sessionID) else { return }
-        do {
-            for try await event in stream {
-                switch event {
-                case .thinkingDelta(let s): streamingThinking += s
-                case .textDelta(let s): streamingText += s
-                case .toolCall(_, let name, _): activeTools.append(name)
-                case .toolResult: if !activeTools.isEmpty { activeTools.removeLast() }
-                case .confirmRequest, .inputRequest:
-                    await refreshPendingRequests()
-                case .requestResolved(let key, _):
-                    pendingRequests.removeAll { $0.requestKey == key }
-                case .turnDone, .messageCreated:
-                    streamingText = ""
-                    streamingThinking = ""
-                    activeTools = []
-                    await loadMessages()
-                    await refreshPendingRequests()
-                case .error(let msg): error = msg
-                default: break
-                }
-            }
-        } catch {
-            // Stream closed on view dismiss or disconnect; non-fatal.
-        }
-    }
-
     private func sendFollowUp() async {
+        if recorder.isRecording { await stopDictation() }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         draft = ""
         composerFocused = false
         isNearBottom = true
+        optimisticUserMessage = text
+        awaitingResponse = true
         sending = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         defer { sending = false }
         do {
             try await link.sendPrompt(
@@ -652,9 +952,13 @@ struct DesktopSessionView: View {
             )
             await loadMessages()
         } catch let e as DesktopLinkError {
+            awaitingResponse = false
+            optimisticUserMessage = nil
             error = e.message
             draft = text
         } catch {
+            awaitingResponse = false
+            optimisticUserMessage = nil
             self.error = error.localizedDescription
             draft = text
         }
@@ -685,16 +989,27 @@ struct DesktopModelPickerSheet: View {
     @Binding var selectedModel: String
     @Binding var selectedThinkingLevel: String
     let onUpdateACPModels: (DesktopACPModels) -> Void
+    var onUpdateLLMEfforts: (([String]) -> Void)? = nil
+    var onUpdateProviders: (([DesktopProviderInfo]) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @State private var localProviders: [DesktopProviderInfo] = []
     @State private var browsingProvider: String = ""
     @State private var providerModels: [String: [DesktopModelEntry]] = [:]
     @State private var loadingModels = false
     @State private var loadError: String?
+    @State private var loadTask: _Concurrency.Task<Void, Never>?
     @State private var searchText = ""
     @State private var localACP: DesktopACPModels?
 
     private var activeACP: DesktopACPModels? { localACP ?? acpModels }
+    private var activeProviders: [DesktopProviderInfo] { localProviders.isEmpty ? providers : localProviders }
+
+    private var selectedLLMEntry: DesktopModelEntry? {
+        guard !isACP, !selectedModel.isEmpty else { return nil }
+        let prov = selectedProvider.isEmpty ? browsingProvider : selectedProvider
+        return providerModels[prov]?.first(where: { $0.id == selectedModel })
+    }
 
     var body: some View {
         NavigationStack {
@@ -708,38 +1023,93 @@ struct DesktopModelPickerSheet: View {
             .navigationTitle(isACP ? "选择 ACP 模型" : "选择桌面模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
             }
             .task {
                 if isACP {
                     if activeACP == nil {
-                        loadingModels = true
-                        defer { loadingModels = false }
-                        do {
-                            let fetched = try await link.fetchACPModels(agent: agentName)
-                            localACP = fetched
-                            onUpdateACPModels(fetched)
-                        } catch let e as DesktopLinkError {
-                            loadError = e.message
-                        } catch {
-                            loadError = error.localizedDescription
-                        }
+                        await loadACP()
                     }
                 } else {
+                    if activeProviders.isEmpty {
+                        await loadProviderList()
+                    }
                     let initial = !selectedProvider.isEmpty
                         ? selectedProvider
-                        : (providers.first(where: \.isDefault)?.name ?? providers.first?.name ?? "")
+                        : (activeProviders.first(where: \.isDefault)?.name ?? activeProviders.first?.name ?? "")
                     browsingProvider = initial
                     if !initial.isEmpty {
-                        await loadModels(for: initial)
+                        startLoadModels(for: initial)
                     }
                 }
+            }
+            .onDisappear {
+                loadTask?.cancel()
             }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+
+    private func loadACP() async {
+        loadingModels = true
+        loadError = nil
+        defer { loadingModels = false }
+        do {
+            let fetched = try await link.fetchACPModels(agent: agentName)
+            localACP = fetched
+            onUpdateACPModels(fetched)
+        } catch let e as DesktopLinkError {
+            loadError = e.message
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func loadProviderList() async {
+        loadingModels = true
+        loadError = nil
+        defer { loadingModels = false }
+        do {
+            let fetched = try await link.listProviders()
+            let usable = fetched.filter { $0.enabled && $0.type != "gemini-subscription" }
+            localProviders = usable
+            onUpdateProviders?(usable)
+        } catch let e as DesktopLinkError {
+            loadError = e.message
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func startLoadModels(for providerName: String, force: Bool = false) {
+        loadTask?.cancel()
+        if !force, providerModels[providerName] != nil {
+            loadError = nil
+            loadingModels = false
+            return
+        }
+        loadTask = _Concurrency.Task {
+            loadingModels = true
+            loadError = nil
+            do {
+                let list = try await link.listProviderModels(providerName: providerName)
+                guard !_Concurrency.Task.isCancelled, browsingProvider == providerName else { return }
+                providerModels[providerName] = list
+                loadingModels = false
+            } catch is CancellationError {
+            } catch let e as DesktopLinkError {
+                guard !_Concurrency.Task.isCancelled, browsingProvider == providerName else { return }
+                loadError = e.message
+                loadingModels = false
+            } catch {
+                guard !_Concurrency.Task.isCancelled, browsingProvider == providerName else { return }
+                loadError = error.localizedDescription
+                loadingModels = false
+            }
+        }
     }
 
     private var acpContent: some View {
@@ -747,7 +1117,7 @@ struct DesktopModelPickerSheet: View {
             Section {
                 Button {
                     selectedModel = ""
-                    dismiss()
+                    if activeACP?.thinkingLevels.isEmpty ?? true { dismiss() }
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -773,8 +1143,12 @@ struct DesktopModelPickerSheet: View {
                 }
             } else if let loadError {
                 Section {
-                    Label(loadError, systemImage: "exclamationmark.triangle")
-                        .font(.footnote).foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(loadError, systemImage: "exclamationmark.triangle")
+                            .font(.footnote).foregroundStyle(.orange)
+                        Button("重试") { _Concurrency.Task { await loadACP() } }
+                            .font(.caption.weight(.semibold))
+                    }
                 }
             } else if let acp = activeACP {
                 if !acp.models.isEmpty {
@@ -782,7 +1156,7 @@ struct DesktopModelPickerSheet: View {
                         ForEach(acp.models) { item in
                             Button {
                                 selectedModel = item.id
-                                dismiss()
+                                if acp.thinkingLevels.isEmpty { dismiss() }
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -839,6 +1213,7 @@ struct DesktopModelPickerSheet: View {
                     selectedModel = ""
                     selectedProvider = ""
                     selectedThinkingLevel = ""
+                    onUpdateLLMEfforts?([])
                     dismiss()
                 } label: {
                     HStack {
@@ -854,15 +1229,15 @@ struct DesktopModelPickerSheet: View {
                 }
             }
 
-            if !providers.isEmpty {
+            if !activeProviders.isEmpty {
                 Section("桌面供应商") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(providers) { provider in
+                            ForEach(activeProviders) { provider in
                                 let active = provider.name == browsingProvider
                                 Button {
                                     browsingProvider = provider.name
-                                    _Concurrency.Task { await loadModels(for: provider.name) }
+                                    startLoadModels(for: provider.name)
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text(provider.displayName)
@@ -889,6 +1264,35 @@ struct DesktopModelPickerSheet: View {
                 }
             }
 
+            if let efforts = selectedLLMEntry?.reasoningEfforts, !efforts.isEmpty {
+                Section("思考强度（\(selectedModel)）") {
+                    Button {
+                        selectedThinkingLevel = ""
+                    } label: {
+                        HStack {
+                            Text("默认").foregroundStyle(.primary)
+                            Spacer()
+                            if selectedThinkingLevel.isEmpty {
+                                Image(systemName: "checkmark").foregroundStyle(.teal)
+                            }
+                        }
+                    }
+                    ForEach(efforts, id: \.self) { level in
+                        Button {
+                            selectedThinkingLevel = level
+                        } label: {
+                            HStack {
+                                Text(DesktopSessionView.thinkingLabel(level)).foregroundStyle(.primary)
+                                Spacer()
+                                if selectedThinkingLevel == level {
+                                    Image(systemName: "checkmark").foregroundStyle(.teal)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Section {
                 if loadingModels {
                     HStack(spacing: 10) {
@@ -896,20 +1300,38 @@ struct DesktopModelPickerSheet: View {
                         Text("正在加载模型列表…").font(.subheadline).foregroundStyle(.secondary)
                     }
                 } else if let loadError {
-                    Label(loadError, systemImage: "exclamationmark.triangle")
-                        .font(.footnote).foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(loadError, systemImage: "exclamationmark.triangle")
+                            .font(.footnote).foregroundStyle(.orange)
+                        Button("重试") {
+                            if activeProviders.isEmpty {
+                                _Concurrency.Task {
+                                    await loadProviderList()
+                                    if let first = activeProviders.first?.name {
+                                        browsingProvider = first
+                                        startLoadModels(for: first, force: true)
+                                    }
+                                }
+                            } else if !browsingProvider.isEmpty {
+                                startLoadModels(for: browsingProvider, force: true)
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
                 } else if filteredProviderModels.isEmpty {
-                    Text(providers.isEmpty ? "桌面端尚未配置供应商" : "暂无匹配模型")
+                    Text(activeProviders.isEmpty ? "桌面端尚未配置供应商" : "暂无匹配模型")
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
                     ForEach(filteredProviderModels) { entry in
                         Button {
                             selectedProvider = browsingProvider
                             selectedModel = entry.id
-                            if let efforts = entry.reasoningEfforts, !efforts.contains(selectedThinkingLevel) {
+                            let efforts = entry.reasoningEfforts ?? []
+                            onUpdateLLMEfforts?(efforts)
+                            if !efforts.contains(selectedThinkingLevel) {
                                 selectedThinkingLevel = ""
                             }
-                            dismiss()
+                            if efforts.isEmpty { dismiss() }
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -939,24 +1361,6 @@ struct DesktopModelPickerSheet: View {
         guard !q.isEmpty else { return list }
         return list.filter { $0.id.lowercased().contains(q) }
     }
-
-    private func loadModels(for providerName: String) async {
-        if providerModels[providerName] != nil {
-            loadError = nil
-            return
-        }
-        loadingModels = true
-        loadError = nil
-        defer { loadingModels = false }
-        do {
-            let list = try await link.listProviderModels(providerName: providerName)
-            providerModels[providerName] = list
-        } catch let e as DesktopLinkError {
-            loadError = e.message
-        } catch {
-            loadError = error.localizedDescription
-        }
-    }
 }
 
 // MARK: - Message Row
@@ -964,53 +1368,120 @@ struct DesktopModelPickerSheet: View {
 private struct DesktopMessageRow: View {
     let message: DesktopMessage
     @State private var copied = false
+    @State private var reasoningExpanded = false
 
     var body: some View {
         if message.role == "user" {
             HStack {
                 Spacer(minLength: 48)
-                Text(message.content)
-                    .lineSpacing(2)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(.teal.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(.teal.opacity(0.22), lineWidth: 0.5)
-                    )
-                    .contextMenu {
-                        Button { UIPasteboard.general.string = message.content } label: {
-                            Label("复制", systemImage: "doc.on.doc")
-                        }
+                VStack(alignment: .trailing, spacing: 4) {
+                    if message.hasImages == true {
+                        Label("含图片附件", systemImage: "photo")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
+                    if !message.content.isEmpty {
+                        Text(message.content)
+                            .lineSpacing(2)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.teal.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(.teal.opacity(0.22), lineWidth: 0.5)
+                            )
+                            .contextMenu {
+                                Button { UIPasteboard.general.string = message.content } label: {
+                                    Label("复制", systemImage: "doc.on.doc")
+                                }
+                            }
+                    }
+                }
             }
-        } else if message.isAssistant && !message.content.isEmpty {
+        } else if message.role == "tool" {
+            HStack(spacing: 6) {
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.caption2)
+                    .foregroundStyle(.teal)
+                Text("工具：\(message.name ?? "调用结果")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.quaternary, in: Capsule())
+        } else if message.isAssistant && (!message.content.isEmpty || !(message.reasoningContent ?? "").isEmpty) {
             VStack(alignment: .leading, spacing: 8) {
-                MarkdownMessageView(text: message.content)
-                    .contextMenu {
-                        Button { copyText(message.content) } label: {
-                            Label("复制全文", systemImage: "doc.on.doc")
+                if let reasoning = message.reasoningContent, !reasoning.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) { reasoningExpanded.toggle() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "brain.head.profile")
+                                    .font(.caption2)
+                                    .foregroundStyle(.teal)
+                                Text("思考过程（\(reasoning.count) 字）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Image(systemName: reasoningExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if reasoningExpanded {
+                            Divider().padding(.horizontal, 12)
+                            Text(reasoning)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
                         }
                     }
-                HStack(spacing: 4) {
-                    Button { copyText(message.content) } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 13))
-                            if copied {
-                                Text("已复制").font(.caption2.weight(.medium))
+                    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if message.hasImages == true {
+                    Label("此回复包含图片（可在桌面端查看原图）", systemImage: "photo")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !message.content.isEmpty {
+                    MarkdownMessageView(text: message.content)
+                        .contextMenu {
+                            Button { copyText(message.content) } label: {
+                                Label("复制全文", systemImage: "doc.on.doc")
                             }
                         }
-                        .foregroundStyle(copied ? .teal : .secondary)
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 28)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 4) {
+                        Button { copyText(message.content) } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 13))
+                                if copied {
+                                    Text("已复制").font(.caption2.weight(.medium))
+                                }
+                            }
+                            .foregroundStyle(copied ? .teal : .secondary)
+                            .padding(.horizontal, 6)
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("复制全文")
+                        Spacer()
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("复制全文")
-                    Spacer()
+                    .padding(.top, -2)
                 }
-                .padding(.top, -2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

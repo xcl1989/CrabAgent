@@ -2,22 +2,27 @@ import AgentCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import WidgetKit
 
 /// "桌面" tab: compact connection header, urgent approvals on top (only when
 /// present), and a clean segmented switch between desktop Tasks and Sessions.
 struct DesktopView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     @Binding var pendingNavigation: DesktopLinkInbox.Pending?
     @Binding var pendingPair: DesktopLinkInbox.Pair?
     @State private var showPairing = false
     @State private var activePairSeed: DesktopLinkInbox.Pair?
     @State private var showNewHandoff = false
+    @State private var showDesktopSettings = false
     @State private var detailTarget: DetailTarget?
     @State private var confirmTarget: ConfirmTarget?
     @State private var sessionTarget: SessionTarget?
     @State private var deepLinkNotice: String?
     @State private var segment: Segment = .tasks
     @State private var showAllDoneTasks = false
+    @State private var showAllSessions = false
+    @State private var sseGeneration = 0
 
     private enum Segment: String, CaseIterable, Identifiable {
         case tasks, sessions
@@ -63,31 +68,28 @@ struct DesktopView: View {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button { showNewHandoff = true } label: { Image(systemName: "square.and.pencil") }
                             .accessibilityLabel("交给 Mac 新任务")
+                            .disabled(link.config == nil)
                         Menu {
-                            if model.desktops.desktops.count > 1 {
-                                Section("切换电脑") {
-                                    ForEach(model.desktops.desktops) { desktop in
-                                        Button {
-                                            model.desktops.setActive(desktop.id)
-                                        } label: {
-                                            if desktop.id == model.desktops.activeID {
-                                                Label(desktop.name, systemImage: "checkmark")
-                                            } else {
-                                                Text(desktop.name)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             Button {
-                                _Concurrency.Task { await link.probe(); await link.refresh() }
+                                _Concurrency.Task {
+                                    await link.probe()
+                                    await link.refresh()
+                                    syncDesktopWidgetSnapshot()
+                                    sseGeneration &+= 1
+                                }
                             } label: {
                                 Label("刷新状态", systemImage: "arrow.clockwise")
                             }
+                            .disabled(link.config == nil)
                             Button {
                                 showPairing = true
                             } label: {
-                                Label("连接新电脑", systemImage: "qrcode.viewfinder")
+                                Label("连接新 Mac", systemImage: "qrcode.viewfinder")
+                            }
+                            Button {
+                                showDesktopSettings = true
+                            } label: {
+                                Label("桌面端设置", systemImage: "gearshape")
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -101,7 +103,14 @@ struct DesktopView: View {
                     initialCode: activePairSeed?.code,
                     initialServers: activePairSeed?.servers ?? []
                 )
-                .onDisappear { _Concurrency.Task { await link.probe(); await link.refresh() } }
+                .onDisappear {
+                    _Concurrency.Task {
+                        await link.probe()
+                        await link.refresh()
+                        syncDesktopWidgetSnapshot()
+                        sseGeneration &+= 1
+                    }
+                }
             }
             .onChange(of: pendingPair, initial: true) { _, pair in
                 guard let pair else { return }
@@ -110,9 +119,22 @@ struct DesktopView: View {
                 showPairing = true
             }
             .sheet(isPresented: $showNewHandoff) {
-                DesktopHandoffSheet(desktopID: activeDesktopID) { _ in
-                    _Concurrency.Task { await link.refresh() }
+                DesktopHandoffSheet(desktopID: activeDesktopID) { result in
+                    segment = .tasks
+                    _Concurrency.Task {
+                        let targetDesktopID = activeDesktopID
+                        await link.refresh()
+                        syncDesktopWidgetSnapshot()
+                        if let existing = link.tasks.first(where: { $0.id == result.taskID }) {
+                            detailTarget = DetailTarget(desktopID: targetDesktopID, task: existing)
+                        } else if let fetched = try? await link.task(id: result.taskID) {
+                            detailTarget = DetailTarget(desktopID: targetDesktopID, task: fetched)
+                        }
+                    }
                 }
+            }
+            .navigationDestination(isPresented: $showDesktopSettings) {
+                DesktopSettingsView()
             }
             .navigationDestination(item: $detailTarget) { target in
                 DesktopTaskView(task: target.task, desktopID: target.desktopID)
@@ -122,20 +144,32 @@ struct DesktopView: View {
             }
             .sheet(item: $confirmTarget) { target in
                 RequestDecisionSheet(request: target.request) { decision, answer in
-                    _Concurrency.Task { await decide(target.request, desktopID: target.desktopID, decision: decision, answer: answer) }
+                    await decide(target.request, desktopID: target.desktopID, decision: decision, answer: answer)
                 }
             }
-            .task(id: activeDesktopID) {
-                guard isPaired else { return }
+            .task(id: "\(activeDesktopID?.uuidString ?? "legacy")-\(sseGeneration)") {
+                guard isPaired, link.config != nil else { return }
                 await link.probe()
                 await link.refresh()
+                syncDesktopWidgetSnapshot()
                 await handlePendingNavigationIfNeeded()
                 await subscribeGlobalSSE()
             }
             .task(id: pendingNavigation?.token) {
                 await handlePendingNavigationIfNeeded()
             }
-            .refreshable { await link.probe(); await link.refresh() }
+            .onChange(of: scenePhase) { _, phase in
+                guard phase == .active, isPaired, link.config != nil else { return }
+                sseGeneration &+= 1
+            }
+            .refreshable {
+                if link.config != nil {
+                    await link.probe()
+                    await link.refresh()
+                    syncDesktopWidgetSnapshot()
+                    sseGeneration &+= 1
+                }
+            }
         }
     }
 
@@ -145,7 +179,7 @@ struct DesktopView: View {
         ContentUnavailableView(
             "还没有连接 Mac",
             systemImage: "desktopcomputer",
-            description: Text("扫码配对后，可以把事情交给 Mac 处理，在手机上跟进进度、审批、取回成果。手机和 Mac 需在同一 Wi-Fi，或通过 Tailscale 连接。")
+            description: Text(deepLinkNotice ?? "扫码配对后，可以把事情交给 Mac 处理，在手机上跟进进度、审批、取回成果。手机和 Mac 需在同一 Wi-Fi，或通过 Tailscale 连接。")
         )
         .overlay(alignment: .bottom) {
             Button {
@@ -163,6 +197,31 @@ struct DesktopView: View {
         List {
             headerSection
 
+            if link.config == nil {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("这台 Mac 的配对授权已失效（可能已在桌面端移除）。", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                        HStack(spacing: 10) {
+                            Button("重新扫码配对") { showPairing = true }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            if let activeID = model.desktops.activeID {
+                                Button("移除此 Mac", role: .destructive) {
+                                    model.desktops.remove(activeID)
+                                    if !model.desktops.hasDesktop { link.unpair(); model.desktop.unpair() }
+                                    syncDesktopWidgetSnapshot()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
             if let notice = deepLinkNotice {
                 Section {
                     HStack {
@@ -173,10 +232,24 @@ struct DesktopView: View {
                 }
             }
 
-            if let error = link.lastError {
+            if let error = link.lastError, link.config != nil {
                 Section {
-                    Label(error, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange).font(.footnote)
+                    HStack(alignment: .center, spacing: 8) {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange).font(.footnote)
+                        Spacer()
+                        Button("重试") {
+                            _Concurrency.Task {
+                                await link.probe()
+                                await link.refresh()
+                                syncDesktopWidgetSnapshot()
+                                sseGeneration &+= 1
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
 
@@ -247,6 +320,7 @@ struct DesktopView: View {
     }
 
     private var statusColor: Color {
+        guard link.config != nil else { return .orange }
         switch link.reachability {
         case .reachable: return .green
         case .checking: return .gray
@@ -255,6 +329,7 @@ struct DesktopView: View {
     }
 
     private var statusTextColor: Color {
+        guard link.config != nil else { return .orange }
         switch link.reachability {
         case .reachable: return .secondary
         case .checking: return .secondary
@@ -263,6 +338,7 @@ struct DesktopView: View {
     }
 
     private var statusText: String {
+        guard link.config != nil else { return "配对已失效，请重新扫码" }
         switch link.reachability {
         case .reachable: return "Mac 在线"
         case .checking: return "正在连接…"
@@ -348,8 +424,9 @@ struct DesktopView: View {
                 )
             }
         } else {
+            let visibleSessions = showAllSessions ? link.sessions : Array(link.sessions.prefix(12))
             Section {
-                ForEach(link.sessions.prefix(12)) { session in
+                ForEach(visibleSessions) { session in
                     Button {
                         sessionTarget = SessionTarget(desktopID: activeDesktopID, session: session)
                     } label: {
@@ -386,6 +463,13 @@ struct DesktopView: View {
                         }
                     }
                 }
+                if link.sessions.count > 12 {
+                    Button(showAllSessions ? "收起" : "查看全部 \(link.sessions.count) 个会话") {
+                        showAllSessions.toggle()
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.teal)
+                }
             }
         }
     }
@@ -393,48 +477,82 @@ struct DesktopView: View {
     // MARK: SSE & Actions
 
     private func subscribeGlobalSSE() async {
-        guard let stream = link.eventStream(sessionID: nil) else { return }
-        do {
-            for try await event in stream {
-                switch event {
-                case .taskUpdated, .confirmRequest, .inputRequest, .requestResolved:
-                    await link.refresh()
-                default:
-                    break
+        var attempt = 0
+        while !_Concurrency.Task.isCancelled {
+            guard link.config != nil, let stream = link.eventStream(sessionID: nil) else { return }
+            do {
+                for try await event in stream {
+                    attempt = 0
+                    switch event {
+                    case .taskUpdated, .confirmRequest, .inputRequest, .requestResolved:
+                        await link.refresh()
+                        syncDesktopWidgetSnapshot()
+                    default:
+                        break
+                    }
                 }
+            } catch {
+                if _Concurrency.Task.isCancelled { return }
             }
-        } catch {
-            // Non-fatal: pull-to-refresh or foreground revisit restores state.
+            attempt = min(attempt + 1, 5)
+            let delay = min(30.0, pow(2.0, Double(attempt)))
+            try? await _Concurrency.Task.sleep(for: .seconds(delay))
         }
+    }
+
+    private func syncDesktopWidgetSnapshot() {
+        var snap = WidgetSnapshotStore.load()
+        snap.desktopName = isPaired ? (activeDesktop?.name ?? link.config?.serverURL.host ?? "Mac") : nil
+        if case .reachable = link.reachability, link.config != nil {
+            snap.desktopOnline = true
+        } else {
+            snap.desktopOnline = false
+        }
+        snap.openDesktopTasks = runningTasks.count
+        snap.pendingApprovals = link.requests.count
+        snap.updatedAt = .now
+        WidgetSnapshotStore.save(snap)
+        WidgetCenter.shared.reloadTimelines(ofKind: "com.crabagent.ios.desktop")
     }
 
     /// Excludes email-extracted background reminders (`source == "email"`) so
     /// the Desktop tab only shows real desktop agent execution tasks.
     private var desktopTasks: [DesktopTask] { link.tasks.filter { $0.source != "email" } }
-    private var runningTasks: [DesktopTask] { desktopTasks.filter(\.isActive) }
-    private var recentTasks: [DesktopTask] { desktopTasks.filter { !$0.isActive } }
+    private var runningTasks: [DesktopTask] { desktopTasks.filter(\.isOpen) }
+    private var recentTasks: [DesktopTask] { desktopTasks.filter { !$0.isOpen } }
 
-    private func decide(_ request: DesktopRequest, desktopID: UUID?, decision: DesktopLink.Decision, answer: String) async {
+    private func decide(_ request: DesktopRequest, desktopID: UUID?, decision: DesktopLink.Decision, answer: String) async -> String? {
         let targetLink = desktopID.flatMap { model.desktops.link(for: $0) } ?? link
         do {
             try await targetLink.decide(request, decision: decision, answer: answer)
             await targetLink.refresh()
+            syncDesktopWidgetSnapshot()
+            return nil
         } catch let e as DesktopLinkError {
-            model.lastError = e.message
+            return e.message
         } catch {
-            model.lastError = error.localizedDescription
+            return error.localizedDescription
         }
     }
 
     private func handlePendingNavigationIfNeeded() async {
-        guard let pending = pendingNavigation, isPaired else { return }
+        guard let pending = pendingNavigation else { return }
         pendingNavigation = nil
-        if let host = pending.desktopHost, let matched = model.desktops.desktop(matchingHost: host) {
-            model.desktops.setActive(matched.id)
+        guard isPaired else {
+            deepLinkNotice = "请先扫码连接 Mac，再查看对应的桌面任务或审批。"
+            return
+        }
+        if let host = pending.desktopHost, !host.isEmpty {
+            if let matched = model.desktops.desktop(matchingHost: host) {
+                model.desktops.setActive(matched.id)
+            } else {
+                deepLinkNotice = "未找到名为「\(host)」的已配对 Mac，已为你显示当前连接的电脑。"
+            }
         }
         let targetDesktopID = model.desktops.activeID
         let targetLink = targetDesktopID.flatMap { model.desktops.link(for: $0) } ?? link
         await targetLink.refresh()
+        syncDesktopWidgetSnapshot()
         if let key = pending.requestKey, !key.isEmpty {
             if let req = targetLink.requests.first(where: { $0.requestKey == key }) {
                 confirmTarget = ConfirmTarget(desktopID: targetDesktopID, request: req)
@@ -574,18 +692,38 @@ private struct TaskRow: View {
 
 // MARK: - Decision sheet
 
-/// Modern card-based approval / input / choice sheet.
+/// Modern card-based approval / input / choice / human_step / review sheet.
 /// High-risk requests require a second explicit tap; nothing is approved by opening.
 struct RequestDecisionSheet: View {
     let request: DesktopRequest
-    let onDecide: (DesktopLink.Decision, String) -> Void
+    let onDecide: (DesktopLink.Decision, String) async -> String?
     @Environment(\.dismiss) private var dismiss
     @State private var answer = ""
     @State private var confirmHighRisk = false
     @State private var working = false
+    @State private var submitError: String?
     @State private var copiedPreview = false
 
     private var detail: DesktopRequestDetail { request.parsedDetail }
+
+    private var hasOptions: Bool {
+        if let options = request.options, !options.isEmpty { return true }
+        return false
+    }
+
+    /// Shows the bottom Approve/Reject (or Done/Reject) bar for approval,
+    /// human_step, review, and any non-input request without options.
+    private var showsApprovalFooter: Bool {
+        !hasOptions && request.requestType != "input"
+    }
+
+    private var approveButtonTitle: String {
+        switch request.requestType {
+        case "human_step": return "我已完成"
+        case "review": return "确认通过"
+        default: return "批准"
+        }
+    }
 
     private var accentColor: Color {
         if request.isHighRisk { return .red }
@@ -634,25 +772,31 @@ struct RequestDecisionSheet: View {
                     } else if request.requestType == "input" {
                         inputCard
                     }
-                    if request.requestType == "approval" && confirmHighRisk {
-                        highRiskBanner
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    if let submitError {
+                        Label(submitError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 20)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(request.kindLabel)
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(working)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }.disabled(working)
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if request.requestType == "approval" {
+                if showsApprovalFooter {
                     approvalFooter
                 }
             }
@@ -908,7 +1052,11 @@ struct RequestDecisionSheet: View {
 
     private var approvalFooter: some View {
         VStack(spacing: 10) {
-            Text(confirmHighRisk ? "再次点击右侧按钮即可批准执行" : "批准后桌面会立即继续执行；拒绝会把决定交还给 Agent。")
+            if confirmHighRisk {
+                highRiskBanner
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+            Text(confirmHighRisk ? "再次点击右侧按钮即可批准执行" : (request.requestType == "human_step" ? "完成所需人工操作后点击右侧按钮继续。" : "批准后桌面会立即继续执行；拒绝会把决定交还给 Agent。"))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -937,7 +1085,7 @@ struct RequestDecisionSheet: View {
                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                             confirmHighRisk = true
                         } label: {
-                            Text("批准（需二次确认）")
+                            Text("\(approveButtonTitle)（需二次确认）")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.red)
                                 .frame(maxWidth: .infinity)
@@ -954,12 +1102,18 @@ struct RequestDecisionSheet: View {
                         Button {
                             submit(.approve, "")
                         } label: {
-                            Text("确认批准高风险操作")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 48)
-                                .background(Color.red, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            Group {
+                                if working {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Text("确认批准高风险操作")
+                                }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .background(Color.red, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .disabled(working)
@@ -968,12 +1122,18 @@ struct RequestDecisionSheet: View {
                     Button {
                         submit(.approve, "")
                     } label: {
-                        Text("批准")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background(Color.teal, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        Group {
+                            if working {
+                                ProgressView().tint(.white)
+                            } else {
+                                Text(approveButtonTitle)
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(Color.teal, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(working)
@@ -992,8 +1152,17 @@ struct RequestDecisionSheet: View {
     private func submit(_ decision: DesktopLink.Decision, _ value: String) {
         UIImpactFeedbackGenerator(style: decision == .approve ? .medium : .light).impactOccurred()
         working = true
-        onDecide(decision, value)
-        dismiss()
+        submitError = nil
+        _Concurrency.Task {
+            let err = await onDecide(decision, value)
+            working = false
+            if let err {
+                submitError = err
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            } else {
+                dismiss()
+            }
+        }
     }
 }
 

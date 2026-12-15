@@ -18,6 +18,8 @@ enum DocumentTextExtractor {
             case "image", "jpg", "jpeg", "png", "heic", "heif", "webp": return try image(at: url)
             case "docx": return try OfficeTextExtractor.extractDocx(from: url)
             case "xlsx": return try OfficeTextExtractor.extractXlsx(from: url)
+            case "pptx": return try OfficeTextExtractor.extractPptx(from: url)
+            case "eml": return try EmailTextExtractor.extract(from: url)
             case "txt", "md", "markdown", "csv", "json", "log", "":
                 let data = try Data(contentsOf: url)
                 if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]),

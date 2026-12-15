@@ -115,9 +115,17 @@ public final class ChatViewModel {
 
         let availableSkills = model.skillStore.listEnabled()
         let runnableScripts = model.runnableScripts(enabledOnly: true)
+        let canReadReminders = model.reminderReader?.allowsModelRead == true
+        let canSearchContacts = model.contactSearcher?.isAuthorizedForContacts == true
+        let canLocate = model.locationProvider?.isAuthorizedForLocation == true
         let systemPrompt = Self.systemPrompt(
             documentNames: model.documents.map(\.displayName),
             canCreateReminder: model.reminderWriter != nil,
+            canCreateCalendarEvent: model.calendarWriter != nil,
+            canFindFreeSlots: model.freeSlotProvider != nil,
+            canReadSystemReminders: canReadReminders,
+            canSearchContacts: canSearchContacts,
+            canLocate: canLocate,
             canHandOff: model.desktops.hasDesktop,
             hasSkills: !availableSkills.isEmpty,
             canRunScripts: model.scriptRunner != nil && !runnableScripts.isEmpty
@@ -216,6 +224,22 @@ public final class ChatViewModel {
         }
         if let writer = model.reminderWriter {
             tools.register(ToolRegistry.createReminderTool(writer: writer))
+        }
+        if let calWriter = model.calendarWriter {
+            tools.register(ToolRegistry.createCalendarEventTool(writer: calWriter))
+        }
+        if let slotProvider = model.freeSlotProvider {
+            tools.register(ToolRegistry.findFreeSlotsTool(provider: slotProvider))
+        }
+        if let reader = model.reminderReader, reader.allowsModelRead {
+            tools.register(ToolRegistry.listSystemRemindersTool(reader: reader))
+            tools.register(ToolRegistry.completeSystemReminderTool(reader: reader))
+        }
+        if let contacts = model.contactSearcher, contacts.isAuthorizedForContacts {
+            tools.register(ToolRegistry.searchContactsTool(provider: contacts))
+        }
+        if let location = model.locationProvider, location.isAuthorizedForLocation {
+            tools.register(ToolRegistry.currentLocationTool(provider: location))
         }
         let searchService = WebSearchService()
         tools.register(ToolRegistry.webSearchTool { query, limit in
@@ -612,7 +636,15 @@ public final class ChatViewModel {
     }
 
     private static func systemPrompt(
-        documentNames: [String], canCreateReminder: Bool, canHandOff: Bool, hasSkills: Bool = false,
+        documentNames: [String],
+        canCreateReminder: Bool,
+        canCreateCalendarEvent: Bool = false,
+        canFindFreeSlots: Bool = false,
+        canReadSystemReminders: Bool = false,
+        canSearchContacts: Bool = false,
+        canLocate: Bool = false,
+        canHandOff: Bool,
+        hasSkills: Bool = false,
         canRunScripts: Bool = false
     ) -> String {
         var lines = [
@@ -641,9 +673,31 @@ public final class ChatViewModel {
             )
         }
         lines.append("当用户希望把一套工作流、写作模板或处理规则沉淀为可复用技能时，调用 create_skill 保存（需用户确认）。")
-        if canCreateReminder {
+        if canCreateReminder || canCreateCalendarEvent || canFindFreeSlots {
             let now = Date.now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .colon).timeSeparator(.colon).dateSeparator(.dash))
-            lines.append("仅在用户本轮明确提出时设置提醒；不明确时间就先问。当前时间：\(now)；用户本机时区：\(TimeZone.current.identifier)。只在工具确认成功后说已添加。不能读取用户的日历。")
+            var parts = ["当前时间：\(now)；用户本机时区：\(TimeZone.current.identifier)。"]
+            if canCreateReminder {
+                parts.append("设置提醒用 create_reminder（需确认）；时间不明确先问。")
+            }
+            if canCreateCalendarEvent {
+                parts.append("创建会议或日程用 create_calendar_event（需确认）。")
+            }
+            if canFindFreeSlots {
+                parts.append("需要找空档或检查冲突时用 find_free_slots（只看空闲时间段，不能读取日程标题或详情）。")
+            } else {
+                parts.append("不能读取用户的日历。")
+            }
+            if canReadSystemReminders {
+                parts.append("可调用 list_system_reminders 查看系统未完成提醒，或 complete_system_reminder 勾选完成（需确认）。")
+            }
+            parts.append("写入类操作只在工具确认成功后说已添加。")
+            lines.append(parts.joined())
+        }
+        if canSearchContacts {
+            lines.append("需要查找某人的电话、邮箱、公司或生日时，调用 search_contacts 按关键词局部检索通讯录。")
+        }
+        if canLocate {
+            lines.append("需要知道用户当前所在城市或位置（如天气、周边、出行）时，调用 get_current_location 单次获取。")
         }
         if !documentNames.isEmpty {
             lines.append("本对话已导入文档：" + documentNames.joined(separator: "、") + "。先 list_documents 再读取。")

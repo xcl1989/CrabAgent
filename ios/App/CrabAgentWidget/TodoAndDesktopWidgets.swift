@@ -77,29 +77,48 @@ struct TodoWidgetView: View {
                 Spacer()
             } else {
                 ForEach(entry.snapshot.todos.prefix(limit)) { item in
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Button(intent: CompleteTodoWidgetIntent(todoID: item.id)) {
                             Image(systemName: "circle")
                                 .font(.body)
                                 .foregroundStyle(.teal)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         Text(item.title)
                             .font(.footnote.weight(.medium))
                             .lineLimit(1)
-                        Spacer()
+                        Spacer(minLength: 4)
                         if let due = item.dueAt {
-                            Text(due, style: .relative)
-                                .font(.caption2)
-                                .foregroundStyle(due < .now ? .red : .secondary)
+                            if due < .now {
+                                HStack(spacing: 2) {
+                                    Text("已逾期")
+                                    Text(due, style: .relative)
+                                }
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
+                            } else {
+                                Text(due, style: .relative)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
+                }
+                if entry.snapshot.todos.count > limit {
+                    Text("还有 \(entry.snapshot.todos.count - limit) 项未显示")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
         }
         .padding(14)
         .containerBackground(.background, for: .widget)
+        .widgetURL(URL(string: "crabagent://today")!)
     }
 }
 
@@ -118,40 +137,63 @@ struct TodoWidget: Widget {
 
 struct DesktopStatusWidgetView: View {
     let entry: SnapshotEntry
+    @Environment(\.widgetFamily) private var family
+
+    private var isPaired: Bool {
+        if let name = entry.snapshot.desktopName, !name.isEmpty { return true }
+        return false
+    }
+
+    private var dotColor: Color {
+        if !isPaired { return .secondary }
+        return entry.snapshot.desktopOnline ? .green : .orange
+    }
 
     var body: some View {
-        Link(destination: URL(string: "crabagent://desktop")!) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Image(systemName: "desktopcomputer")
-                        .foregroundStyle(entry.snapshot.desktopOnline ? .teal : .secondary)
-                    Spacer()
-                    Circle()
-                        .fill(entry.snapshot.desktopOnline ? .green : .orange)
-                        .frame(width: 8, height: 8)
-                }
-                Text(entry.snapshot.desktopName ?? "未连接 Mac")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: "desktopcomputer")
+                    .foregroundStyle(isPaired && entry.snapshot.desktopOnline ? .teal : .secondary)
                 Spacer()
-                if entry.snapshot.pendingApprovals > 0 {
-                    Label("\(entry.snapshot.pendingApprovals) 条待审批", systemImage: "hand.raised.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                } else if entry.snapshot.openDesktopTasks > 0 {
-                    Label("\(entry.snapshot.openDesktopTasks) 个任务进行中", systemImage: "bolt.fill")
-                        .font(.caption)
-                        .foregroundStyle(.teal)
-                } else {
-                    Text(entry.snapshot.desktopOnline ? "桌面空闲" : "点击检查连接")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .containerBackground(.background, for: .widget)
+            Text(entry.snapshot.desktopName ?? "未连接 Mac")
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if !isPaired {
+                Text("点击扫码配对桌面端")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if entry.snapshot.pendingApprovals > 0 {
+                Label("\(entry.snapshot.pendingApprovals) 条待审批", systemImage: "hand.raised.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+            } else if entry.snapshot.openDesktopTasks > 0 {
+                Label("\(entry.snapshot.openDesktopTasks) 个任务进行中", systemImage: "bolt.fill")
+                    .font(.caption)
+                    .foregroundStyle(.teal)
+            } else {
+                Text(entry.snapshot.desktopOnline ? "桌面空闲" : "桌面离线 · 点击重试")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if family == .systemMedium, isPaired {
+                HStack(spacing: 4) {
+                    Text("更新于")
+                    Text(entry.snapshot.updatedAt, style: .relative)
+                    Text("前")
+                }
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            }
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .containerBackground(.background, for: .widget)
+        .widgetURL(URL(string: "crabagent://desktop")!)
     }
 }
 
@@ -218,5 +260,28 @@ struct AssistantControlWidget: ControlWidget {
         }
         .displayName("找助理")
         .description("从控制中心、锁屏或操作按钮一键打开助理开始对话。")
+    }
+}
+
+@available(iOS 18.0, *)
+struct LaunchScannerIntent: AppIntent {
+    static let title: LocalizedStringResource = "扫描文稿"
+    static let openAppWhenRun = true
+
+    func perform() async throws -> some IntentResult & OpensIntent {
+        return .result(opensIntent: OpenURLIntent(URL(string: "crabagent://scan")!))
+    }
+}
+
+@available(iOS 18.0, *)
+struct ScanDocumentControlWidget: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "com.crabagent.ios.control.scan") {
+            ControlWidgetButton(action: LaunchScannerIntent()) {
+                Label("扫描文稿", systemImage: "doc.viewfinder")
+            }
+        }
+        .displayName("CrabAgent 扫描文稿")
+        .description("从控制中心、锁屏或操作按钮一键拍摄纸质文档并识别总结。")
     }
 }

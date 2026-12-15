@@ -9,6 +9,7 @@ import WorkStore
 struct NotesPanelView: View {
     @Environment(AppModel.self) private var model
     @State private var selectedNote: Note?
+    @State private var deletingNote: Note?
     @State private var creatingNew = false
     @State private var showingWeekly = false
     @State private var searchText = ""
@@ -126,9 +127,9 @@ struct NotesPanelView: View {
                                     .tint(.teal)
                                 }
                             }
-                            .swipeActions(edge: .trailing) {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button("删除", role: .destructive) {
-                                    deleteNote(note)
+                                    deletingNote = note
                                 }
                             }
                             .contextMenu {
@@ -141,12 +142,13 @@ struct NotesPanelView: View {
                                 }
                                 Button {
                                     UIPasteboard.general.string = "# \(note.title)\n\n\(note.body)"
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 } label: {
                                     Label("复制全文", systemImage: "doc.on.doc")
                                 }
                                 Divider()
                                 Button(role: .destructive) {
-                                    deleteNote(note)
+                                    deletingNote = note
                                 } label: {
                                     Label("删除笔记", systemImage: "trash")
                                 }
@@ -158,6 +160,7 @@ struct NotesPanelView: View {
         }
         .navigationTitle("笔记")
         .searchable(text: $searchText, prompt: "搜索笔记标题、正文或标签")
+        .refreshable { await model.reloadNotes() }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { showingWeekly = true } label: { Image(systemName: "doc.text.magnifyingglass") }
@@ -180,6 +183,19 @@ struct NotesPanelView: View {
         }
         .sheet(isPresented: $showingWeekly) {
             WeeklyReviewSheet()
+        }
+        .confirmationDialog(
+            "删除这条笔记？",
+            isPresented: Binding(get: { deletingNote != nil }, set: { if !$0 { deletingNote = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("删除笔记", role: .destructive) {
+                if let note = deletingNote { deleteNote(note) }
+                deletingNote = nil
+            }
+            Button("取消", role: .cancel) { deletingNote = nil }
+        } message: {
+            Text(deletingNote?.title ?? "")
         }
     }
 
@@ -237,7 +253,11 @@ struct NoteEditorSheet: View {
     @State private var editorTab: EditorTab = .edit
     @State private var copied = false
     @State private var confirmingDelete = false
+    @State private var confirmingDiscard = false
+    @State private var saving = false
+    @State private var saveError: String?
     @State private var addedQuestionTodos: Set<String> = []
+    @FocusState private var editorFocused: Bool
 
     private enum EditorTab: String, CaseIterable, Identifiable {
         case edit = "编辑"
@@ -255,7 +275,19 @@ struct NoteEditorSheet: View {
     }
 
     private var parsedTags: [String] {
-        tagsText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        tagsText
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "#")) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var isDirty: Bool {
+        if let note {
+            return title != note.title || bodyText != note.body || parsedTags != note.tags
+        }
+        return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !parsedTags.isEmpty
     }
 
     var body: some View {
@@ -361,29 +393,56 @@ struct NoteEditorSheet: View {
                             }
                         } else {
                             Form {
-                                Section("标题") { TextField("笔记标题", text: $title) }
+                                Section("标题") { TextField("笔记标题", text: $title).focused($editorFocused) }
                                 Section("正文（支持 Markdown）") {
-                                    TextEditor(text: $bodyText).frame(minHeight: 220)
+                                    TextEditor(text: $bodyText)
+                                        .frame(minHeight: 220)
+                                        .focused($editorFocused)
                                 }
-                                Section("标签（空格分隔）") { TextField("例如：客户 Q1", text: $tagsText) }
+                                Section("标签（空格分隔）") { TextField("例如：客户 Q1", text: $tagsText).focused($editorFocused) }
+                                if let saveError {
+                                    Section {
+                                        Label(saveError, systemImage: "exclamationmark.triangle")
+                                            .font(.footnote)
+                                            .foregroundStyle(.red)
+                                    }
+                                }
                             }
+                            .scrollDismissesKeyboard(.interactively)
                         }
                     }
                 }
             }
             .navigationTitle(note == nil ? "新建笔记" : (previewMode ? "笔记详情" : "编辑笔记"))
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(saving || (!previewMode && isDirty))
             .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { editorFocused = false }
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     if !previewMode, let note {
                         Button("取消") {
-                            title = note.title
-                            bodyText = note.body
-                            tagsText = note.tags.joined(separator: " ")
-                            previewMode = true
+                            if isDirty {
+                                confirmingDiscard = true
+                            } else {
+                                title = note.title
+                                bodyText = note.body
+                                tagsText = note.tags.joined(separator: " ")
+                                previewMode = true
+                            }
                         }
+                        .disabled(saving)
                     } else {
-                        Button("关闭") { dismiss() }
+                        Button("关闭") {
+                            if !previewMode && isDirty {
+                                confirmingDiscard = true
+                            } else {
+                                dismiss()
+                            }
+                        }
+                        .disabled(saving)
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -419,10 +478,23 @@ struct NoteEditorSheet: View {
                             previewMode = false
                         }
                     } else {
-                        Button("保存") { _Concurrency.Task { await save() } }
-                            .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button(saving ? "保存中…" : "保存") { _Concurrency.Task { await save() } }
+                            .disabled(saving || (title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                     }
                 }
+            }
+            .confirmationDialog("放弃未保存的更改？", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("放弃更改", role: .destructive) {
+                    if let note {
+                        title = note.title
+                        bodyText = note.body
+                        tagsText = note.tags.joined(separator: " ")
+                        previewMode = true
+                    } else {
+                        dismiss()
+                    }
+                }
+                Button("继续编辑", role: .cancel) {}
             }
             .confirmationDialog("删除这条笔记？", isPresented: $confirmingDelete, titleVisibility: .visible) {
                 Button("删除笔记", role: .destructive) {
@@ -451,21 +523,33 @@ struct NoteEditorSheet: View {
     }
 
     private func save() async {
+        guard !saving else { return }
+        saving = true
+        saveError = nil
+        defer { saving = false }
         let tags = parsedTags
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
         if let existing = note {
-            if let updated = await model.updateNote(id: existing.id, title: title, body: bodyText, tags: tags) {
+            if let updated = await model.updateNote(id: existing.id, title: trimmedTitle.isEmpty ? existing.title : trimmedTitle, body: bodyText, tags: tags) {
                 SpotlightIndexer.index(note: updated)
+                dismiss()
+            } else {
+                saveError = "保存失败，请重试。"
             }
         } else {
+            let finalTitle = trimmedTitle.isEmpty ? String(trimmedBody.prefix(24)) : trimmedTitle
             let created = Note(
-                title: title.isEmpty ? String(bodyText.prefix(24)) : title,
+                title: finalTitle,
                 body: bodyText, tags: tags, source: .manual
             )
             if let saved = await model.addNote(created) {
                 SpotlightIndexer.index(note: saved)
+                dismiss()
+            } else {
+                saveError = "创建笔记失败，请重试。"
             }
         }
-        dismiss()
     }
 }
 
@@ -478,6 +562,8 @@ struct WeeklyReviewSheet: View {
     @State private var loading = true
     @State private var error: String?
     @State private var savedNotice: String?
+    @State private var saveError: String?
+    @State private var artifactSaved = false
     @State private var savingArtifact = false
 
     var body: some View {
@@ -487,13 +573,24 @@ struct WeeklyReviewSheet: View {
                     ProgressView("正在汇总本周待办、笔记与对话…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let error {
-                    ContentUnavailableView("暂时无法生成周报", systemImage: "doc.text", description: Text(error))
+                    ContentUnavailableView {
+                        Label("暂时无法生成周报", systemImage: "doc.text")
+                    } description: {
+                        Text(error)
+                    } actions: {
+                        Button("重试") { _Concurrency.Task { await generate() } }
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             if let savedNotice {
                                 Label(savedNotice, systemImage: "checkmark.circle.fill")
                                     .font(.footnote).foregroundStyle(.teal)
+                            }
+                            if let saveError {
+                                Label(saveError, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.footnote).foregroundStyle(.orange)
                             }
                             MarkdownMessageView(text: markdown)
                         }
@@ -508,19 +605,21 @@ struct WeeklyReviewSheet: View {
                 if !markdown.isEmpty {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         ShareLink(item: markdown) { Image(systemName: "square.and.arrow.up") }
-                        Button("存为成果") {
-                            guard !savingArtifact else { return }
+                        Button(artifactSaved ? "已保存" : "存为成果") {
+                            guard !savingArtifact && !artifactSaved else { return }
                             savingArtifact = true
+                            saveError = nil
                             _Concurrency.Task {
                                 defer { savingArtifact = false }
                                 if await model.saveWeeklyReviewArtifact(filename: filename, markdown: markdown) != nil {
-                                    savedNotice = "已保存为成果 \(filename).md"
+                                    artifactSaved = true
+                                    savedNotice = "已保存为成果 \(filename).md，可在「我的 → 对话成果」查看。"
                                 } else {
-                                    savedNotice = "保存失败，请先新建一个对话后重试"
+                                    saveError = "保存失败，请先新建一个对话后重试。"
                                 }
                             }
                         }
-                        .disabled(savingArtifact)
+                        .disabled(savingArtifact || artifactSaved)
                     }
                 }
             }

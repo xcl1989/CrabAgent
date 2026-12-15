@@ -10,6 +10,8 @@ import WorkStore
 struct CrabAgentApp: App {
     @State private var model: AppModel
     @State private var schedule: SystemSchedule
+    @State private var contacts: SystemContacts
+    @State private var location: SystemLocation
     @State private var suggestions: SuggestionCenter
     @State private var briefings: BriefingStore
     @State private var identity: AssistantIdentity
@@ -72,7 +74,16 @@ struct CrabAgentApp: App {
         let schedule = SystemSchedule()
         #endif
         appModel.reminderWriter = schedule
+        appModel.calendarWriter = schedule
+        appModel.freeSlotProvider = schedule
+        appModel.reminderReader = schedule
+        let systemContacts = SystemContacts()
+        let systemLocation = SystemLocation()
+        appModel.contactSearcher = systemContacts
+        appModel.locationProvider = systemLocation
         _schedule = State(initialValue: schedule)
+        _contacts = State(initialValue: systemContacts)
+        _location = State(initialValue: systemLocation)
         // On-device skill scripts. The interpreter is only present in builds
         // where ios/scripts/prepare_python.sh has run; without it the
         // `run_skill_script` tool is simply not offered.
@@ -131,6 +142,8 @@ struct CrabAgentApp: App {
             RootView(shareInbox: shareInbox)
                 .environment(model)
                 .environment(schedule)
+                .environment(contacts)
+                .environment(location)
                 .environment(suggestions)
                 .environment(briefings)
                 .environment(identity)
