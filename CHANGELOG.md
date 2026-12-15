@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.20.9] — ChatGPT subscription prompt caching fix (0% → 97%–99%) & cross-workspace Markdown images (2026-12-15)
+
+### Fixed
+
+- **ChatGPT subscription (Codex Responses API) prompt caching.**
+  - Derived a deterministic RFC-4122 hyphenated UUID from CrabAgent's conversation `session_id` (falling back to `run_id` for sessionless runs) and forwarded it consistently via `metadata.session_id`, `extra_headers.session_id`, and `prompt_cache_key` in `core/provider_store.py`, `core/agent/loop.py`, and manual compression (`serve/api/session.py`), fixing per-call random UUID fragmentation and non-UUID rejection on `chatgpt.com/backend-api/codex/responses`.
+  - Patched LiteLLM's `ChatGPTResponsesAPIConfig.transform_responses_api_request` in `core/__init__.py` to preserve `prompt_cache_key`, move CrabAgent's system prompt from uncached top-level `instructions` into `input[0]` (`role="developer"`), and keep `instructions` minimal — raising observed cache hit rates on `gpt-6.3-astra` from ~0% to 97%–99%.
+- **Cross-turn prompt-prefix stability.**
+  - Guarded `message_to_dict()` in `serve/services/message.py` with `_is_content_blocks()` so plain JSON array tool outputs (e.g. `[{"id": 1}]`, `["a", "b"]`, `[]`) remain strings across DB reloads instead of being stripped or mutating the cached prefix.
+  - Kept the `image_edit` instruction static in `serve/api/prompt.py` so attaching an image on one turn no longer mutates `system_prompt` on the following turn, and reconciled persisted `agent_switch` messages with the filtered tool registry's capability hints.
+- **Relative Markdown images in assistant replies across workspaces.**
+  - Added an optional `workspace` query parameter to `GET /api/files/image` (`serve/api/files.py`) while preserving `_resolve_path()` traversal protection, and propagated the active conversation's `workspace` through `ChatPage` → `ChatPanel` → `MessageItem` → `RichMarkdown` → `markdownImageUrl` → `getImageUrl` so relative image links (e.g. `![before](shots/p22/before.png)`) load reliably when a conversation targets a directory outside the server's startup workspace.
+
+---
+
 ## [0.20.8] — Web UI/UX & streaming reliability overhaul, mobile workspace controls & iOS desktop session upgrades (2026-12-14)
 
 ### Added

@@ -132,3 +132,109 @@ def test_resolve_model_for_provider_keeps_existing_prefix():
     )
 
     assert resolve_model_for_provider(provider, "chatgpt/gpt-5.4") == "chatgpt/gpt-5.4"
+
+
+def test_build_litellm_params_for_chatgpt_sets_stable_session_affinity():
+    import uuid
+
+    provider = ProviderInfo(
+        name="gptplus",
+        display_name="ChatGPT",
+        provider_type="chatgpt",
+        api_key="oauth-managed",
+        base_url="",
+        is_default=False,
+        enabled=True,
+        extra={},
+    )
+
+    # Non-UUID CrabAgent session IDs (e.g. 16-char hex) are deterministically mapped
+    # to a canonical RFC-4122 hyphenated UUID (required by Codex cache routing).
+    params = build_litellm_params(provider, proxy="http://127.0.0.1:7890", session_id="31a8543d03f74ce9")
+    derived = params["extra_headers"]["session_id"]
+    assert str(uuid.UUID(derived)) == derived
+    assert params == {
+        "metadata": {"session_id": derived},
+        "extra_headers": {"session_id": derived},
+        "prompt_cache_key": derived,
+        "proxy": "http://127.0.0.1:7890",
+    }
+    # Deterministic across calls for the same session_id.
+    assert build_litellm_params(provider, session_id="31a8543d03f74ce9")["prompt_cache_key"] == derived
+
+    # Existing RFC-4122 UUIDs are preserved verbatim (lowercased canonical form).
+    existing_uuid = "6649911f-10df-41ab-921e-06fbbbfdd529"
+    assert build_litellm_params(provider, session_id=existing_uuid)["extra_headers"]["session_id"] == existing_uuid
+
+    # Non-ASCII session IDs also map to a valid canonical UUID.
+    non_ascii = build_litellm_params(provider, session_id="会话-123")
+    assert str(uuid.UUID(non_ascii["extra_headers"]["session_id"])) == non_ascii["extra_headers"]["session_id"]
+    assert non_ascii["prompt_cache_key"] == non_ascii["extra_headers"]["session_id"]
+
+
+def test_configure_litellm_preserves_chatgpt_session_header_and_prompt_cache_key():
+    import asyncio
+    from unittest.mock import patch
+
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    from crabagent.core import _CHATGPT_MINIMAL_INSTRUCTIONS, configure_litellm
+
+    configure_litellm()
+
+    provider = ProviderInfo(
+        name="gptplus",
+        display_name="ChatGPT",
+        provider_type="chatgpt",
+        api_key="oauth-managed",
+        base_url="",
+        is_default=False,
+        enabled=True,
+        extra={},
+    )
+    params = build_litellm_params(provider, session_id="31a8543d03f74ce9")
+    expected_uuid = params["prompt_cache_key"]
+    captured: list[dict] = []
+
+    async def fake_post(self, url, **kwargs):
+        captured.append({"headers": dict(kwargs.get("headers") or {}), "json": kwargs.get("json")})
+        raise RuntimeError("STOP_CAPTURE")
+
+    fake_jwt = (
+        "eyJhbGciOiJub25lIn0."
+        "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjXzEyMyJ9fQ."
+    )
+
+    async def _run():
+        with (
+            patch.object(AsyncHTTPHandler, "post", fake_post),
+            patch("litellm.llms.chatgpt.authenticator.Authenticator.get_access_token", return_value=fake_jwt),
+            patch("litellm.llms.chatgpt.authenticator.Authenticator.get_account_id", return_value="acc_123"),
+        ):
+            for idx in range(2):
+                try:
+                    await litellm.acompletion(
+                        model="chatgpt/gpt-6.3-astra",
+                        messages=[
+                            {"role": "system", "content": "Long cacheable system prompt"},
+                            {"role": "user", "content": f"hello {idx}"},
+                        ],
+                        stream=True,
+                        **{k: (dict(v) if isinstance(v, dict) else v) for k, v in params.items()},
+                    )
+                except Exception as exc:
+                    assert "STOP_CAPTURE" in str(exc)
+
+    asyncio.run(_run())
+    assert len(captured) == 2
+    for call in captured:
+        assert call["headers"]["session_id"] == expected_uuid
+        assert call["json"]["prompt_cache_key"] == expected_uuid
+        assert call["json"]["instructions"] == _CHATGPT_MINIMAL_INSTRUCTIONS
+        # System prompt moved to input[0] as role="developer" so Codex caches it.
+        assert call["json"]["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Long cacheable system prompt"}],
+        }

@@ -78,6 +78,27 @@ async def delete_messages(db: AsyncSession, conversation_id: int) -> int:
     return result.rowcount
 
 
+def _is_content_blocks(value: object) -> bool:
+    """Return True only when *value* is a non-empty list of multimodal content blocks.
+
+    Plain JSON arrays stored as tool outputs (e.g. ``[{"id": 1}]`` or ``["a", "b"]``)
+    must remain strings so reloading history neither drops data nor mutates the
+    prompt-cache prefix across turns.
+    """
+    if not isinstance(value, list) or not value:
+        return False
+    for block in value:
+        if not isinstance(block, dict):
+            return False
+        block_type = block.get("type")
+        if block_type == "text" and isinstance(block.get("text"), str):
+            continue
+        if block_type == "image_url" and isinstance(block.get("image_url"), dict):
+            continue
+        return False
+    return True
+
+
 def message_to_dict(msg: Message) -> dict:
     d: dict = {"role": msg.role}
     # agent_switch / compress / experience / workspace → user for the LLM
@@ -103,9 +124,11 @@ def message_to_dict(msg: Message) -> dict:
     if msg.content:
         if msg.content.startswith("["):
             try:
-                d["content"] = json.loads(msg.content)
+                parsed = json.loads(msg.content)
             except json.JSONDecodeError:
                 d["content"] = msg.content
+            else:
+                d["content"] = parsed if _is_content_blocks(parsed) else msg.content
         else:
             d["content"] = msg.content
     else:

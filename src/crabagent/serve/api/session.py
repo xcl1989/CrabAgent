@@ -213,7 +213,7 @@ async def compress_session(
             queues[qid] = (sid, critical_q, stream_q, now)
 
     context.event_bus.subscribe(_forward_compress_event)
-    await compress_context(context, _litellm_params(provider, proxy), model)
+    await compress_context(context, _litellm_params(provider, proxy, session_id=session_id), model)
 
     summary_message = next((msg for msg in context.messages if msg.get("role") == "compress"), None)
     if not summary_message:

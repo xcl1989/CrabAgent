@@ -59,6 +59,28 @@ def test_message_to_dict_parses_list_content_json():
     assert d["content"][0]["text"] == "hello"
 
 
+@pytest.mark.parametrize(
+    "raw_json",
+    [
+        '[{"id": 1, "name": "alpha"}]',
+        '["file_a.py", "file_b.py"]',
+        "[]",
+    ],
+)
+def test_message_to_dict_keeps_plain_json_array_tool_output_as_string(raw_json):
+    """Tool outputs that happen to be JSON arrays must stay strings so reloading
+    history preserves the exact wire payload and prompt-cache prefix."""
+    msg = _make_msg(
+        conversation_id=1,
+        sequence=2,
+        role="tool",
+        content=raw_json,
+    )
+    d = message_service.message_to_dict(msg)
+    assert d["content"] == raw_json
+    assert isinstance(d["content"], str)
+
+
 def test_message_to_dict_parses_tool_calls_json():
     msg = _make_msg(
         conversation_id=1,

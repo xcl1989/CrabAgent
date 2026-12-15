@@ -1061,6 +1061,7 @@ const UserMessageItem = memo(function UserMessageItem({
 const AssistantMessageItem = memo(function AssistantMessageItem({
   msg,
   citations,
+  workspace,
   onPreviewImage,
   onRetry,
   onBranch,
@@ -1069,6 +1070,7 @@ const AssistantMessageItem = memo(function AssistantMessageItem({
 }: {
   msg: ChatMessage;
   citations?: WebCitations;
+  workspace?: string;
   onPreviewImage?: (url: string) => void;
   onRetry?: () => void;
   onBranch?: (messageId: string) => void;
@@ -1096,6 +1098,7 @@ const AssistantMessageItem = memo(function AssistantMessageItem({
           <RichMarkdown
             isStreaming={msg.isStreaming}
             citations={citations}
+            workspace={workspace}
             onPreviewImage={onPreviewImage}
           >
             {msg.content || ""}
@@ -1306,6 +1309,7 @@ export interface MessageItemProps extends MessageCallbacks {
   item: ChatMessage | [ChatMessage, ChatMessage] | ChatMessage[];
   citations?: WebCitations;
   sessionId?: string | null;
+  workspace?: string;
   replaying?: boolean;
   activeSubAgentId?: string | null;
   getSubAgentContent?: (subId: string) => string;
@@ -1332,6 +1336,7 @@ function MessageItemBase({
   item,
   citations,
   sessionId,
+  workspace,
   replaying,
   activeSubAgentId,
   getSubAgentContent,
@@ -1487,6 +1492,7 @@ function MessageItemBase({
         <AssistantMessageItem
           msg={msg}
           citations={citations}
+          workspace={workspace}
           onPreviewImage={onPreviewImage}
           onRetry={onRetry}
           onBranch={onBranch}

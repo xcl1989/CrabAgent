@@ -75,6 +75,7 @@ interface ChatMessage {
 
 interface Props {
   sessionId?: string | null;
+  workspace?: string;
   onVisibleImage?: (id: number, sessionId: string) => void;
   messages: ChatMessage[];
   connected: boolean;
@@ -97,6 +98,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
   (
     {
       sessionId,
+      workspace,
       onVisibleImage,
       messages,
       connected,
@@ -550,6 +552,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
             item,
             citations: isPair ? undefined : citations.get(item.id),
             sessionId,
+            workspace,
             replaying,
             activeSubAgentId: isSubAgent ? resolvedSubAgentId : undefined,
             getSubAgentContent: isSubAgent ? getSubAgentContent : undefined,

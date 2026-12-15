@@ -343,22 +343,49 @@ async def delete_provider(name: str) -> bool:
         return True
 
 
+def _chatgpt_session_id(session_id: str | None) -> str | None:
+    """Return a deterministic canonical RFC-4122 UUID for ChatGPT Codex cache affinity.
+
+    The ChatGPT Codex backend (``chatgpt.com/backend-api/codex/responses``) only
+    applies sticky KV-cache routing when ``session_id`` is formatted as a
+    standard hyphenated UUID; non-UUID identifiers (such as CrabAgent's 16-char
+    hex ``conv.session_id``) silently miss cache (0% hit rate).
+    """
+    if not session_id:
+        return None
+    cleaned = session_id.strip()
+    if not cleaned:
+        return None
+    import uuid
+
+    try:
+        return str(uuid.UUID(cleaned))
+    except ValueError:
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"crabagent:chatgpt:{cleaned}"))
+
+
 def build_litellm_params(provider: ProviderInfo, proxy: str = "", session_id: str | None = None) -> dict[str, Any]:
     """Build litellm connection params for a provider.
 
-    ``session_id`` is only used by the OpenCode Go provider, which requires a
-    stable per-conversation `x-opencode-session` header.
+    ``session_id`` keeps sticky routing stable for providers that rely on it:
+    - OpenCode Go requires a per-conversation ``x-opencode-session`` header.
+    - ChatGPT subscription (Codex backend) routes KV-cache affinity using the
+      ``session_id`` HTTP header and ``prompt_cache_key`` body field; without a
+      stable value LiteLLM falls back to a fresh per-call UUID and misses cache.
 
-    The two subscription providers never reach litellm: ``chatgpt`` is handled
-    by litellm's own OAuth integration, ``gemini-subscription`` bypasses litellm
-    entirely (see ``core/gemini_subscription``). Both return an empty dict —
-    ``loop.py`` dispatches on ``provider_type`` before calling litellm.
+    ``gemini-subscription`` bypasses litellm entirely (see
+    ``core/gemini_subscription``) and returns an empty dict.
     """
     if provider.provider_type == "gemini-subscription":
         # Reads the proxy itself (oauth.resolve_proxy) — nothing for litellm.
         return {}
     if provider.provider_type == "chatgpt":
         params: dict[str, Any] = {}
+        stable_sid = _chatgpt_session_id(session_id)
+        if stable_sid:
+            params["metadata"] = {"session_id": stable_sid}
+            params["extra_headers"] = {"session_id": stable_sid}
+            params["prompt_cache_key"] = stable_sid
     else:
         params = {"api_key": provider.api_key}
         if provider.base_url:

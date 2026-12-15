@@ -94,3 +94,49 @@ def test_build_tree_skips_recursing_into_heavy_directories(tmp_path: Path):
     ]
     assert "node_modules" in by_name
     assert "children" not in by_name["node_modules"]
+
+
+@pytest.mark.asyncio
+async def test_get_image_resolves_relative_path_against_session_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from crabagent.core.config import settings
+    from crabagent.serve.api import files
+    from crabagent.serve.services import auth
+
+    server_ws = tmp_path / "server-ws"
+    session_ws = tmp_path / "game-ws"
+    server_ws.mkdir()
+    img = session_ws / "shots" / "p22" / "before.png"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    monkeypatch.setattr(settings, "workspace", server_ws)
+    monkeypatch.setattr(auth, "decode_access_token", lambda token: {"sub": "1"} if token == "ok" else None)
+
+    async def fake_user(_db, uid):
+        return SimpleNamespace(id=uid, enabled=True)
+
+    monkeypatch.setattr(auth, "get_user_by_id", fake_user)
+
+    # Without workspace, relative path looks in server_ws and 404s.
+    with pytest.raises(HTTPException) as missing:
+        await files.get_image(path="shots/p22/before.png", absolute=False, workspace=None, token="ok", db=None)
+    assert missing.value.status_code == 404
+
+    # With conversation workspace, relative path resolves inside session_ws.
+    resp = await files.get_image(
+        path="shots/p22/before.png",
+        absolute=False,
+        workspace=str(session_ws),
+        token="ok",
+        db=None,
+    )
+    assert Path(resp.path) == img.resolve()
+
+    # Path traversal outside the provided workspace is still rejected.
+    with pytest.raises(HTTPException) as escaped:
+        await files.get_image(path="../outside.png", absolute=False, workspace=str(session_ws), token="ok", db=None)
+    assert escaped.value.status_code == 400

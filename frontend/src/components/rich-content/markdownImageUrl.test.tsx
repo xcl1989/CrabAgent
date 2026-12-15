@@ -17,6 +17,18 @@ describe("Markdown workspace images", () => {
       expect(html).toContain("/api/files/image?path=previews%2Fworkspace%2Fdesktop.png&amp;absolute=false&amp;token=test-token");
     }
   });
+  it("passes conversation workspace for relative images and omits it for absolute paths", () => {
+    authenticate();
+    const html = renderToStaticMarkup(
+      <RichMarkdown workspace="/Users/me/game">{"![优化前](shots/p22/before-rain-1-2.png)"}</RichMarkdown>,
+    );
+    expect(html).toContain(
+      "/api/files/image?path=shots%2Fp22%2Fbefore-rain-1-2.png&amp;absolute=false&amp;workspace=%2FUsers%2Fme%2Fgame&amp;token=test-token",
+    );
+    const absUrl = new URL(markdownImageUrl("/tmp/a.png", "/Users/me/game"), "https://app.invalid");
+    expect(absUrl.searchParams.get("absolute")).toBe("true");
+    expect(absUrl.searchParams.get("workspace")).toBeNull();
+  });
   it("normalizes relative and encoded paths and supports absolute file paths", () => {
     authenticate();
     const url = new URL(markdownImageUrl("./previews/folder/../my%20image.png"), "https://app.invalid");

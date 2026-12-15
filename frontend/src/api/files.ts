@@ -52,11 +52,12 @@ export function isImageFile(path: string): boolean {
   return IMAGE_EXTENSIONS.has(ext);
 }
 
-export function getImageUrl(path: string, absolute: boolean = false): string {
+export function getImageUrl(path: string, absolute: boolean = false, workspace?: string): string {
   const token = localStorage.getItem("crab_token") || "";
   const params = new URLSearchParams();
   params.set("path", path);
   params.set("absolute", String(absolute));
+  if (!absolute && workspace) params.set("workspace", workspace);
   params.set("token", token);
   return `/api/files/image?${params}`;
 }

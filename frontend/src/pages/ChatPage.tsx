@@ -1501,6 +1501,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                   {goal && <GoalCard goal={goal} busy={goalSaving || sending} onPause={() => setGoalStatus("paused")} onResume={() => setGoalStatus("active")} onEdit={() => setGoalComposerOpen(true)} onHistory={() => setGoalTimelineOpen(true)} />}
                   <ChatPanel
                     sessionId={activeSession.session_id}
+                    workspace={activeSession.workspace || workspace || undefined}
                     onVisibleImage={requestMessageImages}
                     messages={messages}
                     connected={connected}
@@ -2043,6 +2044,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
             {goal && <GoalCard goal={goal} busy={goalSaving || sending} onPause={() => setGoalStatus("paused")} onResume={() => setGoalStatus("active")} onEdit={() => setGoalComposerOpen(true)} onHistory={() => setGoalTimelineOpen(true)} />}
             <ChatPanel
               sessionId={activeSession.session_id}
+              workspace={activeSession.workspace || workspace || undefined}
               onVisibleImage={requestMessageImages}
               messages={messages}
               connected={connected}

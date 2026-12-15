@@ -5,6 +5,81 @@ import litellm
 logger = logging.getLogger(__name__)
 
 
+_CHATGPT_MINIMAL_INSTRUCTIONS = "You are CrabAgent, an AI assistant."
+
+
+def _patch_litellm_chatgpt_responses_cache() -> None:
+    """Fix ChatGPT Codex Responses API prompt caching in LiteLLM.
+
+    Two LiteLLM behaviors break prompt caching on ``chatgpt.com/backend-api/codex/responses``:
+    1. ``ChatGPTResponsesAPIConfig.transform_responses_api_request`` strips
+       ``prompt_cache_key`` via a narrow ``allowed_keys`` whitelist.
+    2. LiteLLM moves the leading ``system`` message into top-level ``instructions``
+       and prepends its 1.6k-token ``CHATGPT_DEFAULT_INSTRUCTIONS``. On Codex
+       models (e.g. ``gpt-6.3-astra``), ``request_fields.instructions`` is never
+       KV-cached (0% hit rate), whereas placing the system prompt in ``input[0]``
+       with ``role="developer"`` and keeping ``instructions`` minimal caches both
+       the system prompt and tool definitions (~98%+ hit rate).
+    """
+    try:
+        from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
+    except Exception:
+        return
+
+    original = ChatGPTResponsesAPIConfig.transform_responses_api_request
+    if getattr(original, "_crabagent_cache_patched", False):
+        return
+
+    def _wrapped_transform(
+        self,
+        model,
+        input,
+        response_api_optional_request_params,
+        litellm_params,
+        headers,
+    ):
+        opt_params = (
+            dict(response_api_optional_request_params)
+            if isinstance(response_api_optional_request_params, dict)
+            else response_api_optional_request_params
+        )
+        caller_instructions = opt_params.pop("instructions", None) if isinstance(opt_params, dict) else None
+        forwarded_input = input
+        if isinstance(caller_instructions, str) and caller_instructions.strip():
+            dev_item = {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": caller_instructions}],
+            }
+            if isinstance(input, str):
+                forwarded_input = [
+                    dev_item,
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": input}]},
+                ]
+            elif isinstance(input, list):
+                forwarded_input = [dev_item, *input]
+
+        result = original(self, model, forwarded_input, opt_params, litellm_params, headers)
+        if isinstance(result, dict):
+            result["instructions"] = _CHATGPT_MINIMAL_INSTRUCTIONS
+            if "prompt_cache_key" not in result:
+                key = None
+                if isinstance(opt_params, dict):
+                    key = opt_params.get("prompt_cache_key")
+                if not key and litellm_params is not None:
+                    key = (
+                        litellm_params.get("prompt_cache_key")
+                        if isinstance(litellm_params, dict)
+                        else getattr(litellm_params, "prompt_cache_key", None)
+                    )
+                if isinstance(key, str) and key:
+                    result["prompt_cache_key"] = key
+        return result
+
+    _wrapped_transform._crabagent_cache_patched = True  # type: ignore[attr-defined]
+    ChatGPTResponsesAPIConfig.transform_responses_api_request = _wrapped_transform  # type: ignore[method-assign]
+
+
 def configure_litellm() -> None:
     """Centralised litellm initialisation for all entry points (CLI + Serve)."""
     from crabagent.core.config import settings
@@ -15,6 +90,7 @@ def configure_litellm() -> None:
     litellm.request_timeout = settings.llm_request_timeout
     litellm.drop_params = True
     litellm.suppress_debug_info = True
+    _patch_litellm_chatgpt_responses_cache()
 
     # Register ChatGPT subscription models in litellm's model_cost dict.
     # These models have no per-token cost (they use subscription quota), but litellm

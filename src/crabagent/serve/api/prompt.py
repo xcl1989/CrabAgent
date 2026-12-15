@@ -318,7 +318,10 @@ async def _start_prompt_locked(session_id, req, request, user, db, *, automatic=
 
     agent_changed = last_agent != effective_agent
 
-    # If agent changed, persist agent_switch BEFORE the user message
+    # If agent changed, persist agent_switch BEFORE the user message.
+    # Its content is reconciled once context.tool_registry has been filtered so
+    # the persisted history matches the current turn byte-for-byte.
+    saved_switch_msg = None
     if agent_changed and effective_agent != "default":
         from crabagent.core.agent.agents import build_agent_switch_msg, capability_hint_lines, get_agent
 
@@ -330,7 +333,7 @@ async def _start_prompt_locked(session_id, req, request, user, db, *, automatic=
                 extra_lines=capability_hint_lines(registry._tools.keys(), locale),
             )
             switch_seq = user_msg_seq
-            await save_message(
+            saved_switch_msg = await save_message(
                 db,
                 conversation_id=conv.id,
                 sequence=switch_seq,
@@ -352,7 +355,7 @@ async def _start_prompt_locked(session_id, req, request, user, db, *, automatic=
                 extra_lines=capability_hint_lines(registry._tools.keys(), locale),
             )
             switch_seq = user_msg_seq
-            await save_message(
+            saved_switch_msg = await save_message(
                 db,
                 conversation_id=conv.id,
                 sequence=switch_seq,
@@ -528,6 +531,9 @@ Use ordinary Markdown when a visualization is not helpful.
 """
         + MERMAID_GENERATION_INSTRUCTIONS
         + """
+
+When the user asks to generate or modify an image based on an attached image, use the image_edit tool.
+It uses the most recently attached image automatically; do not use image_generate for reference-image requests.
 """
     )
     if req.file_context:
@@ -540,11 +546,6 @@ Use ordinary Markdown when a visualization is not helpful.
     if req.images or local_images:
         attached_images = [block.get("file_path", "") for block in content_blocks if block.get("type") == "image_url"]
         context.metadata["attached_image_paths"] = [path for path in attached_images if path]
-        context.system_prompt += (
-            "\n\nWhen the user asks to generate or modify an image based on an attached image, "
-            "use the image_edit tool. It uses the most recently attached image automatically; "
-            "do not use image_generate for reference-image requests."
-        )
 
         from crabagent.core.agent.token_limits import is_vision_model
 
@@ -671,18 +672,20 @@ Use ordinary Markdown when a visualization is not helpful.
 
         # Capability hints must reflect the FILTERED registry (after deny rules).
         _cap_lines = capability_hint_lines(context.tool_registry._tools.keys(), locale)
+        final_switch_msg = None
         if effective_agent == "default":
             default_profile = await get_agent("__default__")
             if default_profile:
-                context.messages.append(
-                    build_agent_switch_msg(default_profile, locale=locale, extra_lines=_cap_lines)
-                )
+                final_switch_msg = build_agent_switch_msg(default_profile, locale=locale, extra_lines=_cap_lines)
         else:
             agent_def = await get_agent(effective_agent)
             if agent_def:
-                context.messages.append(
-                    build_agent_switch_msg(agent_def, locale=locale, extra_lines=_cap_lines)
-                )
+                final_switch_msg = build_agent_switch_msg(agent_def, locale=locale, extra_lines=_cap_lines)
+        if final_switch_msg is not None:
+            context.messages.append(final_switch_msg)
+            if saved_switch_msg is not None and saved_switch_msg.content != final_switch_msg["content"]:
+                saved_switch_msg.content = final_switch_msg["content"]
+                await db.commit()
 
     persistence = PersistenceListener(conversation_id=conv.id, branch_id=active_branch)
     persistence.sequence = user_msg_seq

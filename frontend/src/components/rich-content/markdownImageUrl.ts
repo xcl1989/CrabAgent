@@ -1,7 +1,7 @@
 import { defaultUrlTransform } from "react-markdown";
 import { getImageUrl } from "../../api/files";
 
-export function markdownImageUrl(raw: string): string {
+export function markdownImageUrl(raw: string, workspace?: string): string {
   // Never attach our token to remote URLs or arbitrary URI schemes.
   if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(raw)) return defaultUrlTransform(raw);
   if (!raw || raw.startsWith("#") || raw.startsWith("/api/")) return defaultUrlTransform(raw);
@@ -18,5 +18,5 @@ export function markdownImageUrl(raw: string): string {
     } else parts.push(part);
   }
   if (!parts.length) return "";
-  return getImageUrl((absolute ? "/" : "") + parts.join("/"), absolute);
+  return getImageUrl((absolute ? "/" : "") + parts.join("/"), absolute, workspace);
 }

@@ -909,3 +909,47 @@ async def test_run_agent_keeps_read_only_batch_parallel(monkeypatch):
     await loop.run_agent(context, "read two files")
 
     assert max_active == 2
+
+
+@pytest.mark.asyncio
+async def test_run_agent_passes_stable_session_affinity_for_chatgpt(monkeypatch):
+    """Multi-iteration ChatGPT runs must keep a stable session_id header and
+    prompt_cache_key across iterations (and fall back to run_id when sessionless)."""
+    registry = ToolRegistry()
+
+    @registry.register(name="ping", description="ping", parameters={})
+    async def ping_tool():
+        return "pong"
+
+    for session_id in ("conv-chatgpt-99", None):
+        context = AgentContext(workspace=Path.cwd(), tool_registry=registry, model="gpt-5.4", max_iterations=3)
+        if session_id:
+            context.metadata["session_id"] = session_id
+
+        seen_kwargs: list[dict] = []
+
+        async def fake_acompletion(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            if len(seen_kwargs) == 1:
+                return _stream([
+                    _chunk(delta=_delta(tool_calls=[_tool_call("call_1", "ping", "{}", 0)])),
+                    _chunk(delta=_delta(), finish_reason="tool_calls", usage=_usage()),
+                ])
+            return _stream([_chunk(delta=_delta(content="all set"), finish_reason="stop", usage=_usage())])
+
+        provider = SimpleNamespace(name="gptplus", provider_type="chatgpt", api_key="", base_url="", enabled=True)
+        monkeypatch.setattr(loop, "_resolve_provider", _async_return(provider))
+        monkeypatch.setattr(loop, "_subscription_login_error", lambda _p: None)
+        monkeypatch.setattr(loop.litellm, "acompletion", fake_acompletion)
+        monkeypatch.setattr("crabagent.core.proxy.resolve_llm_proxy", _async_return(""))
+
+        await loop.run_agent(context, "run ping")
+
+        assert len(seen_kwargs) == 2
+        from crabagent.core.provider_store import _chatgpt_session_id
+
+        expected_key = _chatgpt_session_id(session_id or context.metadata["_run_id"])
+        for call_kwargs in seen_kwargs:
+            assert call_kwargs["extra_headers"] == {"session_id": expected_key}
+            assert call_kwargs["metadata"] == {"session_id": expected_key}
+            assert call_kwargs["prompt_cache_key"] == expected_key

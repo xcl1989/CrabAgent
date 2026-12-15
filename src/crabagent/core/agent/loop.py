@@ -23,7 +23,7 @@ from crabagent.core.agent.tools.registry import WRITER_TOOL_NAMES
 from crabagent.core.config import settings
 from crabagent.core.event import AgentEvent, EventType
 from crabagent.core.observability.spans import end_span, start_span
-from crabagent.core.provider_store import ProviderInfo, get_default_provider, get_provider
+from crabagent.core.provider_store import ProviderInfo, build_litellm_params, get_default_provider, get_provider
 
 logger = logging.getLogger(__name__)
 
@@ -97,28 +97,7 @@ async def _resolve_provider(provider_name: str | None = None) -> ProviderInfo:
 
 
 def _litellm_params(provider: ProviderInfo, proxy: str = "", session_id: str | None = None) -> dict:
-    # ChatGPT subscription provider uses litellm's built-in OAuth flow.
-    # No api_key / api_base needed — litellm's ChatGPTConfig handles everything.
-    # BUT proxy must still be forwarded: chatgpt.com is unreachable from some
-    # networks without it, and a blocked connect would silently yield an empty
-    # stream (0 tokens, empty assistant message).
-    # Gemini subscription never reaches litellm at all (see
-    # core/gemini_subscription); it reads the proxy itself, so return {}.
-    if provider.provider_type == "chatgpt":
-        return {"proxy": proxy} if proxy else {}
-    if provider.provider_type == "gemini-subscription":
-        return {}
-    params: dict = {"api_key": provider.api_key}
-    if provider.base_url:
-        params["api_base"] = provider.base_url
-        params["custom_llm_provider"] = "openai"
-    if provider.provider_type == "opencode-go":
-        from crabagent.core.provider_store import opencode_extra_headers
-
-        params["extra_headers"] = opencode_extra_headers(session_id)
-    if proxy:
-        params["proxy"] = proxy
-    return params
+    return build_litellm_params(provider, proxy, session_id=session_id)
 
 
 def _subscription_login_error(provider: ProviderInfo) -> str | None:
@@ -483,10 +462,11 @@ async def _run_agent(
     from crabagent.core.proxy import resolve_llm_proxy
 
     proxy = await resolve_llm_proxy(provider)
-    # OpenCode Go requires a stable x-opencode-session per conversation
-    # (requests without it are rejected since 2026-09). Reuse the chat
-    # session ID so all turns of one conversation share the same value.
-    llm = _litellm_params(provider, proxy, session_id=context.metadata.get("session_id") or None)
+    # Reuse the conversation session ID (falling back to run_id for sessionless
+    # runs) so OpenCode Go and ChatGPT Codex prompt-cache routing stay sticky
+    # across iterations and turns.
+    cache_session_id = context.metadata.get("session_id") or run_id
+    llm = _litellm_params(provider, proxy, session_id=cache_session_id)
     # CLI/API overrides win; otherwise use the Settings page pair before env defaults.
     model = context.model or saved_model or settings.default_model
     if "/" not in model:
@@ -591,7 +571,7 @@ async def _run_agent(
             )
             completion_params = {
                 "model": model,
-                **llm,
+                **{k: (dict(v) if isinstance(v, dict) else v) for k, v in llm.items()},
                 "tools": tools,
                 **({} if provider.provider_type == "chatgpt" else {"max_tokens": settings.max_tokens}),
                 "stream": True,

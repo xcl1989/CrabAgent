@@ -338,6 +338,7 @@ class WriteFileRequest(BaseModel):
 async def get_image(
     path: str = Query(..., description="Relative path from workspace, or absolute path when absolute=true"),
     absolute: bool = Query(False, description="Treat path as absolute filesystem path"),
+    workspace: str | None = Query(None, description="Absolute workspace path for resolving relative image paths"),
     token: str = Query(..., description="JWT token for img src auth"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -358,8 +359,8 @@ async def get_image(
     if absolute:
         target = Path(path).resolve()
     else:
-        workspace = settings.workspace.resolve()
-        t = _resolve_path(workspace, path.lstrip("/"))
+        base_workspace = Path(workspace).expanduser().resolve() if workspace else settings.workspace.resolve()
+        t = _resolve_path(base_workspace, path.lstrip("/"))
         if not t:
             raise HTTPException(status_code=400, detail="Path outside workspace")
         target = t

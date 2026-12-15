@@ -8,6 +8,21 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.20.9] — 修复 ChatGPT 订阅缓存命中率（0% → 97%–99%）与跨工作区回复图片加载（2026-12-15）
+
+### 修复
+
+- **ChatGPT 订阅（Codex Responses API）Prompt 缓存命中率修复。**
+  - 在 `core/provider_store.py`、`core/agent/loop.py` 与手动压缩接口 `serve/api/session.py` 中，将会话 `session_id`（无会话运行时回落至 `run_id`）通过 `uuid5` 确定性映射为标准连字符 RFC-4122 UUID，并稳定透传 `metadata.session_id`、`extra_headers.session_id` 与 `prompt_cache_key`，解决每次调用生成随机 UUID 及非 UUID 会话 ID 被 Codex 后端忽略导致缓存路由失效的问题。
+  - 在 `core/__init__.py` 中为 LiteLLM 的 `ChatGPTResponsesAPIConfig.transform_responses_api_request` 增加缓存适配补丁：保留 `prompt_cache_key`，并将 CrabAgent 系统提示词从 Codex 后端永不缓存的顶层 `instructions` 移入 `input[0]`（`role="developer"`）同时精简 `instructions`，实测 `gpt-6.3-astra` 缓存命中率从 0% 提升至 97%–99%。
+- **消除多轮对话前缀漂移。**
+  - 在 `serve/services/message.py` 的 `message_to_dict()` 中新增 `_is_content_blocks()` 校验，仅对合法多模态块列表做反序列化，避免工具返回的普通 JSON 数组字符串（如 `[{"id": 1}]`、`["a", "b"]`、`[]`）在次轮从数据库重载时被误改写或清空。
+  - 在 `serve/api/prompt.py` 中将 `image_edit` 提示固定进静态 `system_prompt`（不再随单轮是否带图增删），并在工具列表过滤后同步修正已落库的 `agent_switch` 消息内容，保证首轮与次轮历史前缀逐字节一致。
+- **修复大模型回复中跨工作区相对路径图片无法显示。**
+  - 为 `GET /api/files/image`（`serve/api/files.py`）新增可选 `workspace` 查询参数（保留 `_resolve_path()` 防越界校验），并在前端将当前会话工作区沿 `ChatPage` → `ChatPanel` → `MessageItem` → `RichMarkdown` → `markdownImageUrl` → `getImageUrl` 透传，使非启动目录下的相对路径 Markdown 图片（如 `![优化前](shots/p22/before.png)`）能够正常加载。
+
+---
+
 ## [0.20.8] — 前后端体验与流式稳定性全面优化、移动端工作区白名单及 iOS 桌面会话升级（2026-12-14）
 
 ### 新增
