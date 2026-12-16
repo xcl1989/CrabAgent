@@ -44,6 +44,15 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
   const [activeBranch, setActiveBranch] = useState<string | undefined>();
   const [enterBrowser, setEnterBrowser] = useState(() => (pageFromHash() === "browser" ? 1 : 0));
   const [ftsStatus, setFtsStatus] = useState<FtsRebuild | null>(null);
+  const [takeoverNotice, setTakeoverNotice] = useState<{ reason: string; ts: number } | null>(null);
+  const [resumingTakeover, setResumingTakeover] = useState(false);
+  const [computerControl, setComputerControl] = useState<{
+    active: boolean;
+    surface: "macos" | "browser";
+    action: string;
+    label: string;
+  } | null>(null);
+  const [stoppingControl, setStoppingControl] = useState(false);
 
   // Lightweight health poll — only for FTS progress, never blocks the UI.
   // Stops polling once startup grace window has elapsed and FTS is idle so we
@@ -130,6 +139,29 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
     });
   }, []);
   useEffect(() => {
+    return window.electronAPI?.onMacosUserTakeover?.((data) => {
+      setComputerControl(null);
+      setTakeoverNotice(data);
+      const reasonText =
+        data.reason === "double_esc"
+          ? "双击 Esc"
+          : data.reason === "mouse_click"
+            ? "鼠标点击"
+            : "移动鼠标";
+      toast.info(`已由用户接管（${reasonText}），桌面与浏览器自动化已暂停`);
+    });
+  }, []);
+  useEffect(() => {
+    return window.electronAPI?.onComputerControlState?.((state) => {
+      if (state.active) {
+        setTakeoverNotice(null);
+        setComputerControl(state);
+      } else {
+        setComputerControl(null);
+      }
+    });
+  }, []);
+  useEffect(() => {
     const handleHashChange = () => {
       const targetPage = pageFromHash();
       if (!targetPage) return;
@@ -204,6 +236,92 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
     <WorkStatusProvider>
     <div className="flex flex-col h-dvh overflow-hidden">
       <NavBar currentPage={browserTabActive ? "browser" : page} onNavigate={handleNavigate} onLogout={onLogout} sessionId={activeSessionId} />
+      {computerControl?.active && !takeoverNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 px-4 py-1.5 text-xs bg-orange-500/12 border-b border-orange-500/25 text-orange-950 dark:text-orange-100 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="relative flex h-2 w-2 shrink-0">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75" />
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-orange-500" />
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-orange-500/20 font-semibold shrink-0">
+              {computerControl.surface === "macos" ? "CrabClaw · macOS 控制中" : "CrabClaw · 协作浏览器控制中"}
+            </span>
+            <span className="font-medium truncate">{computerControl.label}</span>
+            <span className="text-orange-800/75 dark:text-orange-200/75 hidden sm:inline shrink-0">
+              · 移动鼠标或双击 Esc 可立即接管
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={stoppingControl}
+            onClick={async () => {
+              setStoppingControl(true);
+              try {
+                await window.electronAPI?.collaborationBrowserAction?.("computer-stop");
+                setComputerControl(null);
+                toast.info("已停止 CrabClaw 电脑控制");
+              } catch {
+                toast.error("停止失败，请重试");
+              } finally {
+                setStoppingControl(false);
+              }
+            }}
+            className="px-2.5 py-1 rounded-md bg-orange-600 hover:bg-orange-700 text-white font-medium disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
+          >
+            {stoppingControl ? "停止中..." : "立即停止"}
+          </button>
+        </div>
+      )}
+      {takeoverNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 px-4 py-2 text-xs bg-amber-500/15 border-b border-amber-500/30 text-amber-950 dark:text-amber-100 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="inline-block h-2 w-2 rounded-full bg-amber-500 shrink-0" />
+            <span className="truncate">
+              已由你接管控制（
+              {takeoverNotice.reason === "double_esc"
+                ? "双击 Esc"
+                : takeoverNotice.reason === "mouse_click"
+                  ? "点击鼠标"
+                  : "移动鼠标"}
+              ）— macOS 与协作浏览器自动化已暂停，操作完成后可随时恢复。
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={resumingTakeover}
+              onClick={async () => {
+                setResumingTakeover(true);
+                try {
+                  await window.electronAPI?.collaborationBrowserAction?.("computer-resume");
+                  setTakeoverNotice(null);
+                  toast.success("已恢复自动化控制");
+                } catch {
+                  toast.error("恢复失败，请重试");
+                } finally {
+                  setResumingTakeover(false);
+                }
+              }}
+              className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-medium disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {resumingTakeover ? "恢复中..." : "恢复自动化"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTakeoverNotice(null)}
+              className="px-2 py-1 rounded-md hover:bg-amber-500/20 transition-colors cursor-pointer"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
       {page === "chat" && activeSessionId && <BackgroundTasks key={`${activeSessionId}:${activeBranch}`} sessionId={activeSessionId} activeBranch={activeBranch} />}
       <div className="flex-1 relative overflow-hidden">
         <div className={cn("absolute inset-0", page !== "chat" && "hidden")}>

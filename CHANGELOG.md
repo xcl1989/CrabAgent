@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.21.0] — CrabClaw Computer Use: voice-driven macOS control, fused SoM observation, local OCR visual targeting & chat reload reconciliation (2026-12-16)
+
+### Added
+
+- **macOS Push-to-Talk Voice Computer Use & mid-task interruption.**
+  - Added on-device Push-to-Talk speech recognition (`VoiceClip` on macOS 26 `SpeechAnalyzer` / `DictationTranscriber`, dedicated helper process), Electron voice bridge (`voice-bridge.js`), sandboxed always-on-top `voice-hud` panel (`voice-hud.js` / `voice-hud.html`), and composer `VoiceButton` (`frontend/src/components/VoiceButton.tsx`, `voiceRun.ts`, `voiceFeedback.ts`).
+  - Added `VoiceControl` dispatch barrier (`core/agent/voice_control.py`) and `POST /sessions/{id}/voice-control` (`hold`, `cancel`, `speech`, `pause`, `resume`, `stop`), wired across `loop.py`, `registry.py`, `computer.py`, `macos_computer.py`, and synchronous sub-agent delegation (`agents.py`) so spoken stop/pause/corrections immediately halt or invalidate in-flight desktop plans.
+- **Persistent macOS Helper daemon, fused SoM visual observation, `macos_act` macros, screen annotations & instant user takeover.**
+  - Upgraded `src/crabagent/electron/helper/macos-helper.swift` into a persistent `--daemon` with `macos_observe(with_screenshot=True, som=True)` (single-roundtrip ScreenCaptureKit capture + AX tree + Set-of-Mark numbered badges), `macos_act` (1..6 step macros defaulting to `coord_space="window"` and `observe_after=true` with two-frame settle detection reporting `settledMs` / `settled=false`), and `macos_annotate` (transparent click-through boxes, highlights, circles, and frosted summary cards snapped via Vision OCR).
+  - Added `TakeoverMonitor` / `TakeoverState` (physical mouse movement, click, or double-Esc instantly pauses desktop and browser automation) together with live top-bar control and takeover banners in `frontend/src/App.tsx` and status indicators in `DesktopPet.tsx`.
+- **Opt-in semantic visual targeting (`click_target`) with AX + local Vision OCR coordinate commit.**
+  - Added `core/agent/tools/macos_target.py` and in-daemon `NavStore` / `NavFrame` / `NavIndex` / `NavQuery` (`CRAB_MACOS_TARGET_NAVIGATION=1`, `CRAB_MACOS_TARGET_PREVIEW=1`, `CRAB_MACOS_TARGET_PREFETCH=1`, all off by default).
+  - Resolves `page_number` and `text` targets via AX first and falls back to bounded same-frame local Vision OCR (auto 3x zoom on 1x pagination crops, structural pager validation, `framesMatch` + `patchMatches` pre-click verification, settled post-action screenshot return, and HUD pointer pass-through on `macos_nav_commit`).
+  - Generalized `navCommit` across all allowlisted macOS apps and interactive AX roles while enforcing a bilingual high-risk action blocklist (`isSafeNavQuery`) for destructive, financial, submission, and confirmation labels.
+  - Added unit and replay suites (`tests/test_macos_target.py`, `tests/test_voice_target.py`, `tests/test_voice_interrupt.py`, `src/crabagent/electron/test/voice-bridge.test.js`, `src/crabagent/electron/test/visual-targeting/`).
+
+### Improved
+
+- **Collaboration browser `computer_act` ergonomics & session budget.**
+  - Expanded `computer_act` up to 4 chained steps (including `type_text → keypress` and `click → wait`), added `observe_after=true` for inline post-action screenshot + DOM refresh, expanded supported keys (`Backspace`, `Space`, `PageUp`, `PageDown`, `Home`, `End`), and raised per-session observation budget from 20 to 60 (`core/computer/session.py`).
+- **Multimodal context budget & coordinate freshness.**
+  - Capped historical tool screenshots sent to the model to the 3 most recent turns (`_MAX_RECENT_TOOL_IMAGES = 3` in `core/agent/loop.py`) and added SHA-256 visual checkpoint refresh (`_refresh_coordinates` in `macos_computer.py`) so expired observations up to 90s can be safely validated against an unchanged window frame.
+
+### Fixed
+
+- **Post-run chat reload stability & deduplication.**
+  - Added `reconcileMessagesAfterReload()` and `isPendingLiveInteraction()` (`frontend/src/lib/messageTransforms.ts`, `frontend/src/hooks/useChatState.ts`) so DB reloads after `agent_end` treat persisted rows as the ordered source of truth, never re-append rolled-off >1000-row messages or already-resolved cards, and preserve unchanged message object references and lazy-loaded images.
+- **Browser AX tree stability and table-cell deduplication.**
+  - Scoped `NavIndex.fingerprint` to the `AXWebArea` subtree to ignore Chrome window-furniture jitter, and deduplicated non-pressable container nodes (`<td>`) wrapping identically named pressable controls (`<a>`).
+
+---
+
 ## [0.20.9] — ChatGPT subscription prompt caching fix (0% → 97%–99%) & cross-workspace Markdown images (2026-12-15)
 
 ### Fixed

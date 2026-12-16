@@ -45,6 +45,7 @@ let collaborationStopped = false;
 let collaborationStopEpoch = 0;
 let collaborationGameHold = null;
 let collaborationGameDispatching = false;
+let collaborationAiDispatching = false;
 let collaborationActionQueue = Promise.resolve();
 const collaborationPending = new Map();
 const collaborationActionIds = new Map();
@@ -113,6 +114,68 @@ async function revokeLocalPreviews() {
 }
 async function checkedBrowserUrl(rawUrl) {
   return allowedNetworkUrl(normalizeBrowserUrl(rawUrl), { localPreviewPolicy });
+}
+
+let computerControlIdleTimer = null;
+
+function describeComputerCommand(command, payload) {
+  const isMac = command.startsWith('macos_');
+  const surface = isMac ? 'macos' : 'browser';
+  const labels = {
+    macos_activate: '正在切换应用窗口',
+    macos_windows: '正在查看桌面窗口',
+    macos_observe: '正在读取窗口控件',
+    macos_observe_visual: '正在观察窗口画面',
+    macos_capture: '正在截取窗口画面',
+    macos_press_element: '正在点击原生控件',
+    macos_click: '正在点击窗口',
+    macos_double_click: '正在双击窗口',
+    macos_right_click: '正在右键点击',
+    macos_move: '正在移动光标',
+    macos_drag: '正在拖拽元素',
+    macos_type: '正在输入文本',
+    macos_key: payload?.key ? `正在按键 ${payload.key}` : '正在按键',
+    macos_scroll: '正在滚动窗口',
+    macos_act: Array.isArray(payload?.steps) ? `正在执行连续操作（${payload.steps.length} 步）` : '正在执行连续操作',
+    macos_hold_game_keys: '正在按住游戏按键',
+    macos_game_plan: '正在执行游戏操作序列',
+    macos_overlay_annotate: '正在屏幕标注指引',
+    navigate: '正在打开网页',
+    observe: '正在读取页面结构',
+    computer_observe: '正在观察页面画面',
+    screenshot: '正在截取页面画面',
+    click: '正在点击页面元素',
+    commit_click: '正在执行已确认点击',
+    point: '正在点击页面位置',
+    commit_point: '正在执行已确认操作',
+    type: '正在输入网页内容',
+    select: '正在选择下拉项',
+    scroll: '正在滚动页面',
+    press_key: payload?.key ? `正在按键 ${payload.key}` : '正在按键',
+    wait_for: '正在等待页面加载',
+    hold_game_keys: '正在按住游戏按键',
+    game_plan: '正在执行游戏操作序列',
+  };
+  return { surface, label: labels[command] || command };
+}
+
+function sendComputerControlState(state) {
+  if (computerControlIdleTimer) {
+    clearTimeout(computerControlIdleTimer);
+    computerControlIdleTimer = null;
+  }
+  if (!win || win.isDestroyed()) return;
+  win.webContents.send('computer-control-state', state);
+  if (state.active) {
+    // Keep the status bar smoothly lit across consecutive LLM turns, then auto-clear if idle.
+    computerControlIdleTimer = setTimeout(() => {
+      computerControlIdleTimer = null;
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('computer-control-state', { active: false, surface: state.surface, action: '', label: '' });
+      }
+    }, 8000);
+    computerControlIdleTimer.unref();
+  }
 }
 
 function sendCollaborationBrowserState() {
@@ -200,7 +263,9 @@ function ensureCollaborationView() {
   collaborationView.webContents.on('blur', () => collaborationGameHold?.abort());
   collaborationView.webContents.on('render-process-gone', () => invalidateCollaborationObservation('render-process-gone'));
   collaborationView.webContents.on('before-input-event', () => {
-    if (!collaborationGameDispatching) invalidateCollaborationObservation('before-input-event');
+    if (!collaborationGameDispatching && !collaborationAiDispatching) {
+      invalidateCollaborationObservation('before-input-event');
+    }
   });
   collaborationView.webContents.on('will-navigate', (event, url) => {
     try {
@@ -404,31 +469,149 @@ function collaborationBridgeJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
+const COLLAB_MAX_ELEMENTS = 160;
+const HIGH_RISK_ACTION_RE = /pay|payment|purchase|order|delete|remove|send|transfer|checkout|publish|account|security|destroy|revoke|unsubscribe|付款|支付|下单|删除|发送|转账|发布|账号|安全|注销/i;
+const BENIGN_SEARCH_RE = /^(search|find|filter|go|query|lookup|搜索|查询|查找|筛选|检索)$/i;
+
 function collaborationSnapshotScript(pageVersion) {
   return `(() => {
-    const nodes = document.querySelectorAll('a, button, input, select, textarea, [contenteditable], [role="button"], [role="link"]');
+    const MAX_ELEMENTS = ${COLLAB_MAX_ELEMENTS};
+    const isSensitive = ${isSensitiveInput.toString()};
+    const highRiskRe = ${HIGH_RISK_ACTION_RE.toString()};
+    const interactiveSel = 'a, button, input, select, textarea, summary, [contenteditable], [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="textbox"], [role="combobox"], [role="searchbox"], [tabindex]:not([tabindex="-1"])';
+    const seen = new Set();
+    const candidates = [];
+    const vw = innerWidth;
+    const vh = innerHeight;
+
+    function collectRoot(root, offsetX, offsetY, depth) {
+      if (!root || depth > 4 || candidates.length >= 600) return;
+      const win = root.defaultView || root.ownerDocument?.defaultView || window;
+      const all = root.querySelectorAll('*');
+      for (const el of all) {
+        if (candidates.length >= 600) break;
+        if (el.tagName === 'IFRAME') {
+          try {
+            const childDoc = el.contentDocument;
+            if (childDoc && childDoc.body) {
+              const r = el.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                collectRoot(childDoc, offsetX + r.left, offsetY + r.top, depth + 1);
+              }
+            }
+          } catch (_) { /* Cross-origin iframe: isolated by SOP */ }
+          continue;
+        }
+        if (el.shadowRoot) {
+          collectRoot(el.shadowRoot, offsetX, offsetY, depth + 1);
+        }
+        if (seen.has(el)) continue;
+        let match = false;
+        try { match = el.matches(interactiveSel); } catch (_) {}
+        if (!match) {
+          const hasClickAttr = el.hasAttribute('onclick');
+          if (hasClickAttr) {
+            match = true;
+          } else if (el.tagName === 'DIV' || el.tagName === 'SPAN' || el.tagName === 'LI' || el.tagName === 'LABEL') {
+            const st = win.getComputedStyle(el);
+            if (st.cursor === 'pointer' && !el.querySelector(interactiveSel)) {
+              const txt = String(el.innerText || el.getAttribute('aria-label') || '').trim();
+              if (txt.length > 0 && txt.length <= 120) match = true;
+            }
+          }
+        }
+        if (!match) continue;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+        const rect = el.getBoundingClientRect();
+        if (!rect.width || !rect.height) continue;
+        const style = win.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+        seen.add(el);
+        const x = rect.x + offsetX;
+        const y = rect.y + offsetY;
+        const inViewport = (x + rect.width > 0 && x < vw && y + rect.height > 0 && y < vh);
+        candidates.push({ el, x, y, width: rect.width, height: rect.height, inViewport, offsetX, offsetY, inMainDoc: depth === 0 });
+      }
+    }
+
+    collectRoot(document, 0, 0, 0);
+
+    // Viewport-first prioritization: visible controls in the current viewport come first
+    // in natural top-to-bottom, left-to-right order so header/footer links never starve
+    // the active page content.
+    const inView = candidates.filter((c) => c.inViewport);
+    const outView = candidates.filter((c) => !c.inViewport);
+    const byReadingOrder = (a, b) => (Math.abs(a.y - b.y) > 8 ? a.y - b.y : a.x - b.x);
+    inView.sort(byReadingOrder);
+    outView.sort(byReadingOrder);
+    const ordered = inView.concat(outView).slice(0, MAX_ELEMENTS);
+
+    const elemMap = new Map();
     const elements = [];
     let index = 1;
-    for (const el of nodes) {
-      if (elements.length >= 80) break;
-      const rect = el.getBoundingClientRect();
-      const style = getComputedStyle(el);
-      if (!rect.width || !rect.height || style.display === 'none' || style.visibility === 'hidden' || el.disabled) continue;
+    for (const item of ordered) {
+      const el = item.el;
       const type = (el.type || '').toLowerCase();
-      const rawLabel = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.name || '').slice(0, 100);
-      const sensitive = ${isSensitiveInput.toString()}(type, [rawLabel, el.name, el.id, el.autocomplete, el.getAttribute('aria-label')].join(' '));
+      const rawLabel = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.title || el.name || '').trim().slice(0, 100);
+      const sensitive = isSensitive(type, [rawLabel, el.name, el.id, el.autocomplete, el.getAttribute('aria-label')].join(' '));
       const label = sensitive ? '[sensitive field]' : rawLabel;
-      const risk = /pay|payment|purchase|order|delete|remove|send|submit|transfer|checkout|付款|支付|下单|删除|发送|提交|转账/i.test(label);
-      const selector = sensitive ? '' : el.id ? '#' + CSS.escape(el.id) : '[data-crab-collab="' + index + '"]';
-      el.setAttribute('data-crab-collab', String(index));
-      elements.push({ index, bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }, tag: el.tagName.toLowerCase(), type, text: label, selector, sensitive, risk, fingerprint: [el.tagName, type, el.id, el.name, rawLabel].join('|').slice(0, 240) });
+      const risk = highRiskRe.test(label);
+      const selector = sensitive ? '' : (item.inMainDoc && el.id) ? '#' + CSS.escape(el.id) : '[data-crab-collab="' + index + '"]';
+      try { el.setAttribute('data-crab-collab', String(index)); } catch (_) {}
+      elemMap.set(index, { el, offsetX: item.offsetX, offsetY: item.offsetY });
+      elements.push({
+        index,
+        bounds: { x: Math.round(item.x), y: Math.round(item.y), width: Math.round(item.width), height: Math.round(item.height) },
+        in_viewport: item.inViewport,
+        tag: el.tagName.toLowerCase(),
+        type,
+        role: el.getAttribute('role') || '',
+        text: label,
+        selector,
+        sensitive,
+        risk,
+        fingerprint: [el.tagName, type, el.id, el.name, rawLabel].join('|').slice(0, 240),
+      });
       index += 1;
     }
+    window.__crabCollabElements = elemMap;
+
     const clone = document.body?.cloneNode(true);
     clone?.querySelectorAll('input, textarea, select, [contenteditable], [data-sensitive], [aria-live], script, style')
       .forEach((node) => node.replaceWith(document.createTextNode('[redacted]')));
     const bodyText = String(clone?.textContent || '').replace(/\s+/g, ' ').slice(0, 5000);
-    return { page_version: ${pageVersion}, url: location.href, title: document.title, text: bodyText, viewport: { width: innerWidth, height: innerHeight, scrollY }, elements };
+    return { page_version: ${pageVersion}, url: location.href, title: document.title, text: bodyText, viewport: { width: vw, height: vh, scrollY }, elements };
+  })()`;
+}
+
+function collaborationSomOverlayScript(elements) {
+  const badges = (elements || [])
+    .filter((e) => e.in_viewport !== false && !e.sensitive && e.bounds && e.bounds.width >= 4 && e.bounds.height >= 4)
+    .slice(0, 90)
+    .map((e) => ({ i: e.index, x: e.bounds.x, y: e.bounds.y, w: e.bounds.width, h: e.bounds.height }));
+  return `(() => {
+    document.getElementById('__crab_som_overlay')?.remove();
+    const badges = ${JSON.stringify(badges)};
+    if (!badges.length) return;
+    const host = document.createElement('div');
+    host.id = '__crab_som_overlay';
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+    const placed = [];
+    for (const b of badges) {
+      const bx = Math.max(0, Math.min(innerWidth - 22, b.x));
+      const by = Math.max(0, Math.min(innerHeight - 16, b.y));
+      // Skip badge if another badge is already within 14px to avoid visual clutter.
+      if (placed.some((p) => Math.abs(p.x - bx) < 16 && Math.abs(p.y - by) < 14)) continue;
+      placed.push({ x: bx, y: by });
+      const box = document.createElement('div');
+      box.style.cssText = 'position:fixed;left:' + b.x + 'px;top:' + b.y + 'px;width:' + b.w + 'px;height:' + b.h + 'px;border:1px solid rgba(255,90,31,0.55);box-sizing:border-box;border-radius:2px;';
+      const tag = document.createElement('div');
+      tag.textContent = String(b.i);
+      tag.style.cssText = 'position:fixed;left:' + bx + 'px;top:' + by + 'px;background:#ff5a1f;color:#fff;font:700 10px/12px -apple-system,monospace;padding:1px 3px;border-radius:2px;box-shadow:0 1px 2px rgba(0,0,0,0.35);';
+      host.appendChild(box);
+      host.appendChild(tag);
+    }
+    document.documentElement.appendChild(host);
   })()`;
 }
 
@@ -485,6 +668,11 @@ async function handleCollaborationBridge(command, payload) {
   if (command === 'release') {
     collaborationTaskId = null;
     invalidateCollaborationObservation('task-release');
+    sendComputerControlState({ active: false, surface: 'browser', action: '', label: '' });
+    if (macosHelperDaemon) {
+      void runMacosHelper({ command: 'overlay_clear' }).catch(() => {});
+      void runMacosHelper({ command: 'takeover_disarm' }).catch(() => {});
+    }
     return { released: true };
   }
   if (command === 'stop') {
@@ -493,12 +681,20 @@ async function handleCollaborationBridge(command, payload) {
     await revokeLocalPreviews();
     collaborationTaskId = null;
     invalidateCollaborationObservation();
+    sendComputerControlState({ active: false, surface: 'browser', action: '', label: '' });
+    if (macosHelperDaemon) {
+      void runMacosHelper({ command: 'overlay_clear' }).catch(() => {});
+      void runMacosHelper({ command: 'takeover_disarm' }).catch(() => {});
+    }
     return { stopped: true };
   }
   if (command === 'resume') {
     collaborationStopped = false;
     collaborationTaskId = null;
     invalidateCollaborationObservation();
+    if (macosHelperDaemon) {
+      void runMacosHelper({ command: 'takeover_reset' }).catch(() => {});
+    }
     return { resumed: true };
   }
   if (collaborationStopped && !['status', 'observe', 'computer_observe', 'screenshot'].includes(command)) {
@@ -566,7 +762,18 @@ async function handleCollaborationBridge(command, payload) {
     const snapshot = await handleCollaborationBridge('observe', {});
     const observation = collaborationObservation;
     const bounds = view.getBounds();
-    const image = await captureCollaborationPage(view);
+    const withSom = payload?.som !== false;
+    let image;
+    try {
+      if (withSom && Array.isArray(snapshot.elements) && snapshot.elements.length > 0) {
+        await contents.executeJavaScript(collaborationSomOverlayScript(snapshot.elements), true).catch(() => {});
+      }
+      image = await captureCollaborationPage(view);
+    } finally {
+      if (withSom) {
+        await contents.executeJavaScript("document.getElementById('__crab_som_overlay')?.remove()", true).catch(() => {});
+      }
+    }
     const dimensions = image.getSize();
     const jpeg = image.toJPEG(75);
     if (image.isEmpty() || dimensions.width <= 0 || dimensions.height <= 0 || jpeg.length === 0) {
@@ -592,44 +799,60 @@ async function handleCollaborationBridge(command, payload) {
     await requireCurrentPageVersion(payload);
     if (command === 'commit_click' && !payload.pending_action_id) throw new Error('APPROVAL_INVALID');
     const index = Number(payload.index);
-    if (!Number.isInteger(index) || index < 1 || index > 80) throw new Error('Invalid element index');
+    if (!Number.isInteger(index) || index < 1 || index > COLLAB_MAX_ELEMENTS) throw new Error('Invalid element index');
     const observation = collaborationObservation;
     const target = await contents.executeJavaScript(`(async () => {
-      const el = document.querySelector('[data-crab-collab="${index}"]');
+      const entry = window.__crabCollabElements?.get(${index});
+      const el = entry?.el?.isConnected ? entry.el : document.querySelector('[data-crab-collab="${index}"]');
       if (!el) throw new Error('Element not found; observe again');
+      const offsetX = entry?.el === el ? (entry.offsetX || 0) : 0;
+      const offsetY = entry?.el === el ? (entry.offsetY || 0) : 0;
       const type = String(el.type || '').toLowerCase();
-      const label = String(el.innerText || el.getAttribute('aria-label') || el.placeholder || '').slice(0, 100);
-      const fingerprint = [el.tagName, type, el.id, el.name, String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.name || '').slice(0, 100)].join('|').slice(0, 240);
+      const rawLabel = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.title || el.name || '').trim().slice(0, 100);
+      const label = rawLabel;
+      const fingerprint = [el.tagName, type, el.id, el.name, rawLabel].join('|').slice(0, 240);
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       // Occluded/minimized windows throttle rAF; never wait on it unbounded.
       await new Promise((resolve) => {
         let done = false;
         const finish = () => { if (!done) { done = true; resolve(); } };
         requestAnimationFrame(() => requestAnimationFrame(finish));
-        setTimeout(finish, 500);
+        setTimeout(finish, 300);
       });
       const rect = el.getBoundingClientRect();
-      const x = Math.round(rect.left + rect.width / 2);
-      const y = Math.round(rect.top + rect.height / 2);
-      if (!rect.width || !rect.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight || document.elementFromPoint(x, y) !== el && !el.contains(document.elementFromPoint(x, y))) {
+      const localX = rect.left + rect.width / 2;
+      const localY = rect.top + rect.height / 2;
+      const x = Math.round(localX + offsetX);
+      const y = Math.round(localY + offsetY);
+      if (!rect.width || !rect.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
         throw new Error('Element is covered or outside the viewport; observe again');
       }
-      const context = String(el.closest('form')?.innerText || '').slice(0, 250);
-      const sensitive = ${isSensitiveInput.toString()}(type, [el.getAttribute('aria-label'), el.name, el.id, el.autocomplete, label, context].join(' '));
-      const href = el.closest('a[href]')?.href;
-      let crossOrigin = false;
-      try { crossOrigin = Boolean(href && new URL(href).origin !== location.origin); } catch { crossOrigin = true; }
+      const rootNode = el.getRootNode();
+      const hitDoc = (rootNode && typeof rootNode.elementFromPoint === 'function') ? rootNode : el.ownerDocument || document;
+      const hit = hitDoc.elementFromPoint(Math.round(localX), Math.round(localY));
+      if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+        throw new Error('Element is covered or outside the viewport; observe again');
+      }
       const form = el.closest('form');
-      const submit = (Boolean(form) && el.matches('button,input') && (el.type || '').toLowerCase() === 'submit')
-        || (el.tagName === 'BUTTON' && !el.hasAttribute('type') && Boolean(form));
-      return { index: ${index}, label, fingerprint, context, sensitive, crossOrigin, submit,
+      const context = String(form?.innerText || '').slice(0, 250);
+      const sensitive = ${isSensitiveInput.toString()}(type, [el.getAttribute('aria-label'), el.name, el.id, el.autocomplete, label, context].join(' '));
+      const isSearchForm = Boolean(form && (
+        form.getAttribute('role') === 'search'
+        || ${BENIGN_SEARCH_RE.toString()}.test(label)
+        || (form.querySelector('input[type="search"], input[name*="search" i], input[name="q"], input[name="wd"]') && !form.querySelector('input[type="password"]'))
+      ));
+      const submit = !isSearchForm && ((Boolean(form) && el.matches('button,input') && (el.type || '').toLowerCase() === 'submit')
+        || (el.tagName === 'BUTTON' && !el.hasAttribute('type') && Boolean(form)));
+      return { index: ${index}, label, fingerprint, context, sensitive, submit,
         x, y, url: location.href, title: document.title };
     })()`, true);
     if (observation !== collaborationObservation || observation.elements.get(index) !== target.fingerprint
         || comparableUrl(target.url) !== comparableUrl(observation.url)) throw new Error('STALE_PAGE: target changed; observe again');
     if (target.sensitive) throw new Error('SENSITIVE_INPUT');
-    const risky = /pay|payment|purchase|order|delete|remove|send|submit|transfer|checkout|publish|account|security|付款|支付|下单|删除|发送|提交|转账|发布|账号|安全/i.test(target.label + ' ' + target.context)
-      || target.crossOrigin || target.submit;
+    // Skydive-style tiered risk: only pause on genuinely high-stakes / irreversible actions
+    // (payments, deletions, sending messages, account/security changes, non-search submits).
+    // Cross-origin links are safe because checkedBrowserUrl & the network proxy already enforce SSRF boundaries.
+    const risky = HIGH_RISK_ACTION_RE.test(target.label + ' ' + target.context) || target.submit;
     const digest = crypto.createHash('sha256').update(JSON.stringify({
       index, fingerprint: target.fingerprint, origin: new URL(target.url).origin,
       observation: observation.id,
@@ -653,9 +876,14 @@ async function handleCollaborationBridge(command, payload) {
     }
     // Recheck after all asynchronous DOM queries, immediately before dispatch.
     if (comparableUrl(contents.getURL()) !== comparableUrl(target.url) || observation !== collaborationObservation || collaborationStopped) throw new Error('STALE_PAGE');
-    contents.sendInputEvent({ type: 'mouseMove', x: target.x, y: target.y });
-    contents.sendInputEvent({ type: 'mouseDown', x: target.x, y: target.y, button: 'left', clickCount: 1 });
-    contents.sendInputEvent({ type: 'mouseUp', x: target.x, y: target.y, button: 'left', clickCount: 1 });
+    collaborationAiDispatching = true;
+    try {
+      contents.sendInputEvent({ type: 'mouseMove', x: target.x, y: target.y });
+      contents.sendInputEvent({ type: 'mouseDown', x: target.x, y: target.y, button: 'left', clickCount: 1 });
+      contents.sendInputEvent({ type: 'mouseUp', x: target.x, y: target.y, button: 'left', clickCount: 1 });
+    } finally {
+      collaborationAiDispatching = false;
+    }
     collaborationObservation = null;
     collaborationPending.clear();
     return { clicked: index, method: 'native_mouse', point: { x: target.x, y: target.y },
@@ -674,18 +902,44 @@ async function handleCollaborationBridge(command, payload) {
     const bounds = view.getBounds();
     if (x < 0 || y < 0 || x >= bounds.width || y >= bounds.height) throw new Error('POINT_OUTSIDE_VIEWPORT');
     const details = await contents.executeJavaScript(`(() => {
-      const el = document.elementFromPoint(${x}, ${y});
+      function deepHit(root, px, py, depth) {
+        if (!root || depth > 5 || typeof root.elementFromPoint !== 'function') return null;
+        let el = root.elementFromPoint(px, py);
+        if (!el) return null;
+        if (el.tagName === 'IFRAME') {
+          try {
+            const doc = el.contentDocument;
+            if (doc) {
+              const r = el.getBoundingClientRect();
+              return deepHit(doc, px - r.left, py - r.top, depth + 1) || el;
+            }
+          } catch (_) {}
+        }
+        if (el.shadowRoot) {
+          const inner = deepHit(el.shadowRoot, px, py, depth + 1);
+          if (inner && inner !== el) return inner;
+        }
+        return el;
+      }
+      const el = deepHit(document, ${x}, ${y}, 0);
       if (!el) throw new Error('Point has no target');
       const tag = el.tagName.toLowerCase();
-      const label = String(el.innerText || el.getAttribute('aria-label') || el.title || '').slice(0, 100);
-      const form = String(el.closest('form')?.innerText || '').slice(0, 250);
+      const label = String(el.innerText || el.getAttribute('aria-label') || el.title || '').trim().slice(0, 100);
+      const formEl = el.closest('form');
+      const form = String(formEl?.innerText || '').slice(0, 250);
       const input = el.closest('input,textarea,select,[contenteditable]');
-      return { tag, label, form, type: input?.type || '', url: location.href,
+      const isSearchForm = Boolean(formEl && (
+        formEl.getAttribute('role') === 'search'
+        || ${BENIGN_SEARCH_RE.toString()}.test(label)
+        || (formEl.querySelector('input[type="search"], input[name*="search" i], input[name="q"], input[name="wd"]') && !formEl.querySelector('input[type="password"]'))
+      ));
+      const submit = !isSearchForm && Boolean(formEl) && ((el.matches('button,input') && (el.type || '').toLowerCase() === 'submit') || (el.tagName === 'BUTTON' && !el.hasAttribute('type')));
+      return { tag, label, form, type: input?.type || '', url: location.href, submit,
         sensitive: ${isSensitiveInput.toString()}(input?.type || '', [label, form, input?.name, input?.id, input?.autocomplete, input?.getAttribute('aria-label')].join(' ')),
         editable: Boolean(input) };
     })()`, true);
     if (observation !== collaborationObservation || comparableUrl(details.url) !== comparableUrl(contents.getURL())) throw new Error('STALE_PAGE');
-    if (details.sensitive || details.editable) throw new Error('SENSITIVE_OR_EDITABLE_POINT');
+    if (details.sensitive) throw new Error('SENSITIVE_INPUT');
     if (kind === 'drag') {
       const x2 = Number(payload.x2), y2 = Number(payload.y2);
       if (!Number.isInteger(x2) || !Number.isInteger(y2) || x2 < 0 || y2 < 0
@@ -695,8 +949,10 @@ async function handleCollaborationBridge(command, payload) {
       kind, x, y, x2: payload.x2, y2: payload.y2, amount: payload.amount,
       observation: observation.id, details,
     })).digest('hex');
-    // Point clicks and drags are never classified low-risk without semantic grounding.
-    const needsConfirmation = ['click', 'double_click', 'drag'].includes(kind);
+    // Skydive-style tiered risk: visual point clicks on non-sensitive, non-high-risk targets
+    // execute directly; only high-stakes targets (payments/deletes/send/submit) pause for confirmation.
+    const targetRisky = HIGH_RISK_ACTION_RE.test(details.label + ' ' + details.form) || details.submit;
+    const needsConfirmation = ['click', 'double_click', 'drag'].includes(kind) && targetRisky;
     if (command === 'point' && needsConfirmation) {
       const pending_action_id = crypto.randomUUID();
       collaborationPending.set(pending_action_id, { digest, observation, expires: Date.now() + CONFIRM_TTL_MS });
@@ -710,46 +966,51 @@ async function handleCollaborationBridge(command, payload) {
           || pending.observation !== observation || pending.digest !== digest) throw new Error('APPROVAL_INVALID');
     }
     if (collaborationStopped || observation !== collaborationObservation || comparableUrl(details.url) !== comparableUrl(contents.getURL())) throw new Error('STOPPED_OR_STALE');
-    if (kind === 'scroll') {
-      const amount = Number(payload.amount);
-      if (!Number.isInteger(amount) || Math.abs(amount) > 2000) throw new Error('Invalid scroll');
-      contents.sendInputEvent({ type: 'mouseWheel', x, y, deltaY: -amount, deltaX: 0 });
-    } else if (kind === 'move') {
-      contents.sendInputEvent({ type: 'mouseMove', x, y });
-    } else {
-      if (kind === 'drag') {
-        const x2 = Number(payload.x2), y2 = Number(payload.y2);
-        if (!Number.isInteger(x2) || !Number.isInteger(y2) || x2 < 0 || y2 < 0
-            || x2 >= bounds.width || y2 >= bounds.height) throw new Error('Invalid drag endpoint');
+    collaborationAiDispatching = true;
+    try {
+      if (kind === 'scroll') {
+        const amount = Number(payload.amount);
+        if (!Number.isInteger(amount) || Math.abs(amount) > 2000) throw new Error('Invalid scroll');
+        contents.sendInputEvent({ type: 'mouseWheel', x, y, deltaY: -amount, deltaX: 0 });
+      } else if (kind === 'move') {
         contents.sendInputEvent({ type: 'mouseMove', x, y });
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        contents.sendInputEvent({ type: 'mouseMove', x: x + Math.sign(x2 - x) || 1, y: y + Math.sign(y2 - y) || 1, button: 'left', buttons: ['left'] });
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        let releaseX = x, releaseY = y;
-        try {
-          for (let i = 2; i <= 10; i++) {
-            if (collaborationStopped || observation !== collaborationObservation) throw new Error('STOPPED_OR_STALE');
-            releaseX = Math.round(x + (x2 - x) * i / 10);
-            releaseY = Math.round(y + (y2 - y) * i / 10);
-            contents.sendInputEvent({ type: 'mouseMove', x: releaseX, y: releaseY, button: 'left', buttons: ['left'] });
-            await new Promise((resolve) => setTimeout(resolve, 30));
-            await new Promise((resolve) => setTimeout(resolve, 16));
-          }
-          if (collaborationStopped || observation !== collaborationObservation) throw new Error('STOPPED_OR_STALE');
-        } finally {
-          await new Promise((resolve) => setTimeout(resolve, 40));
-          contents.sendInputEvent({ type: 'mouseUp', x: releaseX, y: releaseY, button: 'left', clickCount: 1 });
-        }
       } else {
-        const count = kind === 'double_click' ? 2 : 1;
-        contents.sendInputEvent({ type: 'mouseMove', x, y });
-        for (let i = 1; i <= count; i++) {
-          contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: i });
-          contents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: i });
+        if (kind === 'drag') {
+          const x2 = Number(payload.x2), y2 = Number(payload.y2);
+          if (!Number.isInteger(x2) || !Number.isInteger(y2) || x2 < 0 || y2 < 0
+              || x2 >= bounds.width || y2 >= bounds.height) throw new Error('Invalid drag endpoint');
+          contents.sendInputEvent({ type: 'mouseMove', x, y });
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          contents.sendInputEvent({ type: 'mouseMove', x: x + Math.sign(x2 - x) || 1, y: y + Math.sign(y2 - y) || 1, button: 'left', buttons: ['left'] });
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          let releaseX = x, releaseY = y;
+          try {
+            for (let i = 2; i <= 10; i++) {
+              if (collaborationStopped || observation !== collaborationObservation) throw new Error('STOPPED_OR_STALE');
+              releaseX = Math.round(x + (x2 - x) * i / 10);
+              releaseY = Math.round(y + (y2 - y) * i / 10);
+              contents.sendInputEvent({ type: 'mouseMove', x: releaseX, y: releaseY, button: 'left', buttons: ['left'] });
+              await new Promise((resolve) => setTimeout(resolve, 30));
+              await new Promise((resolve) => setTimeout(resolve, 16));
+            }
+            if (collaborationStopped || observation !== collaborationObservation) throw new Error('STOPPED_OR_STALE');
+          } finally {
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            contents.sendInputEvent({ type: 'mouseUp', x: releaseX, y: releaseY, button: 'left', clickCount: 1 });
+          }
+        } else {
+          const count = kind === 'double_click' ? 2 : 1;
+          contents.sendInputEvent({ type: 'mouseMove', x, y });
+          for (let i = 1; i <= count; i++) {
+            contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: i });
+            contents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: i });
+          }
         }
       }
+    } finally {
+      collaborationAiDispatching = false;
     }
     collaborationObservation = null;
     collaborationPending.clear();
@@ -759,22 +1020,24 @@ async function handleCollaborationBridge(command, payload) {
     await requireCurrentPageVersion(payload);
     const index = Number(payload.index);
     const input = String(payload.text || '');
-    if (!Number.isInteger(index) || index < 1 || index > 80 || input.length > 10000) throw new Error('Invalid type request');
+    if (!Number.isInteger(index) || index < 1 || index > COLLAB_MAX_ELEMENTS || input.length > 10000) throw new Error('Invalid type request');
     const observation = collaborationObservation;
     const target = await contents.executeJavaScript(`(() => {
-      const el = document.querySelector('[data-crab-collab="${index}"]');
+      const entry = window.__crabCollabElements?.get(${index});
+      const el = entry?.el?.isConnected ? entry.el : document.querySelector('[data-crab-collab="${index}"]');
       if (!el) throw new Error('Element not found; observe again');
       const type = String(el.type || '').toLowerCase();
       const label = String(el.placeholder || el.getAttribute('aria-label') || el.name || '');
       if (${isSensitiveInput.toString()}(type, [label, el.id, el.autocomplete, el.closest('form')?.innerText].join(' '))) throw new Error('SENSITIVE_INPUT: AI cannot type into this field');
       if (!el.matches('input,textarea,[contenteditable]:not([contenteditable="false"])')) throw new Error('Not an editable field');
-      const text = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.name || '').slice(0, 100);
+      const text = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.title || el.name || '').trim().slice(0, 100);
       const fingerprint = [el.tagName, type, el.id, el.name, text].join('|').slice(0, 240);
       el.focus();
+      const doc = el.ownerDocument || document;
       if (el.isContentEditable) {
-        const range = document.createRange();
+        const range = doc.createRange();
         range.selectNodeContents(el);
-        const selection = window.getSelection();
+        const selection = (doc.defaultView || window).getSelection();
         selection.removeAllRanges();
         selection.addRange(range);
       } else {
@@ -784,7 +1047,12 @@ async function handleCollaborationBridge(command, payload) {
     })()`, true);
     if (observation !== collaborationObservation || observation.elements.get(index) !== target.fingerprint
         || comparableUrl(target.url) !== comparableUrl(contents.getURL()) || collaborationStopped) throw new Error('STALE_PAGE');
-    if (input) contents.insertText(input);
+    collaborationAiDispatching = true;
+    try {
+      if (input) contents.insertText(input);
+    } finally {
+      collaborationAiDispatching = false;
+    }
     collaborationObservation = null;
     collaborationPending.clear();
     return { typed: index, url: target.url, page_version: collaborationPageVersion };
@@ -803,13 +1071,13 @@ async function handleCollaborationBridge(command, payload) {
     await requireCurrentPageVersion(payload);
     const index = Number(payload.index);
     const value = String(payload.value || '');
-    if (!Number.isInteger(index) || index < 1 || index > 80 || value.length > 1000) throw new Error('Invalid select request');
+    if (!Number.isInteger(index) || index < 1 || index > COLLAB_MAX_ELEMENTS || value.length > 1000) throw new Error('Invalid select request');
     const observation = collaborationObservation;
-    const target = await contents.executeJavaScript(`(() => { const el = document.querySelector('[data-crab-collab="${index}"]'); if (!el || el.tagName !== 'SELECT') throw new Error('Element not found or not select'); const label = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.name || '').slice(0, 100); const fingerprint = [el.tagName, String(el.type || '').toLowerCase(), el.id, el.name, label].join('|').slice(0, 240); const option = Array.from(el.options).find((item) => item.value === ${JSON.stringify(value)} || item.text === ${JSON.stringify(value)}); if (!option) throw new Error('Option not found'); return { fingerprint, sensitive: ${isSensitiveInput.toString()}('', [el.getAttribute('aria-label'), el.name, el.id, el.autocomplete, option.text, el.closest('form')?.innerText].join(' ')), url: location.href }; })()`, true);
+    const target = await contents.executeJavaScript(`(() => { const entry = window.__crabCollabElements?.get(${index}); const el = entry?.el?.isConnected ? entry.el : document.querySelector('[data-crab-collab="${index}"]'); if (!el || el.tagName !== 'SELECT') throw new Error('Element not found or not select'); const label = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.title || el.name || '').trim().slice(0, 100); const fingerprint = [el.tagName, String(el.type || '').toLowerCase(), el.id, el.name, label].join('|').slice(0, 240); const option = Array.from(el.options).find((item) => item.value === ${JSON.stringify(value)} || item.text === ${JSON.stringify(value)}); if (!option) throw new Error('Option not found'); return { fingerprint, sensitive: ${isSensitiveInput.toString()}('', [el.getAttribute('aria-label'), el.name, el.id, el.autocomplete, option.text, el.closest('form')?.innerText].join(' ')), url: location.href }; })()`, true);
     if (target.sensitive) throw new Error('SENSITIVE_INPUT');
     if (observation !== collaborationObservation || observation.elements.get(index) !== target.fingerprint
         || comparableUrl(target.url) !== comparableUrl(contents.getURL()) || collaborationStopped) throw new Error('STALE_PAGE');
-    const outcome = await contents.executeJavaScript(`(() => { const el = document.querySelector('[data-crab-collab="${index}"]'); if (!el || !el.isConnected) throw new Error('STALE_PAGE'); const option = Array.from(el.options).find((item) => item.value === ${JSON.stringify(value)} || item.text === ${JSON.stringify(value)}); if (!option) throw new Error('STALE_PAGE'); el.value = option.value; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return { selected: ${index}, url: location.href }; })()`, true);
+    const outcome = await contents.executeJavaScript(`(() => { const entry = window.__crabCollabElements?.get(${index}); const el = entry?.el?.isConnected ? entry.el : document.querySelector('[data-crab-collab="${index}"]'); if (!el || !el.isConnected) throw new Error('STALE_PAGE'); const option = Array.from(el.options).find((item) => item.value === ${JSON.stringify(value)} || item.text === ${JSON.stringify(value)}); if (!option) throw new Error('STALE_PAGE'); el.value = option.value; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return { selected: ${index}, url: location.href }; })()`, true);
     collaborationObservation = null;
     collaborationPending.clear();
     return { ...outcome, page_version: collaborationPageVersion };
@@ -955,21 +1223,28 @@ async function handleCollaborationBridge(command, payload) {
   if (command === 'press_key') {
     await requireCurrentPageVersion(payload);
     const key = String(payload.key || '');
-    if (!/^(Enter|Escape|Tab|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)$/.test(key)) throw new Error('Unsupported key');
+    if (!/^(Enter|Escape|Tab|Backspace|Space|PageUp|PageDown|Home|End|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)$/.test(key)) throw new Error('Unsupported key');
     if (key === 'Enter') {
       const target = await contents.executeJavaScript(`(() => {
         const el = document.activeElement;
-        return { tag: el?.tagName, type: el?.type || '', label: String(el?.outerHTML || '').slice(0, 300),
+        return { tag: el?.tagName, type: el?.type || '', editable: Boolean(el?.isContentEditable),
+          label: String(el?.outerHTML || '').slice(0, 300),
           form: String(el?.closest('form')?.innerText || '').slice(0, 250) };
       })()`, true);
-      if (target.tag !== 'INPUT' || isSensitiveInput(target.type, target.label)
-          || /pay|payment|purchase|delete|send|submit|transfer|checkout|支付|删除|发送|提交|转账/i.test(target.form)) {
+      const editableTarget = target.tag === 'INPUT' || target.tag === 'TEXTAREA' || target.editable;
+      if (!editableTarget || isSensitiveInput(target.type, target.label)
+          || HIGH_RISK_ACTION_RE.test(target.form)) {
         throw new Error('CONFIRMATION_REQUIRED: use a reviewed element click instead');
       }
     }
     if (collaborationStopped) throw new Error('STOPPED');
-    contents.sendInputEvent({ type: 'keyDown', keyCode: key });
-    contents.sendInputEvent({ type: 'keyUp', keyCode: key });
+    collaborationAiDispatching = true;
+    try {
+      contents.sendInputEvent({ type: 'keyDown', keyCode: key });
+      contents.sendInputEvent({ type: 'keyUp', keyCode: key });
+    } finally {
+      collaborationAiDispatching = false;
+    }
     collaborationObservation = null;
     collaborationPending.clear();
     return { pressed: key, url: contents.getURL(), page_version: collaborationPageVersion };
@@ -1010,10 +1285,11 @@ async function startCollaborationBridge() {
         const command = String(body.command || '');
         const commands = new Set(['status', 'stop', 'resume', 'release', 'authorize_local_preview', 'navigate', 'observe', 'computer_observe', 'screenshot',
           'click', 'commit_click', 'point', 'commit_point', 'type', 'scroll', 'select', 'press_key', 'hold_game_keys', 'game_plan', 'cancel_game_plan', 'wait_for',
-          'macos_permissions', 'macos_windows', 'macos_allow_app',
-          'macos_observe', 'macos_capture', 'macos_press_element', 'macos_click', 'macos_double_click', 'macos_right_click',
-          'macos_move', 'macos_drag', 'macos_type', 'macos_key', 'macos_scroll', 'macos_hold_game_keys', 'macos_game_plan', 'macos_cancel_game_keys',
-          'macos_activate']);
+          'macos_permissions', 'macos_windows', 'macos_allow_app', 'macos_nav_commit', 'macos_nav_cancel',
+          'macos_observe', 'macos_observe_visual', 'macos_capture', 'macos_press_element', 'macos_click', 'macos_double_click', 'macos_right_click',
+          'macos_move', 'macos_drag', 'macos_type', 'macos_key', 'macos_scroll', 'macos_act', 'macos_hold_game_keys', 'macos_game_plan', 'macos_cancel_game_keys',
+          'macos_activate', 'macos_overlay_border', 'macos_overlay_ripple', 'macos_overlay_annotate', 'macos_overlay_clear',
+          'macos_takeover_arm', 'macos_takeover_disarm', 'macos_takeover_status', 'macos_takeover_reset']);
         if (!commands.has(command) || !body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) {
           throw new Error('Invalid bridge command or payload');
         }
@@ -1038,6 +1314,11 @@ async function startCollaborationBridge() {
           // Read-only macOS surface queries; exempt from task binding and stop state.
           const result = await runMacosHelper({ command: command === 'macos_permissions' ? 'permissions' : 'windows' });
           collaborationBridgeJson(res, 200, { result });
+          return;
+        }
+        if (command === 'macos_nav_cancel') {
+          cancelNavigation(body.task_id);
+          collaborationBridgeJson(res, 200, { result: { ok: true } });
           return;
         }
         if (command === 'release') cancelMacosGameHold(body.task_id);
@@ -1073,7 +1354,7 @@ async function startCollaborationBridge() {
           return;
         }
         if (command.startsWith('macos_')) {
-          if (macosGameHold && !['macos_observe', 'macos_capture'].includes(command)) throw new Error('GAME_HOLD_BUSY');
+          if (macosGameHold && !['macos_observe', 'macos_observe_visual', 'macos_capture'].includes(command)) throw new Error('GAME_HOLD_BUSY');
           // M1 macOS surface commands: the helper enforces its own gates (opt-in via
           // macos-computer-config.json inputEnabled + allowlist + frontmost + secure
           // input/lock). Browser pause state must NOT gate macOS actions — they have
@@ -1082,8 +1363,58 @@ async function startCollaborationBridge() {
             collaborationBridgeJson(res, 400, { detail: 'payload required' });
             return;
           }
+          const silentMacCommands = new Set(['macos_overlay_clear', 'macos_takeover_disarm', 'macos_takeover_status', 'macos_takeover_reset']);
+          if (!silentMacCommands.has(command)) {
+            const info = describeComputerCommand(command, body.payload);
+            sendComputerControlState({ active: true, surface: info.surface, action: command, label: info.label, ts: Date.now() });
+          } else if (command === 'macos_overlay_clear') {
+            sendComputerControlState({ active: false, surface: 'macos', action: '', label: '' });
+          }
+          const nav = body.payload.previewQuery || body.payload.navQuery;
+          const clip = body.payload.navClip;
+          const page = nav?.kind === 'page_number' && /^[1-9][0-9]{0,5}$/.test(nav.text) ? nav.text : null;
+          if (nav) voiceHud?.navigation(clip, page ? `定位第 ${page} 页` : `定位「${String(nav.text || '').slice(0, 12)}」`);
+          if (command === 'macos_nav_commit' && (!voiceHud?.live(clip) || !body.payload.navQuery)) {
+            throw new Error('STALE_OBSERVATION: voice task inactive');
+          }
           const macosCommand = command.replace(/^macos_/, '');
-          const result = await runMacosHelper({ ...body.payload, command: macosCommand });
+          let pointer = false;
+          if (voiceHud?.visible() && ['click','double_click','right_click','drag','move','scroll','act','nav_commit'].includes(macosCommand)) {
+            if (macosCommand === 'nav_commit') {
+              const pt = body.payload.navPoint;
+              const frame = body.payload.expectedFrame;
+              pointer = (pt && frame)
+                ? voiceHud.overlaps('click', { x: pt.x, y: pt.y, coordSpace: 'window' }, frame)
+                : true;
+            } else {
+              const info = await runMacosHelper({ command: 'windows' });
+              const frame = info.windows?.find(w => w.windowId === body.payload.windowId)?.bounds;
+              pointer = voiceHud.overlaps(macosCommand, body.payload, frame);
+            }
+          }
+          if (pointer) voiceHud?.pointer(true);
+          let result;
+          try {
+            const request = { ...body.payload, command: macosCommand };
+            delete request.navPoint;
+            if (nav || request.targetPreview) request.navOwner = body.task_id;
+            result = await runMacosHelper(request);
+            if (nav) {
+              const status = result.verification === 'verified'
+                ? (page ? `已确认第 ${page} 页` : '已确认目标')
+                : result.blocked === 'high_risk'
+                  ? '高风险操作已拦截'
+                  : result.attempts
+                    ? (result.verification === 'unchanged'
+                      ? '画面未变化，请复核'
+                      : result.source === 'ocr' && result.evidence?.visual_changed
+                        ? '已点击目标，等待确认'
+                        : '结果未确认，请复核')
+                    : result.canCommit ? '复核目标' : '未点击，请重新观察';
+              voiceHud?.navigation(clip, status);
+            }
+          }
+          finally { if (pointer) voiceHud?.pointer(false); }
           collaborationBridgeJson(res, 200, { result });
           return;
         }
@@ -1129,6 +1460,10 @@ async function startCollaborationBridge() {
             return handleCollaborationBridge(command, body.payload).finally(() => {
               if (collaborationGameAction === action) collaborationGameAction = null;
             });
+          }
+          if (!['status', 'stop', 'resume', 'release', 'cancel_game_plan', 'authorize_local_preview'].includes(command)) {
+            const info = describeComputerCommand(command, body.payload);
+            sendComputerControlState({ active: true, surface: info.surface, action: command, label: info.label, ts: Date.now() });
           }
           return handleCollaborationBridge(command, body.payload);
         };
@@ -1181,6 +1516,7 @@ function macosHelperAvailable() {
       try { runtime = fs.statSync(MACOS_HELPER_PATH); } catch {}
       fs.mkdirSync(path.dirname(MACOS_HELPER_PATH), { recursive: true });
       if (!runtime || runtime.mtimeMs < bundled.mtimeMs || runtime.size !== bundled.size) {
+        stopMacosHelperDaemon();
         fs.copyFileSync(MACOS_HELPER_PACKED_PATH, MACOS_HELPER_PATH);
         fs.chmodSync(MACOS_HELPER_PATH, 0o755);
       }
@@ -1192,6 +1528,7 @@ function macosHelperAvailable() {
 }
 const MACOS_CONFIG_PATH = path.join(app.getPath('userData'), 'macos-computer-config.json');
 let macosHelperSecret = null;
+let macosHelperDaemon = null; // { child, inputEnabled, secret, buf, pending: Map<string, { resolve, timer }>, ready: Promise }
 let macosGameHold = null;
 const macosGameActionIds = new Map();
 const macosGameCancellations = new Map();
@@ -1199,6 +1536,106 @@ function cancelMacosGameHold(taskId = null) {
   if (macosGameHold && (!taskId || macosGameHold.taskId === taskId)) {
     macosGameHold.child?.stdin.end();
   }
+}
+
+function stopMacosHelperDaemon() {
+  const daemon = macosHelperDaemon;
+  macosHelperDaemon = null;
+  if (!daemon) return;
+  for (const [, entry] of daemon.pending) {
+    clearTimeout(entry.timer);
+    entry.resolve({ ok: false, error: 'helper daemon stopped' });
+  }
+  daemon.pending.clear();
+  try { daemon.child.stdin.end(); } catch {}
+  try { daemon.child.kill(); } catch {}
+}
+
+function handleMacosDaemonEvent(eventObj) {
+  if (eventObj.event === 'user_takeover') {
+    cancelNavigation();
+    log(`macOS helper reported user takeover: ${eventObj.reason || 'unknown'}`);
+    cancelMacosGameHold();
+    collaborationStopped = true;
+    collaborationStopEpoch += 1;
+    invalidateCollaborationObservation('user-takeover');
+    sendCollaborationBrowserState();
+    sendComputerControlState({ active: false, surface: 'macos', action: '', label: '' });
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('macos-user-takeover', {
+        reason: eventObj.reason || 'user_input',
+        ts: eventObj.ts || Date.now(),
+      });
+    }
+  }
+}
+
+function ensureMacosHelperDaemon(config) {
+  if (macosHelperDaemon && macosHelperDaemon.child.exitCode === null && !macosHelperDaemon.child.killed
+      && macosHelperDaemon.inputEnabled === config.inputEnabled) {
+    return macosHelperDaemon;
+  }
+  stopMacosHelperDaemon();
+  if (!macosHelperSecret) macosHelperSecret = crypto.randomBytes(16).toString('hex');
+  const childEnv = { ...process.env };
+  if (config.inputEnabled) childEnv.CRAB_MACOS_INPUT = '1';
+  const child = spawn(MACOS_HELPER_PATH, ['--daemon', '--secret', macosHelperSecret], { env: childEnv });
+  let resolveReady;
+  let readySettled = false;
+  const ready = new Promise((resolve) => { resolveReady = resolve; });
+  const daemon = {
+    child,
+    inputEnabled: config.inputEnabled,
+    secret: macosHelperSecret,
+    buf: '',
+    pending: new Map(),
+    ready,
+  };
+  const markReady = (ok) => {
+    if (readySettled) return;
+    readySettled = true;
+    resolveReady(ok);
+  };
+  child.stdout.on('data', (chunk) => {
+    daemon.buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = daemon.buf.indexOf('\n')) !== -1) {
+      const line = daemon.buf.slice(0, nl).trim();
+      daemon.buf = daemon.buf.slice(nl + 1);
+      if (!line) continue;
+      let parsed;
+      try { parsed = JSON.parse(line); } catch { continue; }
+      if (parsed.event === 'daemon_ready') {
+        markReady(true);
+        continue;
+      }
+      if (parsed.event) {
+        handleMacosDaemonEvent(parsed);
+        continue;
+      }
+      if (parsed.id && daemon.pending.has(parsed.id)) {
+        const entry = daemon.pending.get(parsed.id);
+        daemon.pending.delete(parsed.id);
+        clearTimeout(entry.timer);
+        delete parsed.id;
+        entry.resolve(parsed);
+      }
+    }
+  });
+  const onDeath = (reason) => {
+    markReady(false);
+    if (macosHelperDaemon === daemon) macosHelperDaemon = null;
+    for (const [, entry] of daemon.pending) {
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error: reason });
+    }
+    daemon.pending.clear();
+  };
+  child.on('error', (e) => onDeath(`helper daemon failed: ${e.message}`));
+  child.on('close', (code) => onDeath(`helper daemon exited (${code ?? 'signal'})`));
+  setTimeout(() => markReady(false), 5000).unref();
+  macosHelperDaemon = daemon;
+  return daemon;
 }
 
 function macosComputerConfig() {
@@ -1214,12 +1651,10 @@ function macosComputerConfig() {
   }
 }
 
-function runMacosHelper(request, onSpawn = null) {
+function runMacosHelperOneShot(request, config, onSpawn = null) {
   return new Promise((resolve) => {
-    if (!macosHelperAvailable()) { resolve({ ok: false, error: 'helper not built' }); return; }
     if (!macosHelperSecret) macosHelperSecret = crypto.randomBytes(16).toString('hex');
     const requestPath = path.join(os.tmpdir(), `crab-helper-req-${crypto.randomBytes(8).toString('hex')}.json`);
-    const config = macosComputerConfig();
     try {
       fs.writeFileSync(requestPath, JSON.stringify({
         ...request,
@@ -1254,6 +1689,53 @@ function runMacosHelper(request, onSpawn = null) {
       }, 1000).unref();
     }, onSpawn ? 5000 : 15000);
     timeout.unref();
+  });
+}
+
+function cancelNavigation(navOwner) {
+  if (macosHelperDaemon) void runMacosHelper({ command: 'nav_cancel', navOwner }).catch(() => {});
+}
+
+async function runMacosHelper(request, onSpawn = null) {
+  if (!macosHelperAvailable()) return { ok: false, error: 'helper not built' };
+  const config = macosComputerConfig();
+  // Game-key holds use dedicated one-shot processes so stdin EOF cancels key holds cleanly.
+  if (onSpawn || request.command === 'hold_game_keys' || request.command === 'game_plan') {
+    return runMacosHelperOneShot(request, config, onSpawn);
+  }
+  const daemon = ensureMacosHelperDaemon(config);
+  const ready = await daemon.ready;
+  if (!ready || daemon.child.exitCode !== null || daemon.child.killed) {
+    if (request.navOwner || request.command.startsWith('nav_')) return { ok: false, error: 'Navigation requires daemon' };
+    return runMacosHelperOneShot(request, config, null);
+  }
+  const id = crypto.randomBytes(8).toString('hex');
+  const line = JSON.stringify({
+    ...request,
+    id,
+    allowlist: config.allowlist,
+    secret: daemon.secret,
+  }) + '\n';
+  return new Promise((resolve) => {
+    const timeoutMs = request.previewQuery ? 2500 : request.command === 'act' || request.command === 'activate' ? 25000 : 15000;
+    const timer = setTimeout(() => {
+      if (daemon.pending.delete(id)) {
+        if (request.previewQuery || request.command === 'nav_commit') cancelNavigation(request.navOwner);
+        else stopMacosHelperDaemon();
+        resolve({ ok: false, error: 'helper daemon request timed out' });
+      }
+    }, timeoutMs);
+    timer.unref();
+    daemon.pending.set(id, { resolve, timer });
+    try {
+      daemon.child.stdin.write(line);
+    } catch (e) {
+      if (daemon.pending.delete(id)) {
+        clearTimeout(timer);
+        stopMacosHelperDaemon();
+        resolve({ ok: false, error: `helper daemon write failed: ${e.message}` });
+      }
+    }
   });
 }
 
@@ -1809,6 +2291,11 @@ function createWindow() {
     },
   });
 
+  win.webContents.on('did-start-navigation', (_event, _url, inPlace, main) => {
+    if (main && !inPlace) stopVoice();
+  });
+  win.webContents.on('render-process-gone', () => stopVoice());
+  win.once('closed', () => stopVoice());
   if (saved.maximized) win.maximize();
 
   // Load a local loading screen first (instant — no network needed)
@@ -2224,7 +2711,43 @@ function clearBrowserCache() {
 }
 
 // ── App lifecycle ──
+let voiceHud;
+let stopVoice = () => {};
 app.whenReady().then(async () => {
+  if (isMac) {
+    voiceHud = require('./voice-hud').createHud({
+      BrowserWindow, ipcMain, screen: require('electron').screen, showWindow,
+      control: (action, id) => {
+        cancelNavigation();
+        const wc = win?.webContents;
+        if (wc && !wc.isDestroyed() && wc.getURL().startsWith(BACKEND_URL + '/')) {
+          wc.send('voice-state', { event: action, interrupt: id });
+        }
+      },
+    });
+    stopVoice = require('./voice-bridge').installVoiceBridge({
+      hud: voiceHud, invalidate: () => cancelNavigation(),
+      ipcMain, getWindow: () => win, origin: BACKEND_URL,
+      powerMonitor: require('electron').powerMonitor,
+      ask: async () => {
+        const { response } = await dialog.showMessageBox(win, {
+          type: 'question', buttons: ['取消', '开启按键听写'], defaultId: 0, cancelId: 0,
+          message: '在当前会话开启按键听写？',
+          detail: '首次可能下载 Apple 中文听写资源。开启全局按键监听后，单独长按右 Option，看到“正在聆听”再说话，松开自动发送到当前模型并可能执行操作。在其他应用中会附带应用标识、进程和窗口编号，优先操作该窗口。Esc 取消。音频在本机处理。',
+        });
+        if (response !== 1) return false;
+        if (!await require('electron').systemPreferences.askForMediaAccess('microphone')) {
+          throw Error('请在系统设置 → 隐私与安全性 → 麦克风中允许 CrabAgent');
+        }
+        return true;
+      },
+      launch: () => {
+        if (!macosHelperAvailable()) throw Error('未找到 Mac 语音组件');
+        return spawn(MACOS_HELPER_PATH, ['--voice'], { stdio: ['pipe','pipe','ignore'] });
+      },
+    });
+    app.on('before-quit', () => stopVoice());
+  }
   rotateLogIfNeeded();
   if (!DIAG) killExistingBackend();
   await startCollaborationBridge();
@@ -2272,6 +2795,7 @@ app.on('window-all-closed', () => {
 let backendStopped = false;
 app.on('before-quit', (event) => {
   cancelMacosGameHold();
+  stopMacosHelperDaemon();
   saveWindowState({ sync: true });
   flushLogBufferSync();
   forceQuit = true;

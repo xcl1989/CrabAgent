@@ -188,6 +188,8 @@ export function getMessageImages(sessionId: string, messageId: number, signal?: 
   return api.get(`/sessions/${sessionId}/messages/${messageId}/images`, undefined, signal);
 }
 
+export interface VoiceTarget { pid: number; bundleId: string; windowId?: number }
+
 export function sendPrompt(
   sessionId: string,
   message: string,
@@ -199,6 +201,8 @@ export function sendPrompt(
   fileContext?: string,
   workspaceType?: string,
   workMode?: boolean,
+  voiceTarget?: VoiceTarget,
+  voiceClip?: string,
 ): Promise<{ status: string; user_message_id?: number }> {
   return api.post(`/sessions/${sessionId}/prompt`, {
     message, model, provider, images, agent,
@@ -206,11 +210,17 @@ export function sendPrompt(
     file_context: fileContext || undefined,
     workspace_type: workspaceType || undefined,
     work_mode: workMode || undefined,
+    voice_target: voiceTarget,
+    voice_clip: voiceClip,
   });
 }
 
 export function switchAgent(sessionId: string, agent: string): Promise<{ status: string }> {
   return api.post(`/sessions/${sessionId}/agent`, { agent });
+}
+
+export function voiceControl(sessionId: string, clip: string, action: string, text?: string) {
+  return api.post<{ status: string }>(`/sessions/${sessionId}/voice-control`, { clip, action, text });
 }
 
 export function abortSession(sessionId: string): Promise<{ status: string }> {

@@ -8,6 +8,38 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.21.0] — CrabClaw（蟹钳）Computer Use：macOS 语音控电脑、融合视觉/SoM 宏操作、局部 OCR 精确定位与前端消息重载防抖（2026-12-16）
+
+### 新增
+
+- **macOS 按住说话（Push-to-Talk）语音控电脑与执行中插话打断。**
+  - 在 `macos-helper.swift` 新增独立进程本机语音识别（`VoiceClip`，基于 macOS 26 `SpeechAnalyzer` / `DictationTranscriber`），配套 Electron 语音桥接（`voice-bridge.js`）、沙箱化置顶无焦点悬浮窗（`voice-hud.js` / `voice-hud.html`）以及前端语音按钮与状态流（`VoiceButton.tsx`、`voiceRun.ts`、`voiceFeedback.ts`）。
+  - 新增 `VoiceControl` 派发门闸（`core/agent/voice_control.py`）与 `POST /sessions/{id}/voice-control` 控制接口（`hold`/`cancel`/`speech`/`pause`/`resume`/`stop`），贯通 `loop.py`、`registry.py`、`computer.py`、`macos_computer.py` 及同步子 Agent（`agents.py`），支持语音口令随时暂停、停止或插话纠正并立即作废旧计划。
+- **常驻 macOS Helper 守护进程、融合视觉观察（SoM）、`macos_act` 宏、屏幕标注与即时接管。**
+  - `src/crabagent/electron/helper/macos-helper.swift` 升级为常驻 `--daemon`：新增 `macos_observe(with_screenshot=True, som=True)` 单次完成截屏 + AX 树 + Set-of-Mark 编号标注；新增 `macos_act`（1..6 步宏，默认 `coord_space="window"` 与 `observe_after=true`，动作后自动做双帧画面稳定等待并回传 `settledMs` / `settled=false`）；新增 `macos_annotate`（基于本机 Vision OCR 贴合文本边界的透明方框、高亮、圆圈与毛玻璃摘要卡片）。
+  - 新增 `TakeoverMonitor` / `TakeoverState`（移动物理鼠标、点击或双击 Esc 立即暂停桌面与浏览器自动化），并在 `frontend/src/App.tsx` 与 `DesktopPet.tsx` 增加顶部实时控制横幅与用户接管恢复提示。
+- **可选语义视觉定位（`click_target`）：AX + 同帧局部 Vision OCR 双路径坐标提交。**
+  - 新增 `core/agent/tools/macos_target.py` 与 daemon 内 `NavStore` / `NavFrame` / `NavIndex` / `NavQuery`（默认关闭，通过 `CRAB_MACOS_TARGET_NAVIGATION=1`、`CRAB_MACOS_TARGET_PREVIEW=1`、`CRAB_MACOS_TARGET_PREFETCH=1` 开关控制）。
+  - 定位页码（`page_number`）与精确文本（`text`）时优先 AX，AX 缺失（如默认启动的 Chrome）自动回退同帧局部区域 Vision OCR（1x 截图翻页优先 3x 放大、结构化分页校验、点击前 `framesMatch` + `patchMatches` 实时邻域复核、点击后双帧稳定截屏回传，并在 `main.js` 自动穿透悬浮 HUD）。
+  - 放宽 `navCommit` 至任意用户白名单应用与常见可点击 AX 角色，同时通过 `isSafeNavQuery` 统一收敛中英文高风险动作拦截（删除、支付、提交、发送、确认、授权、重置、撤销、修改、新增、取消订单、退款等）。
+  - 补齐自动化单测与回放套件（`tests/test_macos_target.py`、`tests/test_voice_target.py`、`tests/test_voice_interrupt.py`、`src/crabagent/electron/test/voice-bridge.test.js`、`src/crabagent/electron/test/visual-targeting/`）。
+
+### 改进
+
+- **协作浏览器 `computer_act` 连续动作与观察预算升级。**
+  - `computer_act` 单次动作链上限提至 4 步（支持 `type_text → keypress` 与 `click → wait` 连续执行），新增 `observe_after=true` 动作后自动回图与 DOM 刷新，扩展按键枚举（`Backspace`/`Space`/`PageUp`/`PageDown`/`Home`/`End`），单任务观察预算从 20 提升至 60（`core/computer/session.py`）。
+- **多模态上下文体积控制与坐标有效期刷新。**
+  - `core/agent/loop.py` 限制发给模型的历史工具截图最多保留最近 3 张（`_MAX_RECENT_TOOL_IMAGES = 3`）；`macos_computer.py` 新增 `_refresh_coordinates`，在观察超期（90 秒内）时重抓一帧比对 SHA-256 与窗口几何，画面未变则安全放行。
+
+### 修复
+
+- **前端运行结束重载消息防重复与引用稳定。**
+  - 在 `frontend/src/lib/messageTransforms.ts` 与 `frontend/src/hooks/useChatState.ts` 新增 `reconcileMessagesAfterReload()` 和 `isPendingLiveInteraction()`，确保超过 1000 条消息滑动窗口或已处理确认卡在重载后不会被错误追加到对话底部，同时复用未变消息对象引用以减少重渲染并保留已懒加载图片。
+- **浏览器 AX 树抖动与表格单元格重复命中修复。**
+  - 将 `NavIndex.fingerprint` 收敛到 `AXWebArea` 子树内以忽略 Chrome 窗口控件抖动，并去重包裹同名可点击链接（`<a>`）的非可点击父单元格（`<td>`）。
+
+---
+
 ## [0.20.9] — 修复 ChatGPT 订阅缓存命中率（0% → 97%–99%）与跨工作区回复图片加载（2026-12-15）
 
 ### 修复

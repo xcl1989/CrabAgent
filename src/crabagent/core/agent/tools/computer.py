@@ -21,6 +21,10 @@ from crabagent.core.computer.session import get_session
 async def _call_bridge(command: str, payload=None, *, context=None) -> dict[str, Any]:
     session = get_session(context)
     session.check(observe=command == "computer_observe")
+    if context is not None and (
+        gate := context.metadata.get("_voice_control") or context.metadata.get("_voice_parent")
+    ):
+        await gate.dispatch()
     with session.track():
         return await asyncio.to_thread(_bridge_request, command, payload, context=context)
 
@@ -80,20 +84,28 @@ async def computer_observe(context=None) -> list[dict[str, Any]]:
 @registry.register(
     name="computer_act",
     description="Act in the visible shared collaboration browser on the user's behalf: click "
-    "elements, type text, select options, scroll, or press keys — up to three sequential "
-    "actions tied to a current computer_observe observation. Independent type_text and "
-    "select_option fields may execute consecutively after automatic target revalidation; "
-    "other actions stop the batch. High-risk actions (visual point "
-    "clicks and drags) automatically ask the user for confirmation; do not refuse on the "
-    "user's behalf.",
+    "elements, type text, select options, scroll, or press keys — up to four sequential "
+    "actions tied to a current computer_observe observation. Independent type_text/select_option "
+    "fields, type_text -> keypress (e.g. Enter/Tab), and click -> wait may chain consecutively "
+    "after automatic target revalidation. Set observe_after=true to automatically capture a fresh "
+    "screenshot, DOM elements, and new observation_id right after the actions finish (saves an "
+    "entire roundtrip). High-risk actions (payments, deletes, sends) automatically ask the user "
+    "for confirmation; do not refuse on the user's behalf.",
     parameters={
         "type": "object",
         "properties": {
             "observation_id": {"type": "string"},
+            "observe_after": {
+                "type": "boolean",
+                "description": (
+                    "When true, automatically wait briefly for the page to settle and return "
+                    "a fresh screenshot + DOM snapshot + new observation_id."
+                ),
+            },
             "actions": {
                 "type": "array",
                 "minItems": 1,
-                "maxItems": 3,
+                "maxItems": 4,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -148,10 +160,15 @@ def _require_current_observation(context: Any, observation_id: str) -> str:
     return str(current_id)
 
 
-async def computer_act(observation_id: str, actions: list[dict[str, Any]], context=None) -> str:
+async def computer_act(
+    observation_id: str,
+    actions: list[dict[str, Any]],
+    context=None,
+    observe_after: bool = False,
+) -> str | list[dict[str, Any]]:
     session = get_session(context)
-    if not 1 <= len(actions) <= 3:
-        raise ValueError("Batch size must be between 1 and 3")
+    if not 1 <= len(actions) <= 4:
+        raise ValueError("Batch size must be between 1 and 4")
     current_id = _require_current_observation(context, observation_id)
     results = []
     initial = context.metadata.pop("_computer_batch_snapshot", None)
@@ -159,31 +176,46 @@ async def computer_act(observation_id: str, actions: list[dict[str, Any]], conte
     observation_id = current_id
     for action in actions:
         if results:
-            # Only independent, semantically identified fields can be chained.
-            if not initial or any(
-                item.get("type") not in {"type_text", "select_option"} for item in actions[: len(results) + 1]
-            ):
+            prev_kind = results[-1].get("type")
+            next_kind = action.get("type")
+            # Allowed safe chains after automatic re-observation:
+            # 1) Independent type_text / select_option fields
+            # 2) type_text -> keypress (e.g. search box + Enter / Tab)
+            # 3) click_element / click_point -> wait
+            is_independent_fields = bool(initial) and all(
+                item.get("type") in {"type_text", "select_option"} for item in actions[: len(results) + 1]
+            )
+            is_type_then_key = bool(initial) and prev_kind == "type_text" and next_kind == "keypress"
+            is_click_then_wait = bool(initial) and prev_kind in {"click_element", "click_point"} and next_kind == "wait"
+            if not (is_independent_fields or is_type_then_key or is_click_then_wait):
                 break
-            index = action.get("index")
-            if not isinstance(index, int) or isinstance(index, bool) or index in used_indices:
-                break
+            if is_independent_fields:
+                index = action.get("index")
+                if not isinstance(index, int) or isinstance(index, bool) or index in used_indices:
+                    break
             try:
                 session.check(observe=True)
                 snapshot = await _call_bridge("observe", context=context)
                 session.record(snapshot, observe=True)
-                original = next((e for e in initial.get("elements", []) if e.get("index") == index), None)
-                fresh = next((e for e in snapshot.get("elements", []) if e.get("index") == index), None)
-                if (
-                    not original
-                    or not fresh
-                    or original.get("sensitive")
-                    or fresh.get("sensitive")
-                    or not original.get("fingerprint")
-                    or any(original.get(k) != fresh.get(k) for k in ("fingerprint", "bounds", "tag", "type"))
-                    or any(initial.get(k) != snapshot.get(k) for k in ("url", "page_version", "viewport"))
-                    or not snapshot.get("observation_id")
-                ):
+                if not snapshot.get("observation_id"):
                     break
+                if is_independent_fields:
+                    index = action["index"]
+                    original = next((e for e in initial.get("elements", []) if e.get("index") == index), None)
+                    fresh = next((e for e in snapshot.get("elements", []) if e.get("index") == index), None)
+                    if (
+                        not original
+                        or not fresh
+                        or original.get("sensitive")
+                        or fresh.get("sensitive")
+                        or not original.get("fingerprint")
+                        or any(original.get(k) != fresh.get(k) for k in ("fingerprint", "bounds", "tag", "type"))
+                        or any(initial.get(k) != snapshot.get(k) for k in ("url", "page_version", "viewport"))
+                    ):
+                        break
+                elif is_type_then_key:
+                    if any(initial.get(k) != snapshot.get(k) for k in ("url", "page_version")):
+                        break
                 _remember_page_version(context, snapshot)
                 current_id = snapshot["observation_id"]
             except Exception:
@@ -278,6 +310,17 @@ async def computer_act(observation_id: str, actions: list[dict[str, Any]], conte
     for action in actions[len(results) :]:
         results.append({"type": action.get("type"), "status": "not_executed"})
     context.metadata.pop("_collab_browser_observation_id", None)
+    if observe_after and results and all(item.get("status") == "executed" for item in results):
+        await asyncio.sleep(0.18)
+        try:
+            obs_blocks = await computer_observe(context=context)
+            summary = _result({"actions": results, "needs_observation": False})
+            return [
+                {"type": "text", "text": f"{summary}\n\n[Post-action observation]\n{obs_blocks[0]['text']}"},
+                obs_blocks[1],
+            ]
+        except Exception as exc:
+            return _result({"actions": results, "needs_observation": True, "observe_after_error": str(exc)})
     return _result({"actions": results, "needs_observation": True})
 
 

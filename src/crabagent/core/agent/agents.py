@@ -830,6 +830,9 @@ async def spawn_sub_agent(
         "sub_agent_id": sub_id,
     }
     if not background:
+        gate = parent_context.metadata.get("_voice_control") or parent_context.metadata.get("_voice_parent")
+        if gate:
+            sub_context.metadata["_voice_parent"] = gate
         sub_context.confirm_callback = parent_context.confirm_callback
         sub_context.ask_callback = parent_context.ask_callback
 

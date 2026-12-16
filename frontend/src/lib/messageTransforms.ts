@@ -838,3 +838,185 @@ export function dbMessagesToChat(msgs: Message[]): ChatMessage[] {
 
   return result;
 }
+
+function shallowStringArrayEqual(a?: string[], b?: string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameMessagePayload(a: ChatMessage, b: ChatMessage): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.role !== b.role ||
+    a.content !== b.content ||
+    Boolean(a.isStreaming) !== Boolean(b.isStreaming) ||
+    a.tool_call_id !== b.tool_call_id ||
+    a.tool_name !== b.tool_name ||
+    a.args_summary !== b.args_summary ||
+    a.confirmed !== b.confirmed ||
+    Boolean(a.lazy_images) !== Boolean(b.lazy_images) ||
+    a.db_message_id !== b.db_message_id ||
+    a.sub_agent_id !== b.sub_agent_id ||
+    a.sub_agent_elapsed !== b.sub_agent_elapsed ||
+    a.sub_agent_tokens !== b.sub_agent_tokens ||
+    a.sub_agent_iterations !== b.sub_agent_iterations ||
+    a.sub_agent_task !== b.sub_agent_task ||
+    a.sub_agent_model !== b.sub_agent_model ||
+    !shallowStringArrayEqual(a.images, b.images)
+  ) {
+    return false;
+  }
+  if (a.stats || b.stats) {
+    if (JSON.stringify(a.stats) !== JSON.stringify(b.stats)) return false;
+  }
+  if (a.memory_references || b.memory_references) {
+    if (JSON.stringify(a.memory_references) !== JSON.stringify(b.memory_references)) return false;
+  }
+  if (a.task_result || b.task_result) {
+    if (JSON.stringify(a.task_result) !== JSON.stringify(b.task_result)) return false;
+  }
+  if (a.origin || b.origin) {
+    if (JSON.stringify(a.origin) !== JSON.stringify(b.origin)) return false;
+  }
+  return true;
+}
+
+/**
+ * True only for a live SSE confirmation/question card that is still awaiting a
+ * user decision. Historical `db-*` rows (which may roll off the top of the
+ * 1000-row window) and already-resolved cards must never be re-appended to the
+ * bottom of the conversation during a DB reload.
+ */
+export function isPendingLiveInteraction(m: ChatMessage): boolean {
+  if (m.id.startsWith("db-")) return false;
+  if (m.role === "tool_confirm") return m.confirmed === undefined;
+  if (m.role === "user_input") return m.input_answer === undefined;
+  return false;
+}
+
+/**
+ * Reconcile authoritative DB messages against the current live message list
+ * after a run ends (via `agent_end` or the background monitor).
+ *
+ * `dbMsgs` is always the ordered source of truth for persisted messages
+ * (including when a >1000-row session slides its window forward and drops old
+ * rows from the top). Never append stale `prev` items that fell off the window
+ * or live-streamed duplicates whose persisted copies already exist in `dbMsgs`.
+ */
+export function reconcileMessagesAfterReload(
+  dbMsgs: ChatMessage[],
+  prev: ChatMessage[],
+): ChatMessage[] {
+  if (dbMsgs.length === 0 && prev.length > 0) {
+    return prev.map((m) => (m.isStreaming ? { ...m, isStreaming: false } : m));
+  }
+
+  const prevById = new Map<string, ChatMessage>();
+  for (const m of prev) {
+    prevById.set(m.id, m);
+  }
+
+  // Reuse unchanged historical ChatMessage object references so React.memo
+  // skips re-rendering past turns and preserves already lazy-loaded images.
+  const stabilizedDb = dbMsgs.map((m) => {
+    const existing = prevById.get(m.id);
+    if (!existing) return m;
+    const hydrated =
+      m.lazy_images && !existing.lazy_images && existing.images?.length
+        ? { ...m, images: existing.images, lazy_images: false }
+        : m;
+    return sameMessagePayload(existing, hydrated) ? existing : hydrated;
+  });
+
+  // Only inspect the tail after the last user turn for live-only ephemeral cards
+  // (browser screenshots, errors, goal notices, in-flight task cards/results)
+  // that are not persisted to the messages table.
+  let prevLastUser = -1;
+  for (let i = prev.length - 1; i >= 0; i -= 1) {
+    if (prev[i].role === "user") {
+      prevLastUser = i;
+      break;
+    }
+  }
+  const prevTail = prevLastUser >= 0 ? prev.slice(prevLastUser + 1) : prev;
+
+  let dbLastUser = -1;
+  for (let i = stabilizedDb.length - 1; i >= 0; i -= 1) {
+    if (stabilizedDb[i].role === "user") {
+      dbLastUser = i;
+      break;
+    }
+  }
+  const dbTail = dbLastUser >= 0 ? stabilizedDb.slice(dbLastUser + 1) : stabilizedDb;
+
+  const dbConfirmIds = new Set(
+    stabilizedDb.map((m) => m.confirm_id).filter((id): id is string => Boolean(id)),
+  );
+  const dbTailHasScreenshot = dbTail.some((m) => m.role === "screenshot");
+  const dbTailHasCompress = dbTail.some((m) => m.role === "compress");
+  const dbTaskResultKeys = new Set(
+    stabilizedDb
+      .filter((m) => m.role === "task_result" && m.task_result)
+      .map((m) => `${m.task_result!.task_id}:${m.task_result!.run_id ?? ""}`),
+  );
+
+  const liveExtras: ChatMessage[] = [];
+  const addedIds = new Set(stabilizedDb.map((m) => m.id));
+
+  for (const m of prev) {
+    if (
+      isPendingLiveInteraction(m) &&
+      (!m.confirm_id || !dbConfirmIds.has(m.confirm_id)) &&
+      !addedIds.has(m.id)
+    ) {
+      liveExtras.push(m);
+      addedIds.add(m.id);
+    }
+  }
+
+  for (const m of prevTail) {
+    if (m.id.startsWith("db-") || addedIds.has(m.id)) continue;
+    if (m.role === "error") {
+      const dup = dbTail.some((d) => d.role === "error" && d.content === m.content);
+      if (!dup) {
+        liveExtras.push(m);
+        addedIds.add(m.id);
+      }
+      continue;
+    }
+    if (m.role === "screenshot" && m.id.startsWith("ss-") && m.images?.length && !dbTailHasScreenshot) {
+      liveExtras.push(m);
+      addedIds.add(m.id);
+      continue;
+    }
+    if (m.role === "task_result" && m.task_result) {
+      const key = `${m.task_result.task_id}:${m.task_result.run_id ?? ""}`;
+      if (!dbTaskResultKeys.has(key)) {
+        liveExtras.push(m);
+        addedIds.add(m.id);
+      }
+      continue;
+    }
+    if (m.role === "task_card") {
+      liveExtras.push(m);
+      addedIds.add(m.id);
+      continue;
+    }
+    if (m.role === "notice") {
+      if (m.id.startsWith("cc-") && dbTailHasCompress) continue;
+      liveExtras.push(m);
+      addedIds.add(m.id);
+    }
+  }
+
+  const next = liveExtras.length > 0 ? [...stabilizedDb, ...liveExtras] : stabilizedDb;
+  if (next.length === prev.length && next.every((m, idx) => m === prev[idx])) {
+    return prev;
+  }
+  return next;
+}

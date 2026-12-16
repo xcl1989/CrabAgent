@@ -31,6 +31,9 @@ declare global {
       collaborationBrowserNavigate?: (url: string) => Promise<void>;
       collaborationBrowserAction?: (action: "back" | "forward" | "reload" | "stop" | "computer-stop" | "computer-resume") => Promise<void>;
       onCollaborationBrowserState?: (callback: (state: { url: string; title: string; canGoBack: boolean; canGoForward: boolean; loading: boolean; paused?: boolean; localPreviewOrigins?: string[] }) => void) => void;
+      voiceFeedback?: (frame: import("../lib/voiceFeedback").Feedback) => void;
+      toggleVoice?: (enabled: boolean) => Promise<void>;
+      onVoiceState?: (callback: (data: { event: string; text?: string; id?: string; interrupt?: string; target?: import("../api/sessions").VoiceTarget }) => void) => () => void;
       macosComputerGetStatus?: () => Promise<{
         config: { inputEnabled: boolean; allowlist: string[] };
         permissions: { accessibility: boolean; screenRecording: boolean; secureInput: boolean; osVersion: string } | null;
@@ -44,6 +47,10 @@ declare global {
         error: string | null;
       }>;
       macosComputerOpenSettings?: (kind: "accessibility" | "screenRecording") => Promise<boolean>;
+      onMacosUserTakeover?: (callback: (data: { reason: string; ts: number }) => void) => () => void;
+      onComputerControlState?: (
+        callback: (state: { active: boolean; surface: "macos" | "browser"; action: string; label: string; ts?: number }) => void
+      ) => () => void;
     };
   }
 }

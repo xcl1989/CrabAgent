@@ -9,10 +9,12 @@ this module only validates budgets, audits, and relays typed requests.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 import uuid
 from typing import Any
 
+from crabagent.core.agent.tools import macos_target
 from crabagent.core.agent.tools.collaboration_browser import _bridge_request, _result
 from crabagent.core.agent.tools.registry import registry
 from crabagent.core.computer.audit import record_browser_event
@@ -25,15 +27,82 @@ _COORDINATE_SPENT = "coordinate_spent"
 
 
 def _clear_observation(context: Any) -> None:
+    context.metadata.pop(macos_target.KEY, None)
+    context.metadata.pop("_macos_visual_check", None)
     context.metadata.pop("_macos_batch_observation", None)
     context.metadata.pop("_macos_press_targets", None)
 
 
 async def _call_bridge(command: str, payload: dict[str, Any], context: Any) -> dict[str, Any]:
     session = get_session(context)
-    session.check(observe=command in {"macos_windows", "macos_observe", "macos_capture"})
+    session.check(observe=command in {"macos_windows", "macos_observe", "macos_observe_visual", "macos_capture"})
+    if context is not None and (
+        gate := context.metadata.get("_voice_control") or context.metadata.get("_voice_parent")
+    ):
+        await gate.dispatch()
+    if command == "macos_nav_commit":
+        gate = context.metadata["_voice_control"]
+        if gate.target_epoch != payload["previewEpoch"] or not macos_target.navigation():
+            raise RuntimeError("STALE_OBSERVATION: navigation cancelled")
+    elif "previewQuery" not in payload:
+        payload = macos_target.prepare(context, command, payload)
     with session.track():
         return await asyncio.to_thread(_bridge_request, command, payload, context=context)
+
+
+def _extract_press_targets(nodes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    targets: dict[str, dict[str, Any]] = {}
+    for node in nodes:
+        signature = node.pop("_pressSignature", None)
+        if isinstance(signature, dict):
+            ref = uuid.uuid4().hex
+            targets[ref] = signature
+            node["element_ref"] = ref
+    return targets
+
+
+def _format_visual_observation(
+    value: dict[str, Any], window_id: int, started: float, context: Any, *, prefix_text: str = ""
+) -> list[dict[str, Any]]:
+    data_url = value.pop("dataUrl", "")
+    pid = value.get("pid")
+    if not (
+        value.get("ok", True) is True
+        and isinstance(data_url, str)
+        and data_url.partition(",")[2]
+        and type(pid) is int
+        and pid > 0
+    ):
+        raise RuntimeError(str(value.get("error") or "CAPTURE_FAILED: missing window PID or screenshot"))
+    nodes = value.get("nodes")
+    targets = _extract_press_targets(nodes) if isinstance(nodes, list) else {}
+    stamp = (window_id, pid, time.monotonic())
+    context.metadata["_macos_batch_observation"] = stamp
+    context.metadata.pop("_macos_press_targets", None)
+    context.metadata.pop("_macos_visual_check", None)
+    frame = value.get("windowFrame")
+    if frame and value.get("windowId") == window_id:
+        context.metadata["_macos_visual_check"] = (
+            stamp, frame, hashlib.sha256(data_url.encode()).digest(), value.get("backend") == "macos-visual",
+            bool(value.get("somCount")),
+        )
+    if targets:
+        context.metadata["_macos_press_targets"] = targets
+    text = _result(macos_target.remember(context, value))
+    if isinstance(value, dict) and "windowFrame" in value:
+        frame = value["windowFrame"] or {}
+        ox, oy = frame.get("x", 0), frame.get("y", 0)
+        text += (
+            "\n\n[坐标说明] 截图 1 像素 == 窗口 1 逻辑点。推荐在 macos_act / macos_click 中传 "
+            'coord_space="window" 直接使用截图像素坐标（或用 coord_space="normalized" 传 0..1000 归一化坐标）；'
+            f'若使用默认 global 坐标：global_x = {ox} + 像素x，global_y = {oy} + 像素y。'
+        )
+    if prefix_text:
+        text = f"{prefix_text}\n\n[Post-action observation]\n{text}"
+    return [
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": data_url}, "mime": "image/jpeg"},
+    ]
 
 
 @registry.register(
@@ -91,24 +160,59 @@ async def macos_windows(context=None) -> str:
 @registry.register(
     name="macos_observe",
     description="Inspect a local macOS app window's accessibility tree (roles, labels, values, "
-    "frames) to plan clicks or typing on the user's behalf. Prefer macos_press_element when "
-    "a node has an element_ref. macOS "
+    "frames) to plan clicks or typing on the user's behalf. Set with_screenshot=true to get a "
+    "fused screenshot with Set-of-Mark (SoM) numbered boxes + AX tree in one call. Prefer "
+    "macos_press_element or macos_act when a node has an element_ref or relativeFrame. macOS "
     "accessibility permission must be granted on this machine.",
     parameters={
         "type": "object",
         "properties": {
             "window_id": {"type": "integer"},
             "pid": {"type": "integer"},
+            "with_screenshot": {
+                "type": "boolean",
+                "description": "When true, also capture the window with Set-of-Mark numbered badges in one call.",
+            },
+            "som": {
+                "type": "boolean",
+                "description": (
+                    "When with_screenshot=true, draw numbered Set-of-Mark boxes on "
+                    "interactive controls (default true)."
+                ),
+            },
         },
         "required": ["window_id", "pid"],
     },
     metadata={"source": "builtin", "category": "computer"},
 )
-async def macos_observe(window_id: int, pid: int, context=None) -> str:
+async def macos_observe(
+    window_id: int,
+    pid: int,
+    context=None,
+    with_screenshot: bool = False,
+    som: bool = True,
+) -> str | list[dict[str, Any]]:
     session = get_session(context)
     session.check(observe=True)
     started = time.monotonic()
     _clear_observation(context)
+    if with_screenshot:
+        try:
+            value = await _call_bridge("macos_observe_visual", {"windowId": window_id, "som": som}, context)
+        except Exception as exc:
+            if not _is_stale_error(exc):
+                session.failures += 1
+            await record_browser_event(
+                context, "action_result", action="macos_observe_visual", decision="failed", started=started
+            )
+            raise RuntimeError(str(exc)) from exc
+        if value.get("ok") is not True:
+            if not _is_stale_error(RuntimeError(str(value.get("error", "")))):
+                session.failures += 1
+            raise RuntimeError(str(value.get("error") or "CAPTURE_FAILED: visual observe failed"))
+        session.record(value, observe=True)
+        await record_browser_event(context, "observed", action="macos_observe_visual", decision="executed", url="")
+        return _format_visual_observation(value, window_id, started, context)
     try:
         value = await _call_bridge("macos_observe", {"windowId": window_id, "pid": pid}, context)
     except Exception as exc:
@@ -122,78 +226,105 @@ async def macos_observe(window_id: int, pid: int, context=None) -> str:
         if not _is_stale_error(RuntimeError(str(value.get("error", "")))):
             session.failures += 1
         return _result(value)
-    targets = {}
-    for node in value["nodes"]:
-        signature = node.pop("_pressSignature", None)
-        if isinstance(signature, dict):
-            ref = uuid.uuid4().hex
-            targets[ref] = signature
-            node["element_ref"] = ref
+    targets = _extract_press_targets(value["nodes"])
     session.record(value, observe=True)
-    context.metadata["_macos_batch_observation"] = (window_id, pid, started)
+    context.metadata["_macos_batch_observation"] = (window_id, pid, time.monotonic())
     context.metadata["_macos_press_targets"] = targets
     await record_browser_event(context, "observed", action="macos_observe", decision="executed", url="")
-    return _result(value)
+    return _result(macos_target.remember(context, value))
 
 
 @registry.register(
     name="macos_capture",
     description="Screenshot one local macOS app window (JPEG) to check UI state before or after "
-    "acting on the user's behalf. Requires Screen Recording permission.",
+    "acting on the user's behalf. Set som=true to overlay Set-of-Mark numbered boxes and return "
+    "interactive AX nodes alongside the image. Requires Screen Recording permission.",
     parameters={
         "type": "object",
-        "properties": {"window_id": {"type": "integer"}},
+        "properties": {
+            "window_id": {"type": "integer"},
+            "som": {"type": "boolean", "description": "Overlay numbered Set-of-Mark boxes on interactive elements."},
+        },
         "required": ["window_id"],
     },
     metadata={"source": "builtin", "category": "computer"},
 )
-async def macos_capture(window_id: int, context=None) -> list[dict[str, Any]]:
+async def macos_capture(window_id: int, context=None, som: bool = False) -> list[dict[str, Any]]:
     session = get_session(context)
     session.check(observe=True)
     started = time.monotonic()
     _clear_observation(context)
+    payload: dict[str, Any] = {"windowId": window_id}
+    if som:
+        payload["som"] = True
     try:
-        value = await _call_bridge("macos_capture", {"windowId": window_id}, context)
+        value = await _call_bridge("macos_capture", payload, context)
     except Exception as exc:
         if not _is_stale_error(exc):
             session.failures += 1
         await record_browser_event(context, "action_result", action="macos_capture", decision="failed", started=started)
         raise RuntimeError(str(exc)) from exc
-    data_url = value.pop("dataUrl", "")
-    pid = value.get("pid")
-    if (
-        value.get("ok") is True
-        and isinstance(data_url, str)
-        and data_url.partition(",")[2]
-        and type(pid) is int
-        and pid > 0
-    ):
-        session.record(value, observe=True)
-        context.metadata["_macos_batch_observation"] = (window_id, pid, started)
-    else:
+    try:
+        blocks = _format_visual_observation(value, window_id, started, context)
+    except RuntimeError:
         if not _is_stale_error(RuntimeError(str(value.get("error", "")))):
             session.failures += 1
-        raise RuntimeError(str(value.get("error") or "CAPTURE_FAILED: missing window PID or screenshot"))
+        raise
+    session.record(value, observe=True)
     await record_browser_event(context, "observed", action="macos_capture", decision="executed", url="")
-    text = _result(value)
-    if isinstance(value, dict) and "windowFrame" in value:
-        frame = value["windowFrame"] or {}
-        ox, oy = frame.get("x", 0), frame.get("y", 0)
-        text += (
-            "\n\n[坐标换算] 截图 1 像素 == 窗口 1 逻辑点。macos_click 需要全局屏幕坐标："
-            f"global_x = {ox} + 像素x，global_y = {oy} + 像素y。"
-        )
-    return [
-        {"type": "text", "text": text},
-        {"type": "image_url", "image_url": {"url": data_url}, "mime": "image/jpeg"},
-    ]
+    return blocks
 
 
 def _is_stale_error(exc: BaseException) -> bool:
     """Stale/coordination signals are recovered by re-observing, not page-action failures."""
     msg = str(exc)
     return any(
-        tag in msg for tag in ("STALE_OBSERVATION", "WINDOW_NOT_FRONTMOST", "WINDOW_NOT_FOUND", "APP_NOT_ALLOWLISTED")
+        tag in msg
+        for tag in (
+            "STALE_OBSERVATION",
+            "WINDOW_NOT_FRONTMOST",
+            "WINDOW_NOT_FOUND",
+            "APP_NOT_ALLOWLISTED",
+            "USER_TAKEOVER",
+        )
+    )
+
+
+async def _refresh_coordinates(context, window_id, pid):
+    """Only reuse expired coordinates after an identical, fresh, same-window image."""
+    meta = context.metadata
+    old = meta.get("_macos_batch_observation")
+    if not old or old[:2] != (window_id, pid) or len(old) != 3:
+        return None
+    age = time.monotonic() - old[2]
+    if age <= _OBSERVATION_TTL:
+        return None
+    saved = meta.get("_macos_visual_check")
+    if not saved or saved[0] != old:
+        return None
+    _, frame, digest, visual, som = saved
+    command = "macos_observe_visual" if visual else "macos_capture"
+    value = await _call_bridge(command, {"windowId": window_id, "som": som}, context)
+    if meta.get("_macos_batch_observation") != old or value.get("pid") != pid or value.get("windowId") != window_id:
+        raise RuntimeError("STALE_OBSERVATION: observation or window identity changed; action not sent")
+    if not value.get("ok") or not isinstance(value.get("dataUrl"), str) or not value["dataUrl"]:
+        raise RuntimeError("STALE_OBSERVATION: cannot verify the target image; action not sent")
+    get_session(context).record(value, observe=True)
+    await record_browser_event(context, "observed", action=command, decision="executed", url="")
+    if meta.get("_macos_batch_observation") != old:
+        raise RuntimeError("STALE_OBSERVATION: concurrent observation; action not sent")
+    if (
+        time.monotonic() - old[2] <= 90
+        and value.get("windowFrame") == frame
+        and hashlib.sha256(value["dataUrl"].encode()).digest() == digest
+    ):
+        # Do not renew element references: their lifetime is independent of image matching.
+        meta.pop("_macos_press_targets", None)
+        meta["_macos_batch_observation"] = (window_id, pid, time.monotonic())
+        return None
+    return _format_visual_observation(
+        value, window_id, time.monotonic(), context,
+        prefix_text="NOT_EXECUTED: 已更新快照，未执行旧坐标。请直接依据下图重新定位，无需重复截图。",
     )
 
 
@@ -305,13 +436,11 @@ async def _input_with_allow_flow(
 @registry.register(
     name="macos_click",
     description="Click inside a local macOS app window (buttons, links, list rows) to carry out "
-    "actions the user requested, e.g. operating a chat app to send a message. Coordinates are "
-    "GLOBAL screen points (origin = top-left of the main display). To convert from a "
-    "macos_capture image: capture is 1 pixel == 1 window point, so global = windowFrame.x/y + "
-    "pixel. The app must be allowlisted and frontmost — first-time control of a new app asks "
-    "the user to confirm automatically. A click spends the coordinate observation: another "
-    "click needs a fresh macos_observe / macos_capture, while macos_type / macos_key / "
-    "macos_scroll may follow directly.",
+    "actions the user requested, e.g. operating a chat app to send a message. Supports "
+    'coord_space="window" (direct screenshot pixel coords), "normalized" (0..1000), or default '
+    '"global" screen points. Prefer macos_act for multi-step sequences with automatic post-action '
+    "screenshots. The app must be allowlisted and frontmost — first-time control of a new app asks "
+    "the user to confirm automatically.",
     parameters={
         "type": "object",
         "properties": {
@@ -319,16 +448,23 @@ async def _input_with_allow_flow(
             "pid": {"type": "integer"},
             "x": {"type": "integer"},
             "y": {"type": "integer"},
+            "coord_space": {"type": "string", "enum": ["global", "window", "normalized"]},
         },
         "required": ["window_id", "pid", "x", "y"],
     },
     metadata={"source": "builtin", "category": "computer"},
 )
-async def macos_click(window_id: int, pid: int, x: int, y: int, context=None) -> str:
+async def macos_click(
+    window_id: int, pid: int, x: int, y: int, context=None, coord_space: str = "global"
+) -> str | list[dict[str, Any]]:
     session = get_session(context)
     started = time.monotonic()
+    if refreshed := await _refresh_coordinates(context, window_id, pid):
+        return refreshed
     payload = _input_preconditions(context, window_id, pid)
     payload.update(x=x, y=y)
+    if coord_space and coord_space != "global":
+        payload["coordSpace"] = coord_space
     try:
         value = await _input_with_allow_flow("macos_click", payload, context, "macos_click", started)
     except Exception as exc:
@@ -354,9 +490,15 @@ def _register_input_tool(
     by the caller's _input_preconditions call inside the builder).
     """
 
-    async def _tool(context=None, **params: Any) -> str:
+    async def _tool(context=None, **params: Any) -> str | list[dict[str, Any]]:
         session = get_session(context)
         started = time.monotonic()
+        if name != "macos_press_element":
+            observed = context.metadata.get("_macos_batch_observation")
+            if "pid" not in params and observed and observed[0] == params.get("window_id"):
+                params["pid"] = observed[1]
+            if refreshed := await _refresh_coordinates(context, params.get("window_id"), params.get("pid")):
+                return refreshed
         payload = payload_builder(params, context)
         try:
             value = await _input_with_allow_flow(name, payload, context, name, started)
@@ -404,14 +546,14 @@ _COORD_POINT = {
     "pid": {"type": "integer"},
     "x": {"type": "integer"},
     "y": {"type": "integer"},
+    "coord_space": {"type": "string", "enum": ["global", "window", "normalized"]},
 }
 _POINT_REQUIRED = ["window_id", "pid", "x", "y"]
 
 _GLOBAL_POINTS_NOTE = (
-    " Coordinates are GLOBAL screen points (origin = top-left of the main display). "
-    "To convert from a macos_capture image: capture is 1 pixel == 1 window point, so "
-    "global = windowFrame.x/y + pixel. The app must be allowlisted and frontmost — "
-    "first-time control of a new app asks the user to confirm automatically."
+    ' Coordinates default to GLOBAL screen points; pass coord_space="window" for direct '
+    'screenshot pixel coords or "normalized" for 0..1000 window-relative coords. The app must '
+    "be allowlisted and frontmost — first-time control asks the user to confirm automatically."
 )
 
 
@@ -419,6 +561,8 @@ def _point_payload_builder():
     def build(params: dict[str, Any], context: Any) -> dict[str, Any]:
         payload = _input_preconditions(context, params["window_id"], params["pid"])
         payload.update(pid=params["pid"], x=params["x"], y=params["y"])
+        if params.get("coord_space") and params["coord_space"] != "global":
+            payload["coordSpace"] = params["coord_space"]
         return payload
 
     return build
@@ -436,6 +580,8 @@ def _drag_payload_builder():
         )
         if params.get("button") and params["button"] != "left":
             payload["button"] = params["button"]
+        if params.get("coord_space") and params["coord_space"] != "global":
+            payload["coordSpace"] = params["coord_space"]
         return payload
 
     return build
@@ -479,6 +625,7 @@ _register_input_tool(
         "y": {"type": "integer"},
         "x2": {"type": "integer"},
         "y2": {"type": "integer"},
+        "coord_space": {"type": "string", "enum": ["global", "window", "normalized"]},
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
     },
     ["window_id", "pid", "x", "y", "x2", "y2"],
@@ -756,3 +903,285 @@ async def macos_click_and_type(window_id: int, pid: int, x: int, y: int, text: s
     # The click consumed the observation. Only this compound action may continue.
     typed = await _type_input({"windowId": window_id, "pid": observation[1]}, text, context)
     return _result({"click": click, "type": typed, "needs_observation": True})
+
+
+@registry.register(
+    name="macos_act",
+    description="Execute a 1..6 step macro sequence inside a local macOS app window in one fast "
+    "roundtrip (click, double_click, right_click, move, drag, press_element, type, key, scroll, "
+    'wait). Defaults to coord_space="window" (direct screenshot pixel coords — no manual '
+    "windowFrame addition needed) and observe_after=true (automatically returns the fresh "
+    "Set-of-Mark screenshot and AX nodes after the sequence completes, saving a separate capture "
+    "turn). The post-action screenshot waits for the page to settle (two identical frames, up to "
+    "3s) and reports settledMs; settled=false means it gave up waiting. A settled frame can still "
+    "show a loading spinner — inspect the image, and if content is still loading use a wait step "
+    "and re-observe before deciding anything. Stops immediately if the user moves the physical "
+    "mouse or double-presses Esc.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "window_id": {"type": "integer"},
+            "pid": {"type": "integer"},
+            "coord_space": {
+                "type": "string",
+                "enum": ["window", "global", "normalized"],
+                "description": 'Coordinate space for pointer steps (default "window": direct screenshot pixel coords).',
+            },
+            "observe_after": {
+                "type": "boolean",
+                "description": (
+                    "Automatically return a fresh SoM screenshot + AX nodes after "
+                    "the sequence (default true)."
+                ),
+            },
+            "som": {
+                "type": "boolean",
+                "description": "Draw Set-of-Mark numbered boxes on the post-action screenshot (default true).",
+            },
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 6,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "enum": [
+                                "click",
+                                "double_click",
+                                "right_click",
+                                "move",
+                                "drag",
+                                "press_element",
+                                "type",
+                                "key",
+                                "scroll",
+                                "wait",
+                            ],
+                        },
+                        "x": {"type": "integer"},
+                        "y": {"type": "integer"},
+                        "x2": {"type": "integer"},
+                        "y2": {"type": "integer"},
+                        "element_ref": {"type": "string"},
+                        "text": {"type": "string"},
+                        "key": {"type": "string"},
+                        "amount": {"type": "integer"},
+                        "duration_ms": {"type": "integer"},
+                        "coord_space": {"type": "string", "enum": ["window", "global", "normalized"]},
+                    },
+                    "required": ["type"],
+                },
+            },
+        },
+        "required": ["window_id", "pid", "steps"],
+    },
+    metadata={"source": "builtin", "category": "computer"},
+)
+async def macos_act(
+    window_id: int,
+    pid: int,
+    steps: list[dict[str, Any]],
+    context=None,
+    coord_space: str = "window",
+    observe_after: bool = True,
+    som: bool = True,
+    observation_id: str | None = None,
+) -> str | list[dict[str, Any]]:
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 6:
+        raise ValueError("steps must contain between 1 and 6 actions")
+    if context is not None and context.metadata.get("_voice_control") and len(steps) > 1:
+        raise ValueError("语音操作每次 macos_act 只允许一个步骤，以便用户随时插话。请分步执行。")
+    if observation_id is not None or any(
+        s.get("type") == "click_target" or "target" in s or "expect" in s for s in steps
+    ):
+        if len(steps) != 1 or coord_space != "window" or not macos_target.current(context):
+            raise ValueError("Semantic preview requires one step and a fresh voice observation")
+        payload = _input_preconditions(context, window_id, pid, consume=False)
+        started = time.monotonic()
+        session = get_session(context)
+        result = await macos_target.preview(context, payload, observation_id, steps[0], _call_bridge, _OBSERVATION_TTL)
+        post = result.pop("postObservation", None)
+        detail = result.pop("detail", None)
+        decision = result["execution"]
+        session.record(result, observe=decision == "not_executed")
+        await record_browser_event(context, "action_result", action="macos_act", decision=decision, started=started)
+        _clear_observation(context)
+        if post and post.get("pid") == pid and post.get("windowId") == window_id:
+            return _format_visual_observation(post, window_id, started, context, prefix_text=_result(result))
+        if isinstance(detail, str) and detail.startswith("data:image/jpeg;base64,"):
+            return [
+                {"type": "text", "text": _result(result)},
+                {"type": "image_url", "image_url": {"url": detail}, "mime": "image/jpeg"},
+            ]
+        return _result(result)
+    session = get_session(context)
+    started = time.monotonic()
+    has_coord_or_press = any(
+        s.get("type") in {"click", "double_click", "right_click", "move", "drag", "press_element"} for s in steps
+    )
+    if has_coord_or_press and not any(s.get("type") == "press_element" for s in steps):
+        if refreshed := await _refresh_coordinates(context, window_id, pid):
+            return refreshed
+    targets = context.metadata.get("_macos_press_targets", {}) if context is not None else {}
+    payload = _input_preconditions(context, window_id, pid, consume=has_coord_or_press)
+
+    resolved_steps: list[dict[str, Any]] = []
+    for step in steps:
+        item = dict(step)
+        if item.get("type") == "press_element":
+            ref = item.pop("element_ref", None)
+            sig = targets.get(ref) if isinstance(ref, str) else None
+            if not sig:
+                raise RuntimeError("STALE_OBSERVATION: use an element_ref from a fresh macos_observe")
+            item["signature"] = sig
+        if item.get("type") == "type" and isinstance(item.get("text"), str):
+            item["text"] = item["text"][:10_000]
+        if item.get("type") == "scroll" and isinstance(item.get("amount"), int):
+            item["amount"] = max(-2000, min(2000, item["amount"]))
+        if "coord_space" in item:
+            item["coordSpace"] = item.pop("coord_space")
+        resolved_steps.append(item)
+
+    payload.update(
+        steps=resolved_steps,
+        coordSpace=coord_space,
+        observeAfter=observe_after,
+        som=som,
+    )
+    try:
+        value = await _input_with_allow_flow("macos_act", payload, context, "macos_act", started)
+    except Exception as exc:
+        if not _is_stale_error(exc):
+            session.failures += 1
+        await record_browser_event(context, "action_result", action="macos_act", decision="failed", started=started)
+        raise RuntimeError(str(exc)) from exc
+
+    post_obs = value.pop("postObservation", None) if isinstance(value, dict) else None
+    decision = value.get("status", "executed" if value.get("ok") is True else "failed")
+    if value.get("status") != "takeover":
+        session.record({**value, "status": decision})
+    await record_browser_event(context, "action_result", action="macos_act", decision=decision, started=started)
+
+    if isinstance(post_obs, dict) and post_obs.get("dataUrl"):
+        summary = _result({**value, "needs_observation": False})
+        try:
+            return _format_visual_observation(post_obs, window_id, time.monotonic(), context, prefix_text=summary)
+        except RuntimeError:
+            pass
+    return _result(value)
+
+
+@registry.register(
+    name="macos_annotate",
+    description="Draw clean, transparent click-through visual annotations directly on the user's "
+    "Mac screen (boxes, highlights, circles, and frosted summary cards) without touching their "
+    "mouse or keyboard. IMPORTANT BEST PRACTICES: "
+    "(1) When boxing or highlighting text/paragraphs inside a window, ALWAYS pass `window_id` plus "
+    "`match_text` (and optional `match_end_text` for multi-line paragraphs) — macOS on-device "
+    "Vision OCR automatically snaps the box to the EXACT text pixel bounds instead of guessing coordinates! "
+    "(2) When writing a multi-point summary or note in a blank margin, ALWAYS use ONE `kind=\"card\"` "
+    "with `title`, `bullets` (or `body`), and optional `footer` — NEVER stack multiple `kind=\"text\"` pills! "
+    "Pass an empty list `[]` to clear existing annotations. Users can also double-press Esc anytime to dismiss.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "window_id": {
+                "type": "integer",
+                "description": (
+                    "Target window ID (required for Vision OCR match_text snapping "
+                    "and window/normalized coords)."
+                ),
+            },
+            "coord_space": {
+                "type": "string",
+                "enum": ["window", "global", "normalized"],
+                "description": 'Coordinate space when using explicit x/y (default "window" if window_id is given).',
+            },
+            "ttl_seconds": {
+                "type": "number",
+                "description": "Seconds before auto-dismiss (1..120; default 15 for highlights, 30 for summary cards).",
+            },
+            "annotations": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["box", "highlight", "circle", "card", "text"],
+                            "description": (
+                                '"box"/"highlight"/"circle" for marking UI/text; '
+                                '"card" for rich multi-line summary notes.'
+                            ),
+                        },
+                        "match_text": {
+                            "type": "string",
+                            "description": (
+                                "Preferred for text/paragraph boxes: starting text substring "
+                                "to snap via macOS Vision OCR."
+                            ),
+                        },
+                        "match_end_text": {
+                            "type": "string",
+                            "description": (
+                                "Optional ending text substring to box an entire multi-line "
+                                "paragraph from match_text through match_end_text."
+                            ),
+                        },
+                        "x": {"type": "integer", "description": "Fallback or card anchor X coordinate."},
+                        "y": {"type": "integer", "description": "Fallback or card anchor Y coordinate."},
+                        "width": {"type": "integer", "description": "Box width or card width (default 304 for card)."},
+                        "height": {"type": "integer", "description": "Box height (auto-calculated for card)."},
+                        "label": {"type": "string", "description": "Short tag badge for box/circle/highlight."},
+                        "title": {"type": "string", "description": 'Card header title (for kind="card").'},
+                        "body": {"type": "string", "description": 'Card paragraph text (for kind="card" or "text").'},
+                        "bullets": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": 'Bullet list items (for kind="card", up to 10 items).',
+                        },
+                        "footer": {
+                            "type": "string",
+                            "description": 'Optional tinted takeaway/warning footer bar (for kind="card").',
+                        },
+                        "color": {
+                            "type": "string",
+                            "enum": ["blue", "orange", "green", "red", "purple", "neutral"],
+                            "description": "Accent color theme (e.g. blue=info, green=key fact, orange/red=warning).",
+                        },
+                    },
+                },
+            },
+        },
+        "required": ["annotations"],
+    },
+    metadata={"source": "builtin", "category": "computer"},
+)
+async def macos_annotate(
+    annotations: list[dict[str, Any]],
+    context=None,
+    window_id: int | None = None,
+    coord_space: str | None = None,
+    ttl_seconds: float | None = None,
+) -> str:
+    if not annotations:
+        value = await _call_bridge("macos_overlay_clear", {}, context)
+        return _result(value)
+    if len(annotations) > 12:
+        raise ValueError("annotations supports at most 12 items")
+    space = coord_space or ("window" if window_id is not None else "global")
+    has_card = any((a.get("kind") or "").lower() == "card" for a in annotations)
+    default_ttl = 30.0 if has_card else 15.0
+    effective_ttl = max(1.0, min(120.0, float(default_ttl if ttl_seconds is None else ttl_seconds)))
+    payload: dict[str, Any] = {
+        "annotations": annotations,
+        "coordSpace": space,
+        "ttlSeconds": effective_ttl,
+    }
+    if window_id is not None:
+        payload["windowId"] = window_id
+    value = await _call_bridge("macos_overlay_annotate", payload, context)
+    return _result(value)

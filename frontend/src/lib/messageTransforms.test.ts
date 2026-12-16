@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SSEEvent } from "../api/events";
 import { ChatMessage } from "../types/ChatMessage";
-import { dbMessagesToChat, sseEventToMessages } from "./messageTransforms";
+import { dbMessagesToChat, reconcileMessagesAfterReload, sseEventToMessages } from "./messageTransforms";
 
 function resultCard(runId: number): ChatMessage {
   return {
@@ -318,5 +318,165 @@ describe("thinking_delta streaming lifecycle", () => {
       msgs,
     );
     expect(afterTool[0].isStreaming).toBe(false);
+  });
+});
+
+describe("reconcileMessagesAfterReload", () => {
+  it("does not splice evicted sliding-window history or live duplicates onto the bottom", () => {
+    // Regression: when a >1000-row session finishes a turn, older rows roll off
+    // the top of GET /messages?limit=1000 so dbTotal < prevTotal. Previously the
+    // fallback appended every prev message whose id was missing from dbMsgs —
+    // teleporting ancient dropped rows + headless live duplicates to the end.
+    const keptOldUser: ChatMessage = { id: "db-104", role: "user", content: "earlier turn" };
+    const keptOldStats: ChatMessage = {
+      id: "db-105", role: "stats", content: "",
+      stats: { elapsed: 133, model: "glm-5.3-flash", tokens: 322195, iterations: 2 },
+    };
+    const currentUser: ChatMessage = { id: "db-106", role: "user", content: "重新pipinstall-e构建打包" };
+
+    const prev: ChatMessage[] = [
+      // Ancient rows that will fall off the top of the 1000-row window
+      { id: "db-100", role: "stats", content: "", stats: { elapsed: 2397.9, model: "glm-5.3-flash", tokens: 154716, iterations: 18 } },
+      { id: "db-101", role: "user", content: "你可以用7897端口进行下载安装" },
+      { id: "db-102-text", role: "assistant", content: "好的，使用本地代理重新打包：" },
+      { id: "db-103", role: "tool_result", tool_call_id: "old-c1", content: "x".repeat(5000) },
+      keptOldUser,
+      keptOldStats,
+      currentUser,
+      // Live SSE items from the just-finished turn
+      { id: "s-1", role: "assistant", content: "收到，执行完整流程：" },
+      { id: "tc-new1", role: "tool_call", tool_call_id: "new1", content: JSON.stringify({ name: "bash", arguments: { command: "build" } }) },
+      { id: "tr-new1", role: "tool_result", tool_call_id: "new1", content: "ok" },
+      { id: "s-2", role: "assistant", content: "✅ 完整流程一次通过" },
+      { id: "stats-1", role: "stats", content: "", stats: { elapsed: 128.6, model: "glm-5.3-flash", tokens: 324147, iterations: 2 } },
+    ];
+
+    const dbMsgs: ChatMessage[] = [
+      { ...keptOldUser },
+      { ...keptOldStats, stats: { ...keptOldStats.stats! } },
+      { ...currentUser },
+      { id: "db-107-think", role: "thinking", content: "思考过程 19 字" },
+      { id: "db-107-text", role: "assistant", content: "收到，执行完整流程：" },
+      { id: "db-108-tc", role: "tool_call", tool_call_id: "new1", content: JSON.stringify({ name: "bash", arguments: { command: "build" } }) },
+      { id: "db-108", role: "tool_result", tool_call_id: "new1", content: "ok" },
+      { id: "db-109-think", role: "thinking", content: "思考过程 19 字" },
+      { id: "db-109-text", role: "assistant", content: "✅ 完整流程一次通过" },
+      { id: "db-110", role: "stats", content: "", stats: { elapsed: 128.6, model: "glm-5.3-flash", tokens: 324147, iterations: 2 } },
+    ];
+
+    const merged = reconcileMessagesAfterReload(dbMsgs, prev);
+    expect(merged.map((m) => m.id)).toEqual(dbMsgs.map((m) => m.id));
+    // Unchanged historical messages reuse their exact object references for React.memo
+    expect(merged[0]).toBe(keptOldUser);
+    expect(merged[1]).toBe(keptOldStats);
+    expect(merged[2]).toBe(currentUser);
+  });
+
+  it("returns the exact prev array reference when nothing changed", () => {
+    const prev: ChatMessage[] = [
+      { id: "db-1", role: "user", content: "hi" },
+      { id: "db-2", role: "assistant", content: "hello" },
+    ];
+    const dbMsgs: ChatMessage[] = [
+      { id: "db-1", role: "user", content: "hi" },
+      { id: "db-2", role: "assistant", content: "hello" },
+    ];
+    expect(reconcileMessagesAfterReload(dbMsgs, prev)).toBe(prev);
+  });
+
+  it("hydrates stripped lazy images from already-loaded prev messages", () => {
+    const prev: ChatMessage[] = [
+      { id: "db-10", role: "user", content: "look", images: ["data:image/png;base64,AAA"], lazy_images: false, db_message_id: 10 },
+      { id: "s-1", role: "assistant", content: "nice" },
+    ];
+    const dbMsgs: ChatMessage[] = [
+      { id: "db-10", role: "user", content: "look", lazy_images: true, db_message_id: 10 },
+      { id: "db-11", role: "assistant", content: "nice" },
+    ];
+    const merged = reconcileMessagesAfterReload(dbMsgs, prev);
+    expect(merged[0]).toBe(prev[0]);
+    expect(merged[0].images).toEqual(["data:image/png;base64,AAA"]);
+    expect(merged[0].lazy_images).toBe(false);
+  });
+
+  it("preserves live-only error and browser screenshot from the latest turn only", () => {
+    const prev: ChatMessage[] = [
+      { id: "db-1", role: "user", content: "turn 1" },
+      { id: "e-old", role: "error", content: "stale error from turn 1" },
+      { id: "db-2", role: "user", content: "turn 2" },
+      { id: "ss-live", role: "screenshot", content: "", images: ["data:image/png;base64,BBB"] },
+      { id: "e-new", role: "error", content: "provider timeout" },
+      { id: "retry-1", role: "retry", content: "" },
+    ];
+    const dbMsgs: ChatMessage[] = [
+      { id: "db-1", role: "user", content: "turn 1" },
+      { id: "db-2", role: "user", content: "turn 2" },
+    ];
+    const merged = reconcileMessagesAfterReload(dbMsgs, prev);
+    expect(merged.map((m) => m.id)).toEqual(["db-1", "db-2", "ss-live", "e-new"]);
+  });
+
+  it("does not duplicate live screenshot when DB already persisted one for the latest turn", () => {
+    const prev: ChatMessage[] = [
+      { id: "db-2", role: "user", content: "draw a cat" },
+      { id: "ss-live", role: "screenshot", content: "", images: ["data:image/png;base64,CAT"] },
+    ];
+    const dbMsgs: ChatMessage[] = [
+      { id: "db-2", role: "user", content: "draw a cat" },
+      { id: "db-3", role: "screenshot", content: "", lazy_images: true, db_message_id: 3 },
+    ];
+    const merged = reconcileMessagesAfterReload(dbMsgs, prev);
+    expect(merged.map((m) => m.id)).toEqual(["db-2", "db-3"]);
+  });
+
+  it("preserves pending interactive cards and unpersisted task results without duplicating persisted ones", () => {
+    const prev: ChatMessage[] = [
+      { id: "db-1", role: "user", content: "run task" },
+      { id: "cf-1", role: "tool_confirm", content: "", confirm_id: "c1", tool_name: "bash" },
+      { id: "tr-card", role: "task_result", content: "done", task_result: { task_id: 7, title: "t", status: "done", run_id: 99 } },
+    ];
+    const dbMsgs: ChatMessage[] = [
+      { id: "db-1", role: "user", content: "run task" },
+    ];
+    const merged = reconcileMessagesAfterReload(dbMsgs, prev);
+    expect(merged.map((m) => m.id)).toEqual(["db-1", "cf-1", "tr-card"]);
+
+    const dbWithBoth: ChatMessage[] = [
+      { id: "db-1", role: "user", content: "run task" },
+      { id: "db-2", role: "tool_confirm", content: "", confirm_id: "c1", tool_name: "bash", confirmed: true },
+      { id: "db-3", role: "task_result", content: "done", task_result: { task_id: 7, title: "t", status: "done", run_id: 99 } },
+    ];
+    const merged2 = reconcileMessagesAfterReload(dbWithBoth, prev);
+    expect(merged2.map((m) => m.id)).toEqual(["db-1", "db-2", "db-3"]);
+  });
+
+  it("never resurrects evicted historical db-* tool_confirm or resolved confirmation cards at the bottom", () => {
+    const prev: ChatMessage[] = [
+      // Historical tool_confirm rows that rolled off the top of the 1000-row window
+      { id: "db-50", role: "tool_confirm", content: "", confirm_id: "old-c1", tool_name: "bash", confirmed: true },
+      { id: "db-51", role: "tool_confirm", content: "", confirm_id: "old-c2", tool_name: "bash" },
+      { id: "db-100", role: "user", content: "重新pipinstall-e构建打包" },
+      // Already-resolved live confirmation from this turn whose row was not returned
+      { id: "cf-resolved", role: "tool_confirm", content: "", confirm_id: "c-res", tool_name: "bash", confirmed: true },
+      { id: "in-answered", role: "user_input", content: "q?", confirm_id: "i-res", input_answer: "yes" },
+      { id: "s-1", role: "assistant", content: "完成" },
+    ];
+    const dbMsgs: ChatMessage[] = [
+      { id: "db-100", role: "user", content: "重新pipinstall-e构建打包" },
+      { id: "db-101", role: "assistant", content: "完成" },
+      { id: "db-102", role: "stats", content: "", stats: { elapsed: 130.1, model: "glm-5.3-flash", tokens: 326988, iterations: 2 } },
+    ];
+    const merged = reconcileMessagesAfterReload(dbMsgs, prev);
+    expect(merged.map((m) => m.id)).toEqual(["db-100", "db-101", "db-102"]);
+  });
+
+  it("keeps finalized prev messages if DB reload returns unexpectedly empty", () => {
+    const prev: ChatMessage[] = [
+      { id: "u-1", role: "user", content: "hi" },
+      { id: "s-1", role: "assistant", content: "partial", isStreaming: true },
+    ];
+    const merged = reconcileMessagesAfterReload([], prev);
+    expect(merged).toHaveLength(2);
+    expect(merged[1].isStreaming).toBe(false);
   });
 });

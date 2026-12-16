@@ -4,7 +4,7 @@ import { SSEEvent } from "../api/events";
 import { Session, Message } from "../api/sessions";
 import * as sessionsApi from "../api/sessions";
 import { AgentMonitorInfo } from "../api/monitor";
-import { sseEventToMessages, dbMessagesToChat } from "../lib/messageTransforms";
+import { sseEventToMessages, dbMessagesToChat, isPendingLiveInteraction, reconcileMessagesAfterReload } from "../lib/messageTransforms";
 import { ImageLoadQueue } from "../lib/imageLoadQueue";
 import { useSSE } from "./useSSE";
 
@@ -12,7 +12,28 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSession, setActiveSession] = useState<Session | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [sending, setSending] = useState(false);
+  const [sending, setSendingState] = useState(false);
+  const sendingRef = useRef(false);
+  // Incremented each time a new run starts (sending: false -> true) so any
+  // delayed post-run DB reload from a previous turn is discarded instead of
+  // clobbering the new turn's optimistic/streaming messages.
+  const runEpochRef = useRef(0);
+  const setSending = useCallback((value: boolean | ((prev: boolean) => boolean)) => {
+    if (typeof value === "boolean") {
+      const wasSending = sendingRef.current;
+      sendingRef.current = value;
+      if (value && !wasSending) runEpochRef.current += 1;
+      setSendingState(value);
+      return;
+    }
+    setSendingState((prev) => {
+      const next = value(prev);
+      const wasSending = sendingRef.current;
+      sendingRef.current = next;
+      if (next && !wasSending) runEpochRef.current += 1;
+      return next;
+    });
+  }, []);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [activeBranch, setActiveBranch] = useState<string>("main");
   const [replaying, setReplaying] = useState(false);
@@ -58,7 +79,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
     setSending(false);
     setReplaying(false);
     return viewRequestRef.current.signal;
-  }, []);
+  }, [setSending]);
 
   const flushSubEvents = useCallback(() => {
     subFlushTimerRef.current = null;
@@ -100,7 +121,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       ...dbMessages,
       ...liveMessages.filter(
         (message) =>
-          (message.role === "tool_confirm" || message.role === "user_input") &&
+          isPendingLiveInteraction(message) &&
           !dbMessages.some((dbMessage) => dbMessage.confirm_id === message.confirm_id),
       ),
     ],
@@ -320,6 +341,13 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       }
       if (event.type === "agent_end") {
         setSending(false);
+        // Flush any buffered sub-agent events before appending stats / syncing
+        // from DB so their 200ms timer cannot fire after the 150ms DB reload.
+        if (subFlushTimerRef.current) {
+          clearTimeout(subFlushTimerRef.current);
+          subFlushTimerRef.current = null;
+        }
+        flushSubEvents();
         const stats = {
           elapsed: (event.data.elapsed_seconds as number) || 0,
           model: (event.data.model as string) || "",
@@ -340,63 +368,36 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
         const sid = activeSessionRef.current?.session_id;
         if (sid) {
           const reloadSeq = loadSeqRef.current;
+          const reloadEpoch = runEpochRef.current;
           const signal = viewRequestRef.current?.signal;
           setTimeout(async () => {
-            if (signal?.aborted || reloadSeq !== loadSeqRef.current) return;
+            if (
+              signal?.aborted ||
+              reloadSeq !== loadSeqRef.current ||
+              reloadEpoch !== runEpochRef.current ||
+              sendingRef.current
+            ) {
+              return;
+            }
             let msgs: Message[];
             try {
               msgs = await sessionsApi.getMessages(sid, 1000, true, signal);
             } catch {
               return; // transient failure — the next load will retry
             }
-            // A session switch (or a newer load) supersedes this delayed reload.
-            // Applying it anyway painted another conversation's messages.
-            if (reloadSeq !== loadSeqRef.current || activeSessionRef.current?.session_id !== sid) return;
+            // A session switch, newer load, or newly started turn supersedes
+            // this delayed reload.
+            if (
+              reloadSeq !== loadSeqRef.current ||
+              reloadEpoch !== runEpochRef.current ||
+              sendingRef.current ||
+              activeSessionRef.current?.session_id !== sid
+            ) {
+              return;
+            }
             const dbMsgs = dbMessagesToChat(msgs);
             populateSubAgentContents(dbMsgs);
-            setMessages((prev) => {
-              const sameShape =
-                dbMsgs.length === prev.length &&
-                dbMsgs.every(
-                  (m, idx) =>
-                    m.role === prev[idx]?.role &&
-                    (m.content?.length || 0) === (prev[idx]?.content?.length || 0) &&
-                    (m.role !== "memory_references" ||
-                      (m.id === prev[idx].id && JSON.stringify(m.memory_references) === JSON.stringify(prev[idx].memory_references))),
-                );
-              if (sameShape) return prev;
-
-              // ID stability: when DB messages have the same role sequence as
-              // live messages, preserve the live IDs to avoid React key changes
-              // and the resulting full unmount/remount cascade (which freezes
-              // the UI for 1-2s on large conversations with code blocks).
-              const sameRoleSequence =
-                dbMsgs.length === prev.length &&
-                dbMsgs.every((m, idx) => m.role === prev[idx]?.role);
-              if (sameRoleSequence) {
-                return dbMsgs.map((m, idx) => ({
-                  ...m,
-                  id: m.role === "memory_references" ? m.id : prev[idx].id,
-                  isStreaming: false,
-                }));
-              }
-
-              const dbTotal = dbMsgs.reduce((s, m) => s + (m.content?.length || 0), 0);
-              const prevTotal = prev.reduce((s, m) => s + (m.content?.length || 0), 0);
-              const dbHasScreenshots = dbMsgs.some((m) => m.role === "screenshot");
-              const liveOnly = dbHasScreenshots
-                ? []
-                : prev.filter((m) => m.role === "screenshot" && m.images?.length);
-              const merged = dbTotal >= prevTotal
-                ? [...dbMsgs, ...liveOnly]
-                : (() => {
-                    const dbIds = new Set(dbMsgs.map((m) => m.id));
-                    const retained = prev.filter((m) => m.role !== "memory_references" && !dbIds.has(m.id));
-                    return [...dbMsgs, ...retained.filter((m) => !dbMsgs.some((d) => d.id === m.id))];
-                  })();
-              return merged;
-            });
-
+            setMessages((prev) => reconcileMessagesAfterReload(dbMsgs, prev));
           }, 150);
         }
       }
@@ -413,7 +414,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       setMessages((prev) => sseEventToMessages(event, prev));
       onEventRef.current?.(event);
     },
-    [populateSubAgentContents]  // stable — no more workspace/onEvent deps
+    [populateSubAgentContents, flushSubEvents, setSending]  // stable — no more workspace/onEvent deps
   );
 
   const handleSSEReconnect = useCallback(() => {
@@ -517,32 +518,21 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
         const activeSid = activeSessionRef.current?.session_id;
         if (activeSid && finished.includes(activeSid)) {
           setSending(false);
+          const reloadSeq = loadSeqRef.current;
+          const reloadEpoch = runEpochRef.current;
           const msgs = await sessionsApi.getMessages(activeSid).catch(() => null);
-          // Drop the reload if it failed, or if the user switched sessions while
-          // it was in flight (it would otherwise repaint another conversation).
-          if (msgs && activeSessionRef.current?.session_id === activeSid) {
+          // Drop the reload if it failed, or if the user switched sessions or
+          // started a new turn while it was in flight.
+          if (
+            msgs &&
+            reloadSeq === loadSeqRef.current &&
+            reloadEpoch === runEpochRef.current &&
+            !sendingRef.current &&
+            activeSessionRef.current?.session_id === activeSid
+          ) {
             const chatMsgs = dbMessagesToChat(msgs);
             populateSubAgentContents(chatMsgs);
-            setMessages((prev) => {
-              // Skip replacement if shape is identical to avoid unnecessary churn
-              const sameShape =
-                chatMsgs.length === prev.length &&
-                chatMsgs.every(
-                  (m, idx) =>
-                    m.role === prev[idx]?.role &&
-                    (m.content?.length || 0) === (prev[idx]?.content?.length || 0),
-                );
-              if (sameShape) return prev;
-
-              const dbTotal = chatMsgs.reduce((s, m) => s + (m.content?.length || 0), 0);
-              const prevTotal = prev.reduce((s, m) => s + (m.content?.length || 0), 0);
-              const dbHasScreenshots = chatMsgs.some((m) => m.role === "screenshot");
-              const liveOnly = dbHasScreenshots
-                ? []
-                : prev.filter((m) => m.role === "screenshot" && m.images?.length);
-              return dbTotal >= prevTotal ? [...chatMsgs, ...liveOnly] : prev;
-            });
-
+            setMessages((prev) => reconcileMessagesAfterReload(chatMsgs, prev));
           }
         }
 
@@ -555,7 +545,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
     }, 5000); // Check every 5 seconds
 
     return () => clearInterval(interval);
-  }, [workspace, populateSubAgentContents]);
+  }, [workspace, populateSubAgentContents, setSending]);
 
   const selectSessionById = useCallback(
     async (sessionId: string, selectedModel: string, models: { id: string }[]) => {

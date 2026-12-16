@@ -98,7 +98,8 @@ async function run() {
     assert.ok(!first.text.includes('secret123'));
     assert.equal(first.protocol_version, 1);
     assert.equal(first.runtime_id, 'browser:collaboration');
-    assert.ok(!first.elements.some((e) => e.text === 'Iframe action' || e.text === 'Shadow action'));
+    assert.ok(first.elements.some((e) => e.text === 'Shadow action'), 'open Shadow DOM button should be discovered');
+    assert.ok(first.elements.some((e) => e.text === 'Iframe action'), 'same-origin iframe button should be discovered');
     // The loopback fixture exemption is restricted to this unpackaged test run.
     await bridge('navigate', { url });
     const initial = await observe();
@@ -146,11 +147,16 @@ async function run() {
     await assert.rejects(action('commit_click', o, { index: deleteIndex, pending_action_id: pending.pending_action_id }), /STALE_PAGE|APPROVAL_INVALID/);
     o = await observe();
     const canvas = await view.webContents.executeJavaScript("(() => { const r = document.querySelector('#canvas').getBoundingClientRect(); return { x: Math.round(r.x + 20), y: Math.round(r.y + 20) }; })()");
+    // Tiered risk: safe canvas visual click executes directly without confirmation spam.
     const point = await action('point', o, { ...canvas, kind: 'click' });
-    assert.equal(point.confirmation_required, true);
-    await action('commit_point', o, { ...canvas, kind: 'click', pending_action_id: point.pending_action_id });
+    assert.equal(point.confirmation_required, undefined);
     await new Promise((resolve) => setTimeout(resolve, 60));
     assert.equal(await view.webContents.executeJavaScript('window.hits'), 1);
+    // High-risk visual point click (Delete button) still requires explicit confirmation.
+    o = await observe();
+    const deletePoint = await view.webContents.executeJavaScript("(() => { const r = document.querySelector('#delete').getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()");
+    const pendingPointDelete = await action('point', o, { ...deletePoint, kind: 'click' });
+    assert.equal(pendingPointDelete.confirmation_required, true);
     o = await observe();
     const drag = await view.webContents.executeJavaScript("(() => { const r = document.querySelector('#drag').getBoundingClientRect(); return { x: r.x, y: r.y }; })()");
     const startX = Math.round(drag.x + 20), startY = Math.round(drag.y + 15);
@@ -167,9 +173,8 @@ async function run() {
     if (process.env.CRAB_COMPUTER_TEST_VERBOSE) console.log('dragstart probe', probeDrag);
     const destination = await view.webContents.executeJavaScript("(() => { const r = document.querySelector('#dropzone').getBoundingClientRect(); return { x: Math.round(r.x + 40), y: Math.round(r.y + 25) }; })()");
     await view.webContents.executeJavaScript('window.drags = 0; window.drops = 0');
-    const pendingDrag = await action('point', o, { x: startX, y: startY, x2: destination.x, y2: destination.y, kind: 'drag' });
-    assert.equal(pendingDrag.confirmation_required, true);
-    await action('commit_point', o, { x: startX, y: startY, x2: destination.x, y2: destination.y, kind: 'drag', pending_action_id: pendingDrag.pending_action_id });
+    const dragResult = await action('point', o, { x: startX, y: startY, x2: destination.x, y2: destination.y, kind: 'drag' });
+    assert.equal(dragResult.confirmation_required, undefined);
     await new Promise((resolve) => setTimeout(resolve, 180));
     // Complete the DnD gesture: Chromium only exposes the trusted dragstart DataTransfer to
     // OS-level events, so the page-side drop handler receives a replayed DataTransfer while

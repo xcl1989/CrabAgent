@@ -398,6 +398,10 @@ class ToolRegistry:
                     ))
             else:
                 warning = ""
+            if context is not None and (
+                gate := context.metadata.get("_voice_control") or context.metadata.get("_voice_parent")
+            ):
+                await gate.dispatch()  # Recheck after permission dialogs and snapshots.
             if inspect.iscoroutinefunction(tool.handler):
                 result = await tool.handler(**kwargs)
             else:

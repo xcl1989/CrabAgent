@@ -46,7 +46,7 @@ class ComputerSession:
             raise RuntimeError("BUDGET_EXCEEDED: task expired")
         if self.failures >= 3:
             raise RuntimeError("BUDGET_EXCEEDED: too many consecutive errors")
-        if self.actions >= 60 or (observe and self.observations >= 20):
+        if self.actions >= 60 or (observe and self.observations >= 60):
             raise RuntimeError("BUDGET_EXCEEDED: action or observation limit reached")
 
     def record(self, result: dict[str, Any], *, observe: bool = False) -> None:

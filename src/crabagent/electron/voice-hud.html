@@ -1,0 +1,13 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>CrabClaw · 语音反馈</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:6px;font:13px -apple-system,BlinkMacSystemFont,sans-serif;color:#f6f7ff;user-select:none}
+main{--ink:#85e3cf;border:1px solid #ffffff26;border-radius:17px;background:linear-gradient(120deg,#222a37fa,#181c27f7);box-shadow:0 2px 6px #0004;padding:0 14px;height:172px;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:9px;height:42px;flex:none;-webkit-app-region:drag;cursor:grab}
+i{width:8px;height:8px;background:var(--ink);border-radius:50%;box-shadow:0 0 9px var(--ink);animation:pulse 1.5s infinite} @keyframes pulse{50%{opacity:.42}}
+.done i{animation:none}.wait{--ink:#ffcd88}.error{--ink:#ffa49b}strong{color:var(--ink);font-size:13px}small{margin-right:auto;font-size:11px;color:#abb6c5}button{background:none;color:#c7d0db;border:0;border-radius:6px;width:24px;height:24px;font:17px -apple-system;cursor:pointer;-webkit-app-region:no-drag}button:hover{background:#ffffff1c;color:white}
+section{flex:1;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:21px;font-size:14px;color:#f1f5fc;user-select:text;scrollbar-width:thin}
+footer{display:flex;gap:8px;align-items:center;border-top:1px solid #ffffff17;margin-top:7px;height:32px;flex:none;color:#a4b2c5;font-size:11px}span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}time{margin-left:auto;flex:none;font-variant-numeric:tabular-nums}
+footer button{width:auto;padding:0 8px;flex:none;font-size:12px;border:1px solid #ffffff29;color:var(--ink)}#stop{color:#fff;background:#a73841;min-width:58px;height:28px;font-weight:600}#stop:hover{background:#cb404b}button:disabled{opacity:.5}footer span{min-width:0}
+</style></head><body><main><header title="拖动此处移动"><i></i><strong></strong><small>CrabClaw</small><button id="open" title="打开主窗口">↗</button><button id="close" title="隐藏反馈，不中止任务">×</button></header><section></section><footer><span></span><time></time><button id="toggle">暂停</button><button id="stop">停止</button></footer></main></body></html>

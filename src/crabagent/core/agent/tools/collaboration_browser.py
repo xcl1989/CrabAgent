@@ -410,7 +410,21 @@ async def collab_browser_select(index: int, value: str, page_version: int | None
         "properties": {
             "key": {
                 "type": "string",
-                "enum": ["Enter", "Escape", "Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"],
+                "enum": [
+                    "Enter",
+                    "Escape",
+                    "Tab",
+                    "Backspace",
+                    "Space",
+                    "PageUp",
+                    "PageDown",
+                    "Home",
+                    "End",
+                    "ArrowUp",
+                    "ArrowDown",
+                    "ArrowLeft",
+                    "ArrowRight",
+                ],
             },
             "page_version": {"type": "integer", "description": "Version from collab_browser_observe."},
         },

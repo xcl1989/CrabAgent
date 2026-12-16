@@ -1,0 +1,31 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import VoiceButton from "./VoiceButton";
+vi.mock("./ui", () => ({ toast: { info: vi.fn(), error: vi.fn() } }));
+it("only delivers once to the original idle destination, never after cancel or remount", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const toggleVoice = vi.fn(async (_enabled: boolean) => {});
+  const send = vi.fn();
+  let emit: (msg: {event: string; id: string; text: string; target?: import("../api/sessions").VoiceTarget}) => void = () => {};
+  vi.stubGlobal("electronAPI", { toggleVoice, onVoiceState: (fn: typeof emit) => { emit = fn; return () => { emit = () => {}; }; } });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const render = (key: string, blocked = false) => act(() => root.render(<VoiceButton key={key} blocked={blocked} send={send} />));
+  const event = (event: string, id = "1") => act(() => emit({ event, id, text: " 中文测试 " }));
+  await render("a");
+  await act(() => host.querySelector("button")!.click());
+  await event("ready"); await event("start"); await event("final"); await event("final");
+  const target = { pid: 123, bundleId: "com.google.Chrome", windowId: 9 };
+  await event("start", "2");
+  await act(() => emit({ event: "final", id: "2", text: "查看收款报表", target }));
+  await event("start"); await event("cancel"); await event("final");
+  await event("start"); await event("final", "other");
+  await event("start"); await render("a", true); await render("a"); await event("final");
+  await event("start"); await render("b"); await event("final");
+  expect(toggleVoice.mock.calls).toEqual([[true], [false]]);
+  expect(send.mock.calls).toEqual([["中文测试", "1", undefined], ["查看收款报表", "2", target]]);
+  await act(() => root.unmount());
+  vi.unstubAllGlobals();
+});

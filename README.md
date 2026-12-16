@@ -12,7 +12,7 @@ CrabAgent brings AI chat, task execution, and a live workspace together. Ask an 
 - **Agent team and project memory**: delegate research, analysis, coding, or writing when useful; run parallel tasks or pipelines, hand off work, and retain project knowledge and preferences across sessions.
 - **Goals and tasks**: track objectives, acceptance criteria, and progress alongside tasks, calendars, scheduled jobs, and meeting action items.
 - **Files and documents**: work with local files and create, edit, or preview Word, Excel, and PowerPoint documents. Snapshots support rollback.
-- **Browser and macOS control**: the collaboration browser shares login state; opt-in macOS control operates allowlisted native apps. You handle CAPTCHA, MFA, and other human-only steps.
+- **CrabClaw (Browser and macOS control)**: CrabAgent's Computer Use engine — the collaboration browser shares login state with multi-step `computer_act` macros; opt-in macOS control adds fused Set-of-Mark observation, `macos_act` macros with frame-settle detection, Vision OCR screen annotations (`macos_annotate`), Push-to-Talk voice control with floating HUD and mid-task interruption, and instant physical mouse / double-Esc takeover. You handle CAPTCHA, MFA, and other human-only steps.
 - **Integrations**: MCP, custom tools, email, WeChat, remote access through Tailscale, and task notifications via Bark or ntfy are available with their respective configuration.
 - **External agents over ACP**: pick Antigravity (Gemini) in the chat header, or delegate to it like any team member. Google's official `agy acp` runs unmodified as a child process — no OAuth token touches CrabAgent — streams into the conversation, asks permission through the normal confirmation card, resumes across turns, and shows the account's remaining quota in the model picker. Images it generates render inline.
 - **Project collaboration**: editing intentions are advisory; shared files show current intentions and saved changes, while version checks prevent stale saves.
@@ -85,11 +85,11 @@ Goal Mode tracks ongoing work: use the target button or `/goal <objective>` to c
 
 Project memory retains workspace context, shared knowledge, preferences, and lessons for later sessions. Relevant memories are injected automatically with each user turn: Chinese queries are segmented into whole words, generic terms are filtered by corpus frequency, and keyword hits are fused with semantic (embedding) hits so paraphrases recall as well as exact identifiers. Every memory is recalled on relevance only — nothing is injected unconditionally — and the same memory is not repeated within a session; knowledge that must be known on every turn belongs in the workspace `AGENTS.md`. Use the task board, calendar, and scheduled tasks for ongoing work; meeting notes can be used to extract action items.
 
-## Browser and Desktop Control
+## CrabClaw: Browser and Desktop Control
 
-The **collaboration browser** shares its embedded browser login state with you. An agent can navigate, fill non-sensitive fields, and inspect pages; you handle logins, CAPTCHA, and MFA. Sensitive input and high-risk actions remain subject to safeguards.
+The **collaboration browser** shares its embedded browser login state with you. An agent can navigate, chain up to 4 actions with `computer_act` (with optional `observe_after` refresh), fill non-sensitive fields, and inspect pages; you handle logins, CAPTCHA, and MFA. Sensitive input and high-risk actions remain subject to safeguards.
 
-**macOS control** is opt-in and requires application authorization. Grant Accessibility and Screen Recording permissions when prompted; the agent can inspect windows and controls and use keyboard and mouse input in allowed apps. Availability depends on the operating system and target application.
+**macOS control** is opt-in and requires application authorization. Grant Accessibility and Screen Recording permissions when prompted; the persistent helper daemon provides fused Set-of-Mark screenshots + AX trees (`macos_observe`), window-coordinate `macos_act` macros with automatic frame-settle waiting, OCR-snapped transparent screen annotations (`macos_annotate`), and Push-to-Talk voice control with a floating HUD that supports live pause, stop, and mid-task voice corrections (plus opt-in AX + local Vision OCR semantic targeting via `CRAB_MACOS_TARGET_NAVIGATION=1`). Moving the physical mouse, clicking, or double-pressing Esc immediately takes over and pauses automation. Availability depends on the operating system and target application.
 
 ## Project Collaboration and Safety
 

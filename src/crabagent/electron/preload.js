@@ -1,6 +1,15 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  ...(process.platform === 'darwin' ? {
+    voiceFeedback: frame => ipcRenderer.send('voice-feedback', frame),
+    toggleVoice: (enabled) => ipcRenderer.invoke('voice-toggle', enabled),
+    onVoiceState: (callback) => {
+      const listener = (_event, data) => callback(data);
+      ipcRenderer.on('voice-state', listener);
+      return () => ipcRenderer.removeListener('voice-state', listener);
+    },
+  } : {}),
   // Platform info
   platform: process.platform,
   arch: process.arch,
@@ -35,6 +44,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   macosComputerGetStatus: () => ipcRenderer.invoke('macos-computer-get-status'),
   macosComputerOpenSettings: (kind) => ipcRenderer.invoke('macos-computer-open-settings', kind),
   macosComputerSetConfig: (config) => ipcRenderer.invoke('macos-computer-set-config', config),
+  onMacosUserTakeover: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('macos-user-takeover', listener);
+    return () => ipcRenderer.removeListener('macos-user-takeover', listener);
+  },
+  onComputerControlState: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('computer-control-state', listener);
+    return () => ipcRenderer.removeListener('computer-control-state', listener);
+  },
   onOpenSession: (callback) => {
     const listener = (_event, sessionId) => callback(sessionId);
     ipcRenderer.on('open-session', listener);

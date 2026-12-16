@@ -1,6 +1,6 @@
 {
   "name": "crabagent-desktop",
-  "version": "0.20.9",
+  "version": "0.21.0",
   "description": "CrabAgent Desktop - AI Agent Platform",
   "main": "main.js",
   "author": "Xie Congling",
@@ -11,7 +11,7 @@
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
     "postinstall": "electron-builder install-app-deps",
-    "build-helper": "swiftc -O -o helper/macos-helper helper/macos-helper.swift && codesign --force --sign 20965776A614DC76B57124899FA5017AE827659F helper/macos-helper"
+    "build-helper": "swiftc -O -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker helper/VoiceInfo.plist -o helper/macos-helper helper/macos-helper.swift && codesign --force --sign 20965776A614DC76B57124899FA5017AE827659F helper/macos-helper"
   },
   "devDependencies": {
     "electron": "^35.7.5",
@@ -29,6 +29,8 @@
     },
     "files": [
       "main.js",
+      "voice-bridge.js",
+      "voice-hud*",
       "backend-lifecycle.js",
       "computer-url-policy.js",
       "computer-network-proxy.js",
@@ -39,7 +41,8 @@
       "package.json",
       "node_modules/**/*",
       "helper/macos-helper",
-      "helper/macos-helper.swift"
+      "helper/macos-helper.swift",
+      "helper/VoiceInfo.plist"
     ],
     "extraResources": [
       {
@@ -60,6 +63,9 @@
       "target": [
         "dmg"
       ],
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "\u6309\u4f4f\u53f3 Option \u65f6\uff0c\u5728\u672c\u673a\u8bc6\u522b\u8bed\u97f3\u5e76\u53d1\u9001\u6587\u5b57\u5230\u5f53\u524d\u4f1a\u8bdd\u3002"
+      },
       "darkModeSupport": true
     },
     "dmg": {

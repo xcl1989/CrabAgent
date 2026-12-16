@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import { voiceRun } from "../lib/voiceRun";
+import VoiceButton from "../components/VoiceButton";
 import ChatInput from "../components/ChatInput";
 import {
   Bot,
@@ -375,7 +377,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     }
   }, []);
 
+  const feedback = useRef<ReturnType<typeof voiceRun> | null>(null);
   const wrappedOnEvent = useCallback((event: SSEEvent) => {
+    feedback.current?.event(event);
+    if (event.type === "agent_end" && !event.data.replay) feedback.current = null;
     if (
       event.type === "iteration_end" ||
       event.type === "sub_agent_end" ||
@@ -434,6 +439,19 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     getSubAgentContent,
     requestMessageImages,
   } = useChatState(wrappedOnEvent, workspace, onAutoLoadSession);
+
+  useEffect(() => {
+    const detach = () => { feedback.current?.detach(); feedback.current = null; };
+    const off = window.electronAPI?.onVoiceState?.(({event, interrupt, text}) => {
+      const run = feedback.current;
+      if (event === "off") detach();
+      else if (run && interrupt === run.id) void run.interrupt(event, text);
+    });
+    return () => { off?.(); detach(); };
+  }, [activeSession?.session_id, activeBranch]);
+  useEffect(() => {
+    if (!connected) feedback.current?.event({ type: "lost", data: {} });
+  }, [connected]);
 
   // Restore saved model state only after the session's runtime is known.
   useEffect(() => {
@@ -1060,8 +1078,12 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     return matches;
   };
 
-  const doSend = async (rawText: string, images: string[], files: { name: string; path: string; size: number }[] = []) => {
+  const doSend = async (rawText: string, images: string[], files: { name: string; path: string; size: number }[] = [], voiceTarget?: sessionsApi.VoiceTarget, clipId?: string) => {
     if (!activeSession) return;
+    const notify = window.electronAPI?.voiceFeedback;
+    const hud = clipId && voiceTarget && notify ? voiceRun(clipId, rawText, notify,
+      (action, text) => sessionsApi.voiceControl(activeSession.session_id, clipId, action, text)) : null;
+    if (!sending || hud) feedback.current = hud;
     const wasSending = sending;
     let text = rawText;
 
@@ -1108,7 +1130,10 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         currentDocPath || undefined,
         mode === "work" ? workspaceType : undefined,
         mode === "work" && workspaceType !== "browser",
+        voiceTarget,
+        hud?.id,
       );
+      hud?.ready();
       // Adopt persisted user_message_id so post-run DB sync & abort reload keep
       // the same React key and never duplicate the user bubble.
       if (result?.user_message_id) {
@@ -1116,6 +1141,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         setMessages((prev) => prev.map((m) => (m.id === localId ? { ...m, id: dbId } : m)));
       }
     } catch (error) {
+      hud?.event({ type: "send_failed", data: {} });
       if (!wasSending) setSending(false);
       // Roll back the failed optimistic bubble and restore composer draft/attachments
       setMessages((prev) => prev.filter((m) => m.id !== localId));
@@ -1734,6 +1760,11 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
                     {/* Input row */}
                     <div className="flex flex-wrap gap-1.5 items-end sm:flex-nowrap">
+                      <VoiceButton
+                        key={JSON.stringify([activeSession?.session_id, activeBranch, selectedAgent, promptModel, promptProvider, activeEffort, mode, workspaceType, currentDocPath])}
+                        blocked={!activeSession || sending || replaying || !!localeMismatch || !!(activeSession.prompt_locale && activeSession.prompt_locale !== i18n.language)}
+                        send={(text, id, target) => void doSend(text, [], [], target, id)}
+                      />
                       <ChatInput
                         sending={sending}
                         replaying={replaying}
@@ -2278,6 +2309,11 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
               {/* Input row */}
               <div className="flex flex-wrap gap-1.5 items-end sm:flex-nowrap sm:gap-2">
+                <VoiceButton
+                  key={JSON.stringify([activeSession?.session_id, activeBranch, selectedAgent, promptModel, promptProvider, activeEffort, mode, workspaceType, currentDocPath])}
+                  blocked={!activeSession || sending || replaying || !!localeMismatch || !!(activeSession.prompt_locale && activeSession.prompt_locale !== i18n.language)}
+                  send={(text, id, target) => void doSend(text, [], [], target, id)}
+                />
                 <ChatInput
                   sending={sending}
                   replaying={replaying}

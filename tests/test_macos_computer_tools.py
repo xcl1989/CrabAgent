@@ -432,3 +432,190 @@ async def test_failed_capture_and_browser_observation_do_not_authorize_input(mon
         await macos_computer.macos_capture(7, context=ctx)
     with pytest.raises(RuntimeError, match="STALE_OBSERVATION"):
         await macos_computer.macos_key(7, "tab", context=ctx)
+
+
+@pytest.mark.asyncio
+async def test_observe_with_screenshot_returns_fused_som_and_press_refs(monkeypatch):
+    captured = {}
+
+    async def bridge(command, payload, context=None):
+        captured.update(command=command, payload=payload)
+        return {
+            "ok": True,
+            "windowId": 7,
+            "pid": 42,
+            "windowFrame": {"x": 100, "y": 50, "width": 800, "height": 600},
+            "somCount": 1,
+            "nodes": [
+                {
+                    "role": "AXButton",
+                    "title": "Send",
+                    "som_index": 1,
+                    "relativeFrame": {"x": 20, "y": 30, "width": 80, "height": 30},
+                    "_pressSignature": {"role": "AXButton", "title": "Send"},
+                }
+            ],
+            "dataUrl": "data:image/jpeg;base64,QQ",
+            "mime": "image/jpeg",
+        }
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    ctx = fresh_context()
+    blocks = await macos_computer.macos_observe(7, 42, context=ctx, with_screenshot=True, som=True)
+    assert captured == {"command": "macos_observe_visual", "payload": {"windowId": 7, "som": True}}
+    assert isinstance(blocks, list) and blocks[1]["image_url"]["url"] == "data:image/jpeg;base64,QQ"
+    assert '"som_index": 1' in blocks[0]["text"]
+    assert "_pressSignature" not in blocks[0]["text"]
+    assert len(ctx.metadata["_macos_press_targets"]) == 1
+    assert ctx.metadata["_macos_batch_observation"][:2] == (7, 42)
+
+
+@pytest.mark.asyncio
+async def test_click_supports_window_and_normalized_coord_space(monkeypatch):
+    seen = []
+
+    async def bridge(command, payload, context=None):
+        seen.append(payload)
+        return {"ok": True, "clicked": {"x": 120, "y": 80}}
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    await macos_computer.macos_click(7, 42, 20, 30, context=context(), coord_space="window")
+    await macos_computer.macos_click(7, 42, 500, 500, context=context(), coord_space="normalized")
+    assert seen[0]["coordSpace"] == "window"
+    assert seen[1]["coordSpace"] == "normalized"
+
+
+@pytest.mark.asyncio
+async def test_macos_act_executes_batch_and_refreshes_post_observation(monkeypatch):
+    seen = {}
+
+    async def bridge(command, payload, context=None):
+        seen.update(command=command, payload=payload)
+        return {
+            "ok": True,
+            "completed": 3,
+            "results": [
+                {"type": "click", "status": "executed"},
+                {"type": "type", "status": "executed"},
+                {"type": "key", "status": "executed"},
+            ],
+            "postObservation": {
+                "ok": True,
+                "windowId": 7,
+                "pid": 42,
+                "windowFrame": {"x": 100, "y": 50, "width": 800, "height": 600},
+                "nodes": [{"role": "AXButton", "_pressSignature": {"role": "AXButton", "title": "Next"}}],
+                "dataUrl": "data:image/jpeg;base64,POST",
+                "mime": "image/jpeg",
+            },
+        }
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    ctx = context()
+    blocks = await macos_computer.macos_act(
+        7,
+        42,
+        [
+            {"type": "click", "x": 100, "y": 200},
+            {"type": "type", "text": "你好世界"},
+            {"type": "key", "key": "return"},
+        ],
+        context=ctx,
+    )
+    assert seen["command"] == "macos_act"
+    assert seen["payload"]["coordSpace"] == "window"
+    assert seen["payload"]["observeAfter"] is True
+    assert isinstance(blocks, list)
+    assert blocks[1]["image_url"]["url"] == "data:image/jpeg;base64,POST"
+    assert '"needs_observation": false' in blocks[0]["text"]
+    # Post-observation refreshed the coordinate budget so another click can follow immediately!
+    assert len(ctx.metadata["_macos_batch_observation"]) == 3
+    assert len(ctx.metadata["_macos_press_targets"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_macos_act_takeover_does_not_trip_failure_breaker(monkeypatch):
+    async def bridge(command, payload, context=None):
+        return {"ok": False, "status": "takeover", "error": "USER_TAKEOVER: mouse_move", "results": []}
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    ctx = context()
+    session = ComputerSession()
+    ctx.metadata["_computer_session"] = session
+    result = json.loads(
+        await macos_computer.macos_act(7, 42, [{"type": "click", "x": 10, "y": 10}], context=ctx)
+    )
+    assert result["status"] == "takeover"
+    assert session.failures == 0
+
+
+@pytest.mark.asyncio
+async def test_macos_annotate_and_clear_overlay(monkeypatch):
+    calls = []
+
+    async def bridge(command, payload, context=None):
+        calls.append((command, payload))
+        return {"ok": True, "annotated": len(payload.get("annotations", []))}
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    ctx = fresh_context()
+    res = json.loads(
+        await macos_computer.macos_annotate(
+            [{"kind": "circle", "x": 120, "y": 80, "label": "Click here"}],
+            context=ctx,
+            window_id=7,
+            ttl_seconds=10,
+        )
+    )
+    assert res["ok"] is True
+    assert calls[0] == (
+        "macos_overlay_annotate",
+        {
+            "annotations": [{"kind": "circle", "x": 120, "y": 80, "label": "Click here"}],
+            "coordSpace": "window",
+            "ttlSeconds": 10.0,
+            "windowId": 7,
+        },
+    )
+    await macos_computer.macos_annotate([], context=ctx)
+    assert calls[1] == ("macos_overlay_clear", {})
+
+
+@pytest.mark.asyncio
+async def test_macos_annotate_supports_ocr_match_text_and_summary_card(monkeypatch):
+    calls = []
+
+    async def bridge(command, payload, context=None):
+        calls.append((command, payload))
+        return {"ok": True, "annotated": len(payload.get("annotations", [])), "ocrSnapped": 1}
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    ctx = fresh_context()
+    res = json.loads(
+        await macos_computer.macos_annotate(
+            [
+                {
+                    "kind": "box",
+                    "match_text": "Apple智能",
+                    "match_end_text": "阿里千问",
+                    "label": "标题",
+                    "color": "blue",
+                },
+                {
+                    "kind": "card",
+                    "x": 1100,
+                    "y": 120,
+                    "title": "新闻总结",
+                    "bullets": ["要点一", "要点二"],
+                    "footer": "注意：暂不含海外版 Siri",
+                    "color": "orange",
+                },
+            ],
+            context=ctx,
+            window_id=7,
+        )
+    )
+    assert res["ocrSnapped"] == 1
+    assert calls[0][1]["ttlSeconds"] == 30.0
+    assert calls[0][1]["annotations"][0]["match_text"] == "Apple智能"
+    assert calls[0][1]["annotations"][1]["kind"] == "card"

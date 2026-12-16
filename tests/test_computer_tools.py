@@ -308,3 +308,122 @@ async def test_hold_game_keys_rejects_invalid_and_stale(monkeypatch):
         await computer.computer_hold_game_keys("obs", ["Command"], 100, context())
     with pytest.raises(RuntimeError, match="STALE_OBSERVATION"):
         await computer.computer_hold_game_keys("old", ["KeyW"], 100, context())
+
+
+@pytest.mark.asyncio
+async def test_type_text_chains_with_keypress_after_reobserve(monkeypatch):
+    calls = []
+
+    def bridge(command, payload=None, **kwargs):
+        calls.append((command, payload))
+        if command == "observe":
+            return {**batch_snapshot(), "observation_id": "fresh-obs"}
+        if command == "press_key":
+            return {"pressed": payload["key"]}
+        return {"typed": payload["index"]}
+
+    monkeypatch.setattr(computer, "_bridge_request", bridge)
+    ctx = context()
+    ctx.metadata["_computer_batch_snapshot"] = batch_snapshot()
+    result = json.loads(
+        await computer.computer_act(
+            "obs",
+            [
+                {"type": "type_text", "index": 1, "text": "skydive"},
+                {"type": "keypress", "key": "Enter"},
+            ],
+            ctx,
+        )
+    )
+    assert [a["status"] for a in result["actions"]] == ["executed", "executed"]
+    assert [c[0] for c in calls] == ["type", "observe", "press_key"]
+    assert calls[-1][1]["observation_id"] == "fresh-obs"
+
+
+@pytest.mark.asyncio
+async def test_observe_after_returns_fresh_screenshot_and_keeps_observation_live(monkeypatch):
+    calls = []
+
+    def bridge(command, payload=None, **kwargs):
+        calls.append(command)
+        if command == "computer_observe":
+            return {
+                "observation_id": "post-obs",
+                "page_version": 2,
+                "url": "https://example.test/next",
+                "title": "Next",
+                "elements": [],
+                "data_url": "data:image/jpeg;base64,AA",
+                "mime": "image/jpeg",
+            }
+        return {"clicked": 1}
+
+    monkeypatch.setattr(computer, "_bridge_request", bridge)
+    ctx = context()
+    blocks = await computer.computer_act(
+        "obs",
+        [{"type": "click_element", "index": 1}],
+        ctx,
+        observe_after=True,
+    )
+    assert isinstance(blocks, list)
+    assert blocks[1]["type"] == "image_url"
+    assert '"needs_observation": false' in blocks[0]["text"]
+    assert "post-obs" in blocks[0]["text"]
+    assert ctx.metadata["_collab_browser_observation_id"] == "post-obs"
+    assert calls == ["click", "computer_observe"]
+
+
+def test_build_messages_prunes_older_tool_screenshots_but_keeps_user_images(monkeypatch):
+    from crabagent.core.agent import loop
+
+    monkeypatch.setattr("crabagent.core.agent.token_limits.is_vision_model", lambda _m: True)
+    user_img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,USER"}}
+    messages = [{"role": "user", "content": [{"type": "text", "text": "look"}, user_img]}]
+    for i in range(5):
+        call_id = f"call_{i}"
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": call_id, "type": "function", "function": {"name": "computer_observe", "arguments": "{}"}}
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": [
+                    {"type": "text", "text": f"frame {i}"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,FRAME{i}"}},
+                ],
+            }
+        )
+    ctx = SimpleNamespace(
+        model="gpt-4o",
+        system_prompt="sys",
+        messages=messages,
+        metadata={"_resolved_model": "gpt-4o"},
+    )
+    built = loop._build_messages(ctx)
+    # User image must remain intact
+    user_msg = [m for m in built if m["role"] == "user"][0]
+    assert any(b.get("type") == "image_url" for b in user_msg["content"])
+    tool_msgs = [m for m in built if m["role"] == "tool"]
+    assert len(tool_msgs) == 5
+    # First 2 tool screenshots pruned; last 3 kept
+    for older in tool_msgs[:2]:
+        assert not any(b.get("type") == "image_url" for b in older["content"])
+        assert any("Earlier screenshot omitted" in b.get("text", "") for b in older["content"])
+    for recent in tool_msgs[2:]:
+        assert any(b.get("type") == "image_url" for b in recent["content"])
+
+
+def test_session_allows_up_to_60_observations():
+    session = ComputerSession(observations=59)
+    session.check(observe=True)
+    session.observations = 60
+    with pytest.raises(RuntimeError, match="BUDGET_EXCEEDED"):
+        session.check(observe=True)

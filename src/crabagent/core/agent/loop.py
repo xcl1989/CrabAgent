@@ -407,6 +407,10 @@ async def run_agent(
     try:
         return await _run_agent(context, query)
     finally:
+        if context.metadata.pop("_nav_used", False):
+            from crabagent.core.agent.tools.macos_target import invalidate
+
+            await invalidate(context)
         claim_ids = context.metadata.pop("_run_batch_claim_ids", [])
         if claim_ids:
             try:
@@ -535,9 +539,27 @@ async def _run_agent(
     context.metadata["_resolved_model_full"] = model  # keep provider prefix for compress
 
     admission = Admission()
+    voice = context.metadata.get("_voice_control")
     while not context.budget_exhausted:
+        if parent_gate := context.metadata.get("_voice_parent"):
+            await parent_gate.wait()
+            if parent_gate.stale:
+                break
+        if voice:
+            await voice.wait()
         if admission.allowed is None:
             await _consume_user_messages(context)
+        if voice:
+            # A correction may arrive while saving or retrieving memory for another.
+            while True:
+                await voice.wait()
+                if not voice.stale:
+                    break
+                voice.stale = False
+                admission = Admission()
+                context.metadata.pop("_macos_batch_observation", None)
+                context.metadata.pop("_macos_press_targets", None)
+                await _consume_user_messages(context)
         context.iteration += 1
         await context.event_bus.emit(AgentEvent(type=EventType.ITERATION_START, data={"iteration": context.iteration}))
 
@@ -550,6 +572,10 @@ async def _run_agent(
             if is_vision_model(context.metadata.get("_resolved_model", context.model or "")):
                 excluded_tools = direct_vision_redundant_tool_names(context.tool_registry)
         tools = context.tool_registry.tool_defs(locale=locale, exclude_names=excluded_tools) or None
+        if voice:
+            from crabagent.core.agent.tools.macos_target import extend_tools
+
+            extend_tools(tools, context)
 
         try:
             full_text = ""
@@ -600,6 +626,10 @@ async def _run_agent(
                     completion_params["reasoning_effort"] = effort
                     if provider.provider_type != "gemini-subscription":
                         completion_params["allowed_openai_params"] = ["reasoning_effort"]
+            if voice:
+                await voice.wait()
+                if voice.stale:
+                    continue
             response = await _complete(context, admission, text_only=_force_text_only, **completion_params)
             responses_snapshot = ResponsesToolCallSnapshot()
             if provider.provider_type == "chatgpt":
@@ -828,6 +858,8 @@ async def _run_agent(
                 await context.event_bus.emit(
                     AgentEvent(type=EventType.ITERATION_END, data={"iteration": context.iteration})
                 )
+                if voice:
+                    await voice.wait()
                 if await _consume_user_messages(context):
                     continue
                 # Close admission before the first await in run finalization.
@@ -892,6 +924,8 @@ async def _run_agent(
                     source=meta["source"],
                 )
                 try:
+                    if voice:
+                        await voice.dispatch()
                     rejected = meta["args"].get("_truncated_error")
                     result = rejected or await context.tool_registry.execute(
                         meta["name"], meta["args"], context=context
@@ -940,7 +974,7 @@ async def _run_agent(
             # calls to issue, so the executor enforces ordering: batches that
             # include any mutating tool run sequentially (order preserved);
             # read-only batches keep running in parallel.
-            if any(meta["name"] in WRITER_TOOL_NAMES for meta in tool_metas):
+            if voice or any(meta["name"] in WRITER_TOOL_NAMES for meta in tool_metas):
                 gathered = []
                 for _m in tool_metas:
                     try:
@@ -1314,6 +1348,9 @@ async def _grace_call(context: AgentContext, llm: dict, model: str):
         logger.error(f"Grace call failed: {e}")
 
 
+_MAX_RECENT_TOOL_IMAGES = 3
+
+
 def _build_messages(context: AgentContext, text_only: bool = False, *, memory_blocks=None) -> list[dict]:
     from crabagent.core.agent.token_limits import is_vision_model
 
@@ -1321,11 +1358,29 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
     vision = is_vision_model(resolved_model) and not text_only
     if text_only:
         logger.info("Rebuilding messages in text-only mode (image blocks stripped)")
+
+    # Sliding window for tool screenshots: keep only the most recent N tool messages
+    # with images intact so multi-step desktop/browser automation doesn't accumulate
+    # dozens of full base64 screenshots in context. User-uploaded images are never pruned.
+    keep_tool_image_indices: set[int] = set()
+    if vision:
+        tool_image_indices = [
+            idx
+            for idx, m in enumerate(context.messages)
+            if m.get("role") == "tool"
+            and isinstance(m.get("content"), list)
+            and any(
+                isinstance(b, dict) and b.get("type") == "image_url" and has_usable_image_url(b)
+                for b in m["content"]
+            )
+        ]
+        keep_tool_image_indices = set(tool_image_indices[-_MAX_RECENT_TOOL_IMAGES:])
+
     messages = []
     if context.system_prompt:
         messages.append({"role": "system", "content": context.system_prompt})
 
-    for msg in context.messages:
+    for msg_idx, msg in enumerate(context.messages):
         content = msg.get("content")
         blocks = (memory_blocks or {}).get(msg.get(ANCHOR_ID)) if msg.get("role") == "user" else None
         if blocks:
@@ -1336,6 +1391,7 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
             msg = dict(msg, content=content)
         if isinstance(content, list):
             if vision:
+                prune_tool_img = msg.get("role") == "tool" and msg_idx not in keep_tool_image_indices
                 clean_blocks = []
                 for block in content:
                     if not isinstance(block, dict):
@@ -1345,7 +1401,17 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
                     if block.get("type") == "text":
                         clean_blocks.append({"type": "text", "text": block.get("text", "")})
                     elif block.get("type") == "image_url":
-                        if has_usable_image_url(block):
+                        if prune_tool_img:
+                            clean_blocks.append(
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        "[Earlier screenshot omitted to save context; "
+                                        "rely on the latest screenshot.]"
+                                    ),
+                                }
+                            )
+                        elif has_usable_image_url(block):
                             clean_blocks.append({"type": "image_url", "image_url": {"url": block["image_url"]["url"]}})
                             if block.get("file_path"):
                                 clean_blocks.append(
