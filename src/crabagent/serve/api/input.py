@@ -23,6 +23,16 @@ INPUT_TTL_SECONDS = 300
 _pending_inputs: dict[str, tuple[asyncio.Future[str], dict]] = {}
 
 
+async def _expire_persisted_request(request_key: str) -> None:
+    """Best-effort: flip the persisted TaskRequest to ``expired``."""
+    try:
+        from crabagent.core.task.request_service import expire_request_by_key
+
+        await expire_request_by_key(request_key)
+    except Exception:
+        logger.debug("Failed to expire TaskRequest %s (non-fatal)", request_key, exc_info=True)
+
+
 async def request_user_input(
     event_bus: EventBus,
     session_id: str,
@@ -120,6 +130,10 @@ async def request_user_input(
 async def expire_pending_input(input_id: str, session_id: str, event_bus: EventBus) -> None:
     """Clean up a timed-out or cancelled input request and notify live UIs."""
     _pending_inputs.pop(input_id, None)
+    # Keep the persisted TaskRequest in sync: otherwise it stays ``pending``
+    # after the agent has already given up on it, and the desktop pet /
+    # notification bell keep showing "等待你的选择" forever.
+    await _expire_persisted_request(input_id)
     await event_bus.emit(
         AgentEvent(
             type=EventType.REQUEST_RESOLVED,

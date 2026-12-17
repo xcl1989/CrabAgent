@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.21.2] — Desktop pet polish, chat HUD feedback & stale request cleanup (2026-12-17)
+
+### Added
+- **Floating HUD feedback for chat-triggered macOS control**: when a regular chat session invokes `macos_*` tools on macOS, live progress frames now stream to the floating Electron HUD (`computerFeedback.ts`, `voice-bridge.js`, `voice-hud.js`) in a read-only chat mode without interfering with active voice sessions.
+- **iOS `FoundationModels` diagnostic probe**: added a real-device diagnostic check under iOS **Settings → 存储与维护** (`FoundationModelsProbe.swift`, `DiagnosticsView.swift`) to inspect `SystemLanguageModel` and `PrivateCloudComputeLanguageModel` availability, capabilities, structured generation, and tool calling.
+
+### Changed and fixed
+- **Desktop pet bubble and tool status polish**: normalized ACP `kind:title` (e.g. `execute:<command>`), built-in, and MCP tool names into concise Chinese status labels in `/api/agents/monitor/summary` instead of dumping raw shell commands; mapped ACP tool kinds to expressive pet sprite animations (`petStateMachine.ts`); clamped bubble detail text to two lines with word wrapping (`pet.css`) so long strings never overflow or expand the pet window.
+- **Stale pending request expiry**: added a read-time expiry sweep in `get_attention_summary` and `expire_request_by_key` hooks when live confirmation or input requests time out (`attention.py`, `request_service.py`, `confirm.py`, `input.py`), preventing timed-out requests from keeping the desktop pet or notification bell permanently stuck.
+- **Hash route matching fix**: extracted `pageFromHash` and `isMobileHash` (`frontend/src/lib/routes.ts`) so `#/memory` is no longer misclassified as the `#/m` mobile console route.
+
 ## [0.21.1] — Independent voice tasks and redesigned settings (2026-12-17)
 
 ### Added

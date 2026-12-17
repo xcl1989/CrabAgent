@@ -51,6 +51,57 @@ async def test_pending_request_outranks_everything(db):
 
 
 @pytest.mark.asyncio
+async def test_expired_request_is_swept_and_not_reported(db):
+    """Regression: a request whose TTL lapsed while the server kept running
+    must not keep the desktop pet showing "等待你的选择" forever.
+
+    The startup recovery sweep is the only other expiry trigger, so without
+    the read-time sweep in get_attention_summary this row would stay
+    ``pending`` until the next restart."""
+    task = await task_store.add_task(db, user_id=1, title="发版")
+    req = await rs.create_request(
+        db,
+        user_id=1,
+        request_type="choice",
+        title="确认发布版本",
+        task_id=task["id"],
+        expires_at=datetime.datetime.now() - datetime.timedelta(seconds=1),
+    )
+
+    summary = await attention.get_attention_summary(db, 1)
+
+    assert summary["status"] == "idle"
+    assert summary["groups"]["pending_requests"] == []
+    stored = await rs.get_request(db, req["request_key"], 1)
+    assert stored["status"] == "expired"
+
+
+@pytest.mark.asyncio
+async def test_expire_request_by_key_marks_only_pending(db):
+    """Regression: when the live Future times out the persisted row must flip
+    too, otherwise it outlives the agent that was waiting on it."""
+    req = await rs.create_request(db, user_id=1, request_type="choice", title="选一个")
+
+    assert await rs.expire_request_by_key(req["request_key"], db=db) is True
+    stored = await rs.get_request(db, req["request_key"], 1)
+    assert stored["status"] == "expired"
+    # Idempotent: a second call does nothing and reports it.
+    assert await rs.expire_request_by_key(req["request_key"], db=db) is False
+
+
+@pytest.mark.asyncio
+async def test_expire_request_by_key_keeps_decided_requests(db):
+    """A request the user already answered must never be rewritten to expired."""
+    req = await rs.create_request(db, user_id=1, request_type="choice", title="选一个")
+    await rs.decide_request(db, req["request_key"], 1, "answer", answer="用 0.21.1")
+
+    assert await rs.expire_request_by_key(req["request_key"], db=db) is False
+    stored = await rs.get_request(db, req["request_key"], 1)
+    assert stored["status"] == "approved"
+    assert stored["decision_note"] == "用 0.21.1"
+
+
+@pytest.mark.asyncio
 async def test_unread_results_appear_until_viewed(db):
     task = await task_store.add_task(db, user_id=1, title="写报告")
     _, run_id = await task_service.start_agent_run(db, task["id"], 1)
@@ -89,9 +140,7 @@ async def test_active_runs_and_partial_tasks_grouped(db):
 async def test_partial_tasks_stop_after_result_viewed(db):
     task = await task_store.add_task(db, user_id=1, title="素材包")
     _, run_id = await task_service.start_agent_run(db, task["id"], 1)
-    await task_service.finish_agent_run(
-        db, run_id, 1, "partial", result_summary="生成了大部分素材"
-    )
+    await task_service.finish_agent_run(db, run_id, 1, "partial", result_summary="生成了大部分素材")
     await task_store.update_task(db, task["id"], 1, status="partial")
 
     summary = await attention.get_attention_summary(db, 1)
@@ -121,9 +170,7 @@ async def test_failed_tasks_stop_after_result_viewed(db):
 
 @pytest.mark.asyncio
 async def test_task_items_carry_source_session_in_target(db):
-    task = await task_store.add_task(
-        db, user_id=1, title="失败任务", source_session="sess-abc"
-    )
+    task = await task_store.add_task(db, user_id=1, title="失败任务", source_session="sess-abc")
     await task_store.update_task(db, task["id"], 1, status="failed")
 
     summary = await attention.get_attention_summary(db, 1)

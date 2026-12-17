@@ -103,14 +103,29 @@ export function derivePetState(input: StateMachineInput): PetState {
   };
 }
 
-/** Resolve an optional tool name into a more expressive work animation. */
+/** Resolve an optional tool name (built-in or ACP `kind:title`) into a more expressive work animation. */
 export function toolAnimation(toolName?: string): PetAnimationName | null {
   if (!toolName) return null;
-  const tool = toolName.toLowerCase();
-  if (["read", "glob", "grep", "office_read"].includes(tool)) return "reading";
-  if (["write", "edit", "office_edit"].includes(tool)) return "typing";
-  if (["web_search", "web_scrape", "browser"].includes(tool)) return "searching";
-  if (["bash", "sandbox", "office_create"].includes(tool)) return "tool-using";
+  const raw = toolName.trim().toLowerCase();
+  if (!raw) return null;
+  const colonIdx = raw.indexOf(":");
+  const tool = colonIdx > 0 ? raw.slice(0, colonIdx) : raw;
+  if (["read", "glob", "grep", "office_read", "office_query", "office_render", "office_help"].includes(tool)) {
+    return "reading";
+  }
+  if (["write", "edit", "delete", "move", "office_edit", "office_batch_edit"].includes(tool)) {
+    return "typing";
+  }
+  if (["search", "fetch", "web_search", "web_fetch", "web_scrape", "browser"].includes(tool) || tool.startsWith("browser_")) {
+    return "searching";
+  }
+  if (tool === "think") return "thinking";
+  if (
+    ["execute", "bash", "sandbox", "office_create", "computer_observe", "computer_act"].includes(tool) ||
+    tool.startsWith("macos_")
+  ) {
+    return "tool-using";
+  }
   return null;
 }
 

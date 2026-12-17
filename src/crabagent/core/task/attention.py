@@ -87,6 +87,20 @@ async def get_attention_summary(db: AsyncSession, user_id: int) -> dict:
     """Collect all attention items, grouped and sorted by priority."""
     now = _now()
 
+    # ── expire overdue pending requests first ──
+    # The startup recovery sweep (recovery.py) is the only other place that
+    # flips stale requests to ``expired``. A request whose TTL lapses while
+    # the server keeps running (or whose sibling duplicate was approved
+    # instead) would otherwise stay ``pending`` forever and keep the desktop
+    # pet / notification bell nagging. The desktop pet polls this endpoint
+    # every few seconds, so sweeping here is the cheapest reliable trigger.
+    from crabagent.core.task.request_service import expire_stale_requests
+
+    try:
+        await expire_stale_requests(db, user_id)
+    except Exception:
+        logger.exception("TaskRequest expiry sweep in attention summary failed (non-fatal)")
+
     # ── pending blocking requests ──
     request_rows = (
         await db.execute(

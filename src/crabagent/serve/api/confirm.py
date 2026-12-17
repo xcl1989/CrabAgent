@@ -199,6 +199,14 @@ async def expire_pending_confirm(confirm_id: str, session_id: str, event_bus) ->
         await _resolve_persisted_confirmation(confirm_id, approved=False)
     except Exception:
         logger.debug("Failed to resolve expired confirmation %s", confirm_id, exc_info=True)
+    # Keep the persisted TaskRequest in sync so attention consumers do not
+    # report an approval the agent has already abandoned.
+    try:
+        from crabagent.core.task.request_service import expire_request_by_key
+
+        await expire_request_by_key(confirm_id)
+    except Exception:
+        logger.debug("Failed to expire TaskRequest %s (non-fatal)", confirm_id, exc_info=True)
     await event_bus.emit(
         AgentEvent(
             type=EventType.REQUEST_RESOLVED,

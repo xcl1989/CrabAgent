@@ -2,20 +2,42 @@ const { createInterface } = require('node:readline');
 
 // A separate helper lifetime lets us revoke capture even while a desktop action blocks.
 function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMonitor, hud, invalidate, status }) {
-  let current;
+  let current, chat;
+  function closeChat() {
+    if (chat) hud.close();
+    chat = undefined;
+  }
+  if (hud) ipcMain.on('computer-feedback', (event, frame) => {
+    const wc = event.sender;
+    if (!trusted(wc) || event.senderFrame !== wc.mainFrame || current?.live ||
+        typeof frame?.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(frame.id) ||
+        typeof frame.sessionId !== 'string' || !/^[a-f0-9]{16,32}$/i.test(frame.sessionId)) return;
+    // Only a new desktop tool can claim the panel. Late deltas cannot reclaim
+    // it after a voice clip, navigation, lock, or session switch.
+    if (frame.start === true && /^macos_[a-z_]+$/.test(frame.tool)) {
+      chat = { id: frame.id, sid: frame.sessionId };
+    }
+    if (chat?.id !== frame.id || chat.sid !== frame.sessionId) return;
+    if (frame.dismiss) return closeChat();
+    if (chat.finished) return;
+    const {phase, text, tool, done} = frame;
+    hud.update({id: 'chat:' + chat.id, sessionId: chat.sid, chat:true,
+      routeLabel:'Mac 应用控制 · 返回对话 ↗', phase, text, tool, done: !!done});
+    if (done) chat.finished = true;
+  });
   const trusted = wc => wc && !wc.isDestroyed() && wc === getWindow()?.webContents && wc.getURL().startsWith(origin + '/');
   function stop(reason = '') {
     const old = current;
     current = undefined;
     status?.('off');
     if (!old) return;
+    if (!chat) hud?.close();
     invalidate?.();
-    hud?.close();
     if (old.live && !old.wc.isDestroyed()) old.wc.setBackgroundThrottling(true);
     old.child?.kill();
     if (trusted(old.wc)) old.wc.send('voice-state', { event: 'off', text: reason });
   }
-  for (const key of ['lock-screen', 'suspend', 'user-did-resign-active']) powerMonitor.on(key, () => stop());
+  for (const key of ['lock-screen', 'suspend', 'user-did-resign-active']) powerMonitor.on(key, () => { stop(); closeChat(); });
   ipcMain.handle('voice-toggle', async (event, enable, startup) => {
     const wc = event.sender;
     if (!trusted(wc) || event.senderFrame !== wc.mainFrame) throw Error('Unauthorized voice request');
@@ -56,6 +78,7 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
     if (!trusted(wc) || event.senderFrame !== wc.mainFrame || current?.wc !== wc ||
         !current.clip || frame?.id !== current.clip) return;
     if (!current.live) wc.setBackgroundThrottling(false);
+    chat = undefined;
     current.live = true;
     hud.update(frame);
     if (frame.done || frame.paused) invalidate?.();
@@ -65,6 +88,6 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
       wc.setBackgroundThrottling(true);
     }
   });
-  return stop;
+  return () => { stop(); closeChat(); };
 }
 module.exports = { installVoiceBridge };

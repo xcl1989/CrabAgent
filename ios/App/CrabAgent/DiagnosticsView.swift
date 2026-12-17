@@ -14,6 +14,9 @@ struct DiagnosticsView: View {
     @State private var noticeIsError = false
     @State private var copied = false
     @State private var busy = false
+    @State private var fmTesting = false
+    @State private var fmLines: [String] = []
+    @State private var fmCopied = false
 
     var body: some View {
         List {
@@ -58,6 +61,46 @@ struct DiagnosticsView: View {
                 .disabled(diskBytes == nil)
             }
 
+            Section {
+                Button {
+                    _Concurrency.Task { await runFoundationModelsProbe() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Label(fmTesting ? "正在测试苹果端侧模型…" : "测试苹果端侧模型", systemImage: "cpu")
+                        if fmTesting {
+                            Spacer()
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(fmTesting)
+
+                if !fmLines.isEmpty {
+                    let output = fmLines.joined(separator: "\n")
+                    Text(output)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 4)
+
+                    Button {
+                        UIPasteboard.general.string = output
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        fmCopied = true
+                        _Concurrency.Task {
+                            try? await _Concurrency.Task.sleep(for: .seconds(1.5))
+                            fmCopied = false
+                        }
+                    } label: {
+                        Label(fmCopied ? "已复制测试结果" : "复制测试结果", systemImage: fmCopied ? "checkmark" : "doc.on.doc")
+                    }
+                }
+            } header: {
+                Text("苹果端侧模型 (FoundationModels)")
+            } footer: {
+                Text("实测当前设备的 SystemLanguageModel（端侧）与 PrivateCloudComputeLanguageModel（PCC）可用性、中文回答、结构化提取和工具调用。")
+            }
+
             if let notice {
                 Section {
                     Label(notice, systemImage: noticeIsError ? "exclamationmark.triangle" : "checkmark.circle")
@@ -89,6 +132,15 @@ struct DiagnosticsView: View {
         await reload()
         noticeIsError = !ok
         notice = ok ? "已重建搜索索引。" : "重建索引失败，请稍后重试。"
+    }
+
+    private func runFoundationModelsProbe() async {
+        fmTesting = true
+        fmLines = []
+        defer { fmTesting = false }
+        await FoundationModelsProbe.run { line in
+            fmLines.append(line)
+        }
     }
 
     private func sanitizedReport() -> String {

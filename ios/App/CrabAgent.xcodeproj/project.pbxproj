@@ -82,6 +82,7 @@
 		E0926D54624496AD12A1968D /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 155E74DE48E9A698F6E2894D /* PairingView.swift */; };
 		E29464C8463A111D344BB2F3 /* SystemSchedule.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */; };
 		E2B059D6C8F80CB888A84560 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0B33D8F37072D522BA4255 /* ChatView.swift */; };
+		E95AD47B102FCDC081D72275 /* FoundationModelsProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79C05AA17B52DCC9B8F664BE /* FoundationModelsProbe.swift */; };
 		EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */; };
 		EF361B499093ECCB99EFBB61 /* OfficePreviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0C7AC44DAC6ECD837874E38 /* OfficePreviewSheet.swift */; };
 		F03BDDF42CE45C3DDC7A6EB2 /* ShareOpenPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */; };
@@ -186,6 +187,7 @@
 		77D88111F59F05E058F5D4D7 /* VoiceRecordingActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceRecordingActivityAttributes.swift; sourceTree = "<group>"; };
 		78426D967D4D363347D04094 /* BackgroundRunManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundRunManager.swift; sourceTree = "<group>"; };
 		78B123A9C75E942523471470 /* BriefingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BriefingStore.swift; sourceTree = "<group>"; };
+		79C05AA17B52DCC9B8F664BE /* FoundationModelsProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FoundationModelsProbe.swift; sourceTree = "<group>"; };
 		7AC669A55826B6493C565382 /* CrabAgent.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgent.entitlements; sourceTree = "<group>"; };
 		7F81E083C9097E7D9B69F2EE /* SystemScheduleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScheduleTests.swift; sourceTree = "<group>"; };
 		80B8E46DB3B49260DB3312F4 /* AssistantIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantIdentity.swift; sourceTree = "<group>"; };
@@ -288,6 +290,7 @@
 				FB17B13A058B622F24792671 /* DesktopView.swift */,
 				AB3273DEDB3982A194DE2077 /* DiagnosticsView.swift */,
 				9F87EB41395F0EDFA412C595 /* DocumentScannerView.swift */,
+				79C05AA17B52DCC9B8F664BE /* FoundationModelsProbe.swift */,
 				E8254BE459657A0A4D2728AB /* Info.plist */,
 				089285B12CEEDA663A05F262 /* MarkdownMessageView.swift */,
 				4D40C637D77923F3EC80A838 /* MemoryPanelView.swift */,
@@ -667,6 +670,7 @@
 				C578BFFDF2481EA4C6D1D78A /* DesktopView.swift in Sources */,
 				3E8E99139FA926537869E8F8 /* DiagnosticsView.swift in Sources */,
 				590A314D77D9EB3FA622A669 /* DocumentScannerView.swift in Sources */,
+				E95AD47B102FCDC081D72275 /* FoundationModelsProbe.swift in Sources */,
 				184D84D533C140FE507157C9 /* MarkdownMessageView.swift in Sources */,
 				6C6D21E0448735A752A7999F /* MemoryPanelView.swift in Sources */,
 				11F38A12B9CF8D30185727DB /* NotesPanelView.swift in Sources */,

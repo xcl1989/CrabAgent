@@ -479,6 +479,106 @@ _SUMMARY_PRIORITY = {"waiting": 0, "error": 1, "working": 2, "thinking": 3, "com
 _SUMMARY_TRANSIENT_SECONDS = 6.0
 
 
+_ACP_KIND_LABELS: dict[str, str] = {
+    "execute": "正在执行命令",
+    "read": "正在查看文件",
+    "edit": "正在修改文件",
+    "write": "正在修改文件",
+    "delete": "正在删除文件",
+    "move": "正在移动文件",
+    "search": "正在搜索资料",
+    "fetch": "正在获取网页",
+    "think": "正在整理思路",
+}
+
+_BUILTIN_TOOL_LABELS: dict[str, str] = {
+    "bash": "正在执行命令",
+    "sandbox": "正在执行命令",
+    "read": "正在查看文件",
+    "glob": "正在查看文件",
+    "grep": "正在查看文件",
+    "write": "正在修改文件",
+    "edit": "正在修改文件",
+    "web_search": "正在搜索资料",
+    "web_fetch": "正在浏览网页",
+    "web_scrape": "正在浏览网页",
+    "browser": "正在操作浏览器",
+    "computer_observe": "正在操作共享浏览器",
+    "computer_act": "正在操作共享浏览器",
+    "office_read": "正在查看文档",
+    "office_query": "正在查看文档",
+    "office_render": "正在查看文档",
+    "office_help": "正在查看文档",
+    "office_create": "正在编辑文档",
+    "office_edit": "正在编辑文档",
+    "office_batch_edit": "正在编辑文档",
+    "delegate_task": "正在协作处理子任务",
+    "spawn_sub_agent": "正在协作处理子任务",
+}
+
+_MAX_TOOL_LABEL_CHARS = 18
+
+
+def _normalize_monitor_tool_name(raw_tool_name: str) -> str:
+    """Return a concise tool key for monitor/pet animation without raw command payloads."""
+    cleaned = " ".join((raw_tool_name or "").split())
+    if not cleaned:
+        return ""
+    kind, sep, _ = cleaned.partition(":")
+    if sep:
+        kind_lower = kind.strip().lower()
+        if kind_lower in _ACP_KIND_LABELS or kind_lower == "other":
+            return kind_lower
+    return cleaned if len(cleaned) <= 48 else cleaned[:48]
+
+
+def _format_working_tool_message(raw_tool_name: str) -> str:
+    """Convert raw built-in/ACP/MCP tool names into concise, pet-friendly status copy."""
+    cleaned = " ".join((raw_tool_name or "").split())
+    if not cleaned:
+        return "1 个会话正在执行任务"
+
+    kind, sep, rest = cleaned.partition(":")
+    if sep:
+        kind_lower = kind.strip().lower()
+        if kind_lower in _ACP_KIND_LABELS:
+            return _ACP_KIND_LABELS[kind_lower]
+        if kind_lower == "other":
+            cleaned = rest.strip()
+            if not cleaned:
+                return "正在处理任务"
+
+    lower = cleaned.lower()
+    if lower in _BUILTIN_TOOL_LABELS:
+        return _BUILTIN_TOOL_LABELS[lower]
+    if lower.startswith("browser_"):
+        return "正在操作浏览器"
+    if lower.startswith("macos_"):
+        return "正在操作桌面应用"
+    if lower.startswith("memory_"):
+        return "正在整理记忆"
+    if lower.startswith("office_"):
+        return "正在处理文档"
+    if lower.startswith("schedule"):
+        return "正在处理定时任务"
+    if lower.startswith("skill"):
+        return "正在执行技能"
+    if lower.startswith("mcp__"):
+        short = cleaned.split("__")[-1].strip()
+        if short:
+            if len(short) > _MAX_TOOL_LABEL_CHARS:
+                short = short[: _MAX_TOOL_LABEL_CHARS - 1] + "…"
+            return f"正在调用 {short}"
+        return "正在调用扩展工具"
+
+    # Guard against raw shell commands, file paths, or serialized payloads leaking into the pet bubble.
+    if any(ch in cleaned for ch in ("/", "\\", "=", "{", "[")) or " -" in cleaned:
+        return "正在处理任务"
+    if len(cleaned) > _MAX_TOOL_LABEL_CHARS:
+        cleaned = cleaned[: _MAX_TOOL_LABEL_CHARS - 1] + "…"
+    return f"正在使用 {cleaned}"
+
+
 def _summary_message(status: str, count: int, target: dict | None) -> str:
     if status == "waiting":
         kind = target.get("request_type") if target else ""
@@ -490,7 +590,7 @@ def _summary_message(status: str, count: int, target: dict | None) -> str:
     if status == "working":
         tool_name = (target or {}).get("tool_name", "")
         if count == 1 and tool_name:
-            return f"正在使用 {tool_name} 处理任务"
+            return _format_working_tool_message(tool_name)
         return "1 个会话正在执行任务" if count == 1 else f"{count} 个会话正在执行任务"
     if status == "thinking":
         return "正在整理思路" if count == 1 else f"{count} 个会话正在整理思路"
@@ -583,14 +683,16 @@ async def monitor_summary(
         "title": row[1] if row and row[1] else "未命名会话",
         "request_type": target["request_type"],
     }
-    if target["tool_name"]:
-        target_data["tool_name"] = target["tool_name"]
+    raw_tool_name = target["tool_name"]
+    normalized_tool_name = _normalize_monitor_tool_name(raw_tool_name)
+    if normalized_tool_name:
+        target_data["tool_name"] = normalized_tool_name
     status = target["status"]
     return {
         "status": status,
         "priority": highest_priority,
         "count": len(matching),
-        "message": _summary_message(status, len(matching), target_data),
+        "message": _summary_message(status, len(matching), {**target_data, "tool_name": raw_tool_name}),
         "target": target_data,
         "updated_at": max(item["updated_at"] for item in matching),
     }

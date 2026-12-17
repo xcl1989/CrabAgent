@@ -78,6 +78,7 @@ exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) =>
   }
   ipcMain.on('hud-action', (event, action, key, indexes) => {
     if (!panel || event.sender !== panel.webContents || event.senderFrame !== event.sender.mainFrame) return;
+    if (latest.chat && ['answer','stop','pause','resume','silence'].includes(action)) return;
     if (action === 'answer') {
       const q = latest.question;
       if (!q || latest.busy || latest.done || key !== q.key || !Array.isArray(indexes) ||
@@ -108,7 +109,7 @@ exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) =>
     if (dismissed === frame.id) return;
     const clean = (s, n) => typeof s === 'string' ? s.slice(0, n) : '';
     const fresh = latest?.id !== frame.id;
-    latest = { id: frame.id, hideAfter: [0, 5, 10, 18, 30, 60].includes(frame.prefs?.hideAfter) ? frame.prefs.hideAfter : 18,
+    latest = { id: frame.id, chat: !!frame.chat, hideAfter: [0, 5, 10, 18, 30, 60].includes(frame.prefs?.hideAfter) ? frame.prefs.hideAfter : 18,
       question:q, sessionId:clean(frame.sessionId,32), routeLabel:clean(frame.routeLabel,180), phase: clean(frame.phase, 24), text: clean(frame.text, 6000),
       tool: clean(frame.tool, 80), done: !!frame.done, paused: !!frame.paused, busy: !!frame.busy, expanded };
     if (fresh) { clearTimeout(expire); dismissed = null; }
@@ -146,7 +147,7 @@ exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) =>
     }
     if (latest.done) scheduleClose();
   }
-  const live = id => !!id && latest?.id === id && !latest.done && !latest.paused && !!panel;
+  const live = id => !!id && latest?.id === id && !latest.chat && !latest.done && !latest.paused && !!panel;
   return { update, silence, close, overlaps, live, navigation(id, tool) {
     if (live(id)) update({ ...latest, tool });
   }, visible: () => !!panel, pointer(active) {

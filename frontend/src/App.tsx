@@ -17,14 +17,12 @@ import { FtsStatusBar } from "./components/FtsStatusBar";
 import { DesktopPet } from "./components/DesktopPet";
 import { BackgroundTasks } from "./components/BackgroundTasks";
 import { MobileConsole } from "./pages/mobile/MobileConsole";
+import { isMobileHash, pageFromHash as parsePageFromHash, type PageId } from "./lib/routes";
 
-export type PageId = "chat" | "browser" | "agents" | "memory" | "usage" | "calendar" | "collaboration" | "settings";
-
-const pageIds: readonly PageId[] = ["chat", "browser", "agents", "memory", "usage", "calendar", "collaboration", "settings"];
+export type { PageId };
 
 function pageFromHash(): PageId | null {
-  const page = window.location.hash.replace(/^#\/?/, "").split("/")[0];
-  return pageIds.includes(page as PageId) ? page as PageId : null;
+  return parsePageFromHash(window.location.hash);
 }
 
 interface FtsRebuild {
@@ -378,14 +376,14 @@ function MainApp() {
 }
 
 export default function App() {
-  const [isMobileRoute, setIsMobileRoute] = useState(() => window.location.hash.startsWith("#/m"));
+  const [isMobileRoute, setIsMobileRoute] = useState(() => isMobileHash(window.location.hash));
   useEffect(() => {
-    const onHash = () => setIsMobileRoute(window.location.hash.startsWith("#/m"));
+    const onHash = () => setIsMobileRoute(isMobileHash(window.location.hash));
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  // 移动控制台路由：#/m* 由 MobileConsole 独立接管（PWA standalone 入口）
+  // 移动控制台路由：#/m 及 #/m/* 由 MobileConsole 独立接管（PWA standalone 入口）
   if (isMobileRoute) {
     // 延迟 import 会引入异步闪烁，/m 组件很轻，直接同步引入（见文件头部 import）
     return <MobileConsole />;

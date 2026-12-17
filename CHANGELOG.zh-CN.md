@@ -8,6 +8,17 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.21.2] — 桌宠气泡优化、对话桌面控制悬浮反馈与过期请求清理（2026-12-17）
+
+### 新增
+- **对话触发 macOS 控制的悬浮窗实时反馈**：普通聊天会话调用 `macos_*` 工具时，也会向 macOS 悬浮 HUD 推送只读实时进度帧（`computerFeedback.ts`、`voice-bridge.js`、`voice-hud.js`），与语音任务互不干扰。
+- **iOS `FoundationModels` 真机诊断入口**：在 iOS **设置 → 存储与维护** 中新增苹果端侧模型检测（`FoundationModelsProbe.swift`、`DiagnosticsView.swift`），可一键实测 `SystemLanguageModel` 与 `PrivateCloudComputeLanguageModel` 可用性、结构化提取和工具调用。
+
+### 改进与修复
+- **桌宠气泡与工具文案优化**：后端 `/api/agents/monitor/summary` 将 ACP `kind:title`（如长命令行 `execute:...`）、内置工具与 MCP 工具名统一归一化为简短中文状态文案，不再把整条命令行或长路径塞进气泡；补齐 `petStateMachine.ts` 对 ACP 工具前缀的动作映射；气泡正文限制两行并开启强制折行（`pet.css`），防止长字符串溢出右边界或撑高桌宠窗口。
+- **过期等待请求自动清理**：在 `get_attention_summary` 中增加读取时过期清理，并在实时确认/提问超时或取消时同步将持久化 `TaskRequest` 标记为 `expired`（`attention.py`、`request_service.py`、`confirm.py`、`input.py`），避免过期请求导致桌宠或通知铃铛一直提示待处理。
+- **路由匹配修复**：抽离 `pageFromHash` 与 `isMobileHash`（`frontend/src/lib/routes.ts`），修复 `#/memory` 被误判为 `#/m` 移动控制台路由的问题。
+
 ## [0.21.1] — 独立语音任务与设置页改版（2026-12-17）
 
 ### 新增

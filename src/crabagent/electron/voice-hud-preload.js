@@ -149,9 +149,9 @@ window.addEventListener('DOMContentLoaded', () => {
     $('#route').textContent = f.routeLabel || '';
     $('#route').title = '打开对应会话：' + (f.routeLabel || '');
     $('#route').onclick = () => action('open');
-    $('#toggle').hidden = $('#stop').hidden = f.done;
-    $('#toggle').hidden = f.done || !!f.question;
-    $('#mute').hidden = !f.question && !f.done;
+    $('#stop').hidden = f.chat || f.done;
+    $('#toggle').hidden = f.chat || f.done || !!f.question;
+    $('#mute').hidden = f.chat || (!f.question && !f.done);
     $('#confirm').hidden = true;
     $('#toggle').disabled = f.busy;
     $('#toggle').textContent = f.paused ? '继续' : '暂停';
@@ -187,7 +187,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const hasMore = body.scrollHeight > body.clientHeight + 2;
     $('span').textContent = f.tool || (f.done
       ? (hasMore && !f.expanded ? '移入停留 · 点 ⤢ 展开全文' : '本轮反馈 · 移入停留')
-      : '语音指令 · 实时反馈');
+      : f.chat ? '对话指令 · 实时反馈' : '语音指令 · 实时反馈');
     lastPhase = f.phase;
     if (f.done) { clearInterval(timer); tick(); if (document.body.matches(':hover')) action('enter'); }
   });

@@ -264,3 +264,36 @@ async def expire_stale_requests(db: AsyncSession, user_id: int | None = None) ->
     if rows:
         await db.commit()
     return len(rows)
+
+
+async def expire_request_by_key(request_key: str, db: AsyncSession | None = None) -> bool:
+    """Mark a single pending request as ``expired`` (idempotent).
+
+    Called when the live bridge times out or is cancelled. Without this the
+    row stays ``pending`` in the database even though nothing is waiting on
+    it any more, so every attention consumer (desktop pet, notification
+    bell, workspace badges) keeps reporting a ghost request.
+
+    Opens its own short-lived session by default: callers run inside the
+    agent loop where the request-scoped session may already be closed.
+    Tests pass ``db`` explicitly to stay on the in-memory engine.
+    """
+
+    async def _run(session: AsyncSession) -> bool:
+        result = await session.execute(
+            select(TaskRequest).where(TaskRequest.request_key == request_key, TaskRequest.status == "pending")
+        )
+        row = result.scalar_one_or_none()
+        if not row:
+            return False
+        row.status = "expired"
+        row.decided_at = _now()
+        await session.commit()
+        return True
+
+    if db is not None:
+        return await _run(db)
+    from crabagent.core.database import async_session_factory
+
+    async with async_session_factory() as session:
+        return await _run(session)

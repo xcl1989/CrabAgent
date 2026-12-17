@@ -31,6 +31,7 @@ declare global {
       collaborationBrowserNavigate?: (url: string) => Promise<void>;
       collaborationBrowserAction?: (action: "back" | "forward" | "reload" | "stop" | "computer-stop" | "computer-resume") => Promise<void>;
       onCollaborationBrowserState?: (callback: (state: { url: string; title: string; canGoBack: boolean; canGoForward: boolean; loading: boolean; paused?: boolean; localPreviewOrigins?: string[] }) => void) => void;
+      computerFeedback?: (frame: import("../lib/computerFeedback").ComputerFrame) => void;
       voiceFeedback?: (frame: import("../lib/voiceFeedback").Feedback) => void;
       toggleVoice?: (enabled: boolean, startup?: boolean) => Promise<void>;
       voiceStartup?: (enabled?: boolean) => Promise<{enabled:boolean; start:boolean}>;
@@ -112,11 +113,30 @@ function svgStateKey(s: SvgPetState): string {
 
 function inferToolFromMessage(message: string): string | undefined {
   const text = message.toLowerCase();
-  if (/web_search|web_scrape|搜索|检索|浏览/.test(text)) return "web_search";
+  if (/web_search|web_scrape|web_fetch|搜索|检索|浏览|网页/.test(text)) return "web_search";
   if (/office_read|读取|查看|read|grep|glob/.test(text)) return "read";
-  if (/office_edit|编辑|修改|写入|write|edit/.test(text)) return "edit";
-  if (/bash|命令|执行|终端|pytest|npm/.test(text)) return "bash";
+  if (/office_edit|编辑|修改|写入|删除|write|edit/.test(text)) return "edit";
+  if (/execute|bash|命令|执行|终端|pytest|npm/.test(text)) return "bash";
   return undefined;
+}
+
+/** Collapse whitespace and defensively trim raw command/path strings if a legacy backend emits them. */
+function sanitizeBubbleDetail(detail: string): string {
+  const collapsed = detail.replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  const acpMatch = collapsed.match(/^正在使用\s+([a-z]+):.*处理任务$/i);
+  if (acpMatch) {
+    const kind = acpMatch[1].toLowerCase();
+    if (kind === "execute") return "正在执行命令";
+    if (kind === "read") return "正在查看文件";
+    if (kind === "edit" || kind === "write") return "正在修改文件";
+    if (kind === "delete") return "正在删除文件";
+    if (kind === "search") return "正在搜索资料";
+    if (kind === "fetch") return "正在获取网页";
+    if (kind === "think") return "正在整理思路";
+    return "正在处理任务";
+  }
+  return collapsed;
 }
 
 // ── Trusted work system: persistent attention merge ─────────────────
@@ -719,7 +739,8 @@ export function DesktopPet() {
   // Prefix status text with the selected pet name, e.g. "Mochi: working".
   const statusLabel = activePet.useSprite ? petState.label || svgState.label : svgState.label;
   const bubbleLabel = bubbleLabelForPet(petName, statusLabel);
-  const bubbleDetail = activePet.useSprite ? petState.detail || svgState.detail : svgState.detail;
+  const rawBubbleDetail = activePet.useSprite ? petState.detail || svgState.detail : svgState.detail;
+  const bubbleDetail = sanitizeBubbleDetail(rawBubbleDetail);
   const currentCardKind = cardKind(petState);
   // Quiet mode suppresses routine progress and completion cards, but never hides attention states.
   const bubbleVisible = !quietMode || currentCardKind === "attention" || currentCardKind === "status";
@@ -760,6 +781,7 @@ export function DesktopPet() {
         className="pet-bubble"
         data-visible={bubbleVisible}
         onClick={handleOpenMain}
+        title={bubbleDetail}
         aria-label="打开 CrabAgent"
       >
         <strong>{bubbleLabel}</strong>

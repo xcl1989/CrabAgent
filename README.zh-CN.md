@@ -89,7 +89,7 @@ crabagent --build-desktop
 
 **协作浏览器**在嵌入式浏览器中与用户共享登录状态，Agent 可以导航、通过 `computer_act` 连续执行最多 4 步动作（支持 `observe_after` 自动回图）、填写非敏感表单和读取页面。需要登录、验证码或多因素验证时由用户完成；敏感输入和高风险操作受相应限制。
 
-**macOS 控制**需要主动启用并授权应用。首次使用时按系统提示授予辅助功能和屏幕录制权限；常驻 Helper 守护进程提供融合 Set-of-Mark 截图与 AX 树观察（`macos_observe`）、窗口坐标系 `macos_act` 宏与自动画面稳定等待、Vision OCR 贴合的透明屏幕标注（`macos_annotate`），以及支持悬浮 HUD 与执行中随时暂停/停止/插话纠正的按住说话语音控电脑（可选通过 `CRAB_MACOS_TARGET_NAVIGATION=1` 开启 AX + 局部 OCR 语义精确定位）。移动物理鼠标、点击或双击 Esc 均可立即接管并暂停自动化。权限和支持能力以实际系统与应用为准。
+**macOS 控制**需要主动启用并授权应用。首次使用时按系统提示授予辅助功能和屏幕录制权限；常驻 Helper 守护进程提供融合 Set-of-Mark 截图与 AX 树观察（`macos_observe`）、窗口坐标系 `macos_act` 宏与自动画面稳定等待、Vision OCR 贴合的透明屏幕标注（`macos_annotate`），以及覆盖按住说话语音任务与对话触发桌面控制的悬浮 HUD 实时反馈（支持执行中随时暂停/停止/插话纠正，可选通过 `CRAB_MACOS_TARGET_NAVIGATION=1` 开启 AX + 局部 OCR 语义精确定位）。移动物理鼠标、点击或双击 Esc 均可立即接管并暂停自动化。权限和支持能力以实际系统与应用为准。
 
 ### 语音助手与设置
 

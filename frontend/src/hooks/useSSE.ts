@@ -1,6 +1,7 @@
 import { useEffect, useRef, useCallback, useState } from "react";
 import { connectSSE, SSEEvent } from "../api/events";
 import { createStreamEventBatcher } from "../lib/streamEventBatcher";
+import { computerFeedback } from '../lib/computerFeedback';
 
 const HEARTBEAT_TIMEOUT = 40000; // Reconnect if no event in 40s
 const RECONNECT_DELAY = 2000;
@@ -54,11 +55,16 @@ export function useSSE(
     if (!sessionId) return;
 
     const connectedSessionId = sessionId;
+    const send = window.electronAPI?.computerFeedback;
+    const hud = send && computerFeedback(connectedSessionId, send);
     const batch = createStreamEventBatcher((event) => {
       if (activeSessionRef.current === connectedSessionId && batchRef.current === batch) {
         onEventRef.current(event);
+        hud?.push(event);
       }
     });
+    const clear = batch.clear;
+    batch.clear = () => { clear(); hud?.close(); };
     batchRef.current = batch;
     const es = connectSSE(
       connectedSessionId,
@@ -96,6 +102,7 @@ export function useSSE(
         if (activeSessionRef.current !== connectedSessionId || esRef.current !== es) return;
         wasDisconnectedRef.current = true;
         if (!errorDebounceRef.current) {
+          hud?.close();
           errorDebounceRef.current = setTimeout(() => {
             errorDebounceRef.current = null;
             if (activeSessionRef.current === connectedSessionId && esRef.current === es) {
