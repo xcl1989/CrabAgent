@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.21.1] — Independent voice tasks and redesigned settings (2026-12-17)
+
+### Added
+- The macOS voice assistant now runs across pages, with a tray toggle and opt-in activation at app startup. Answer questions in the HUD or by voice, including multi-select. Customize speech and automatic dismissal.
+- Route voice commands by app, new task, recent task or current chat. Use a personal workspace, separate model and agent preferences, and a collapsible voice group backed by session metadata. Invalid configurations report errors instead of silently switching providers.
+
+### Changed and fixed
+- Grouped settings navigation, keyword search, pending-change indicators, persistent save controls, history navigation and a narrow-screen menu. Voice preferences are grouped and saved locally.
+- macOS control briefly caches visual state per session and branch and rechecks the window before reusing coordinates across turns.
+- Updated DeepSeek Flash context and image capability detection, including provider-prefixed model IDs. Improved unsupported-image fallback, image size estimates and default reasoning effort validation.
+- Added regression coverage for voice routing, interaction, preferences, session lists, HUD, desktop control and model capabilities.
+
 ## [0.21.0] — CrabClaw Computer Use: voice-driven macOS control, fused SoM observation, local OCR visual targeting & chat reload reconciliation (2026-12-16)
 
 ### Added

@@ -1,3 +1,4 @@
+import { voicePreferences } from '../lib/voiceQuestion';
 import { useState, useEffect, useRef, useMemo } from "react";
 import {
   Plus,
@@ -229,6 +230,16 @@ export default function SessionList({
       )
     : sessions, [sessions, query]);
 
+  const [groupVoice, setGroupVoice] = useState(() => voicePreferences().group);
+  const [showVoice, setShowVoice] = useState(false);
+  useEffect(() => {
+    const reload = () => setGroupVoice(voicePreferences().group);
+    window.addEventListener('voice-settings-changed', reload);
+    return () => window.removeEventListener('voice-settings-changed', reload);
+  }, []);
+  const grouped = groupVoice && !query.trim();
+  const voiceRows = grouped ? filtered.filter(s => s.source === 'voice' && !s.pinned) : [];
+  const regularRows = grouped ? filtered.filter(s => s.source !== 'voice' || s.pinned) : filtered;
   const handleSelect = (s: Session) => {
     onSelect(s);
     if (onMobileClose) onMobileClose();
@@ -530,7 +541,11 @@ export default function SessionList({
             {t("common.noResults")}
           </div>
         ) : (
-          filtered.map((s) => {
+          [...regularRows, ...(voiceRows.length ? [null] : []), ...(showVoice ? voiceRows : [])].map((s) => {
+            if (!s) return <button key="voice-group" aria-expanded={showVoice} onClick={() => setShowVoice(!showVoice)}
+              className="flex w-full items-center gap-2 px-3 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]">
+              {showVoice ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}语音任务 · {voiceRows.length}
+            </button>;
             const isActive = activeId === s.session_id;
             return (
               <div
@@ -603,6 +618,7 @@ export default function SessionList({
                         <Pin size={11} className="shrink-0 text-[var(--brand)]" />
                       )}
                       <span className="truncate" onDoubleClick={(e) => { e.stopPropagation(); startRename(s); }}>
+                        {s.source === 'voice' && s.voice_app && `${s.voice_app.split('.').pop()} · `}
                         {s.title || `(${t("session.untitled")})`}
                       </span>
                       {/* The toggle lives in the "..." menu; keep a small always-on

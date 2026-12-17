@@ -215,3 +215,11 @@ describe("SessionList archived section", () => {
     expect(listSessions).not.toHaveBeenCalled();
   });
 });
+
+it('keeps voice tasks collapsed until explicitly opened', async () => {
+  const voice = {...sessions[0], source:'voice', voice_app:'com.apple.Safari', session_id:'v', title:'语音摘要'};
+  await render(<SessionList {...baseProps} sessions={[...sessions,voice]} />);
+  expect(container.textContent).not.toContain('语音摘要');
+  await click(menuItem('语音任务 · 1'));
+  expect(container.textContent).toContain('Safari · 语音摘要');
+});

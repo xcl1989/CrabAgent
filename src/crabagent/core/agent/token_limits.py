@@ -5,7 +5,9 @@ from crabagent.core.config import settings
 DEFAULT_MODEL_TOKEN_LIMITS: dict[str, int] = {
     "deepseek-chat": 1_000_000,
     "deepseek-reasoner": 64_000,
+    "deepseek-flash": 1_000_000,
     "deepseek-v4-flash": 1_000_000,
+    "deepseek-v4.1-flash": 1_000_000,
     "deepseek-v4-pro": 1_000_000,
     "gpt-4o": 128_000,
     "gpt-4o-mini": 128_000,
@@ -130,7 +132,6 @@ _FALLBACK = 1_000_000
 VISION_UNSUPPORTED_EXACT = {
     "deepseek-chat",
     "deepseek-reasoner",
-    "deepseek-v4-flash",
     "deepseek-v4-pro",
     "o3-mini",
     "o1-mini",
@@ -165,10 +166,15 @@ VISION_UNSUPPORTED_PREFIXES = [
 ]
 
 # Explicit capabilities take precedence over legacy family-level deny rules.
-# 仅 glm-5.3-flash / glm-5.4 支持图片输入；glm-5.3（非 flash）不支持。
+# - 智谱：仅 glm-5.3-flash / glm-5.4 支持图片输入；glm-5.3（非 flash）不支持。
+# - DeepSeek：deepseek-flash / deepseek-v4-flash / deepseek-v4.1-flash（及后续 v4.x-flash）
+#   原生支持图片输入；deepseek-chat / deepseek-reasoner / deepseek-v4-pro 仍为纯文本。
 VISION_SUPPORTED_EXACT = {
     "glm-5.3-flash",
     "glm-5.4",
+    "deepseek-flash",
+    "deepseek-v4-flash",
+    "deepseek-v4.1-flash",
 }
 
 # Model name fragments that unambiguously indicate vision capability.
@@ -184,9 +190,11 @@ VISION_SUPPORTED_FRAGMENTS = [
 
 
 def is_vision_model(model: str) -> bool:
-    clean = model.split("/", 1)[-1] if "/" in model else model
+    clean = model.rsplit("/", 1)[-1] if "/" in model else model
     low = clean.lower()
     if low in VISION_SUPPORTED_EXACT:
+        return True
+    if low.startswith("deepseek-v4.") and low.endswith("-flash"):
         return True
     for fragment in VISION_SUPPORTED_FRAGMENTS:
         if fragment in low:
@@ -200,7 +208,7 @@ def is_vision_model(model: str) -> bool:
 
 
 def get_model_token_limit(model: str) -> int:
-    clean = model.split("/", 1)[-1] if "/" in model else model
+    clean = model.rsplit("/", 1)[-1] if "/" in model else model
 
     if settings.model_token_limits and clean in settings.model_token_limits:
         return settings.model_token_limits[clean]

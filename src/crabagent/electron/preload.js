@@ -3,7 +3,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('electronAPI', {
   ...(process.platform === 'darwin' ? {
     voiceFeedback: frame => ipcRenderer.send('voice-feedback', frame),
-    toggleVoice: (enabled) => ipcRenderer.invoke('voice-toggle', enabled),
+    toggleVoice: (enabled, startup) => ipcRenderer.invoke('voice-toggle', enabled, startup),
+    voiceStartup: enabled => ipcRenderer.invoke('voice-startup', enabled),
+    voiceOffline: () => ipcRenderer.send('voice-offline'),
     onVoiceState: (callback) => {
       const listener = (_event, data) => callback(data);
       ipcRenderer.on('voice-state', listener);

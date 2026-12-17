@@ -1,3 +1,5 @@
+import { useVoiceAssistant } from './VoiceAssistant';
+import { VoiceToggleButton } from './VoiceButton';
 import { MessageSquare, Users, Brain, Settings, Sun, Moon, LogOut, Globe, Coins, Calendar, PanelTop, FolderGit2 } from "lucide-react";
 import { useTheme } from "../lib/theme";
 import { cn } from "../lib/cn";
@@ -153,6 +155,7 @@ export function NavBar({
   sessionId?: string | null;
 }) {
   const { t } = useTranslation();
+  const assistant = useVoiceAssistant();
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
 
   return (
@@ -215,6 +218,7 @@ export function NavBar({
       </nav>
 
       <div className="ml-auto flex shrink-0 items-center gap-1">
+        {assistant && <VoiceToggleButton voice={assistant.voice} />}
         {onLogout && (
           <button
             onClick={() => setShowLogoutConfirm(true)}

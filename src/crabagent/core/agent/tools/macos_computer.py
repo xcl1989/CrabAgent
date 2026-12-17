@@ -9,10 +9,14 @@ this module only validates budgets, audits, and relays typed requests.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import io
 import time
 import uuid
 from typing import Any
+
+from PIL import Image
 
 from crabagent.core.agent.tools import macos_target
 from crabagent.core.agent.tools.collaboration_browser import _bridge_request, _result
@@ -24,6 +28,70 @@ from crabagent.core.computer.session import get_session
 _OBSERVATION_TTL = 30
 # Marker stored as the 4th tuple element after a coordinate action consumed the layout.
 _COORDINATE_SPENT = "coordinate_spent"
+# Cross-turn visual checkpoint cache keyed by (session_id, branch_id).
+# Allows a follow-up user turn to verify the window image is unchanged and act immediately
+# without throwing a jarring STALE_OBSERVATION error on every new turn.
+_SESSION_VISUAL_TTL = 300.0
+_SESSION_VISUAL_MAX = 32
+_SESSION_VISUAL_CACHE: dict[
+    tuple[str, str], tuple[int, int, float, dict[str, Any], bytes, bytes | None, bool, bool]
+] = {}
+
+
+def _session_cache_key(context: Any) -> tuple[str, str] | None:
+    if context is None:
+        return None
+    meta = getattr(context, "metadata", None)
+    if not isinstance(meta, dict):
+        return None
+    sid = meta.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    return (sid, str(meta.get("branch_id") or "main"))
+
+
+def _image_thumb(data_url: str) -> bytes | None:
+    """Downsample a data URL image to 96x60 grayscale bytes (mirrors Swift framesMatch)."""
+    try:
+        b64 = data_url.partition(",")[2]
+        if not b64:
+            return None
+        raw = base64.b64decode(b64)
+        with Image.open(io.BytesIO(raw)) as img:
+            return img.convert("L").resize((96, 60), Image.Resampling.BILINEAR).tobytes()
+    except Exception:
+        return None
+
+
+def _visual_frames_match(
+    digest_a: bytes, thumb_a: bytes | None, digest_b: bytes, thumb_b: bytes | None
+) -> bool:
+    if digest_a == digest_b:
+        return True
+    if thumb_a is not None and thumb_b is not None and len(thumb_a) == len(thumb_b) and thumb_a:
+        mean_diff = sum(abs(a - b) for a, b in zip(thumb_a, thumb_b)) / len(thumb_a)
+        return mean_diff < 3.0
+    return False
+
+
+def _save_session_visual(
+    context: Any,
+    window_id: int,
+    pid: int,
+    ts: float,
+    frame: dict[str, Any],
+    digest: bytes,
+    thumb: bytes | None,
+    visual: bool,
+    som: bool,
+) -> None:
+    key = _session_cache_key(context)
+    if not key:
+        return
+    _SESSION_VISUAL_CACHE[key] = (window_id, pid, ts, frame, digest, thumb, visual, som)
+    if len(_SESSION_VISUAL_CACHE) > _SESSION_VISUAL_MAX:
+        oldest = min(_SESSION_VISUAL_CACHE, key=lambda k: _SESSION_VISUAL_CACHE[k][2])
+        _SESSION_VISUAL_CACHE.pop(oldest, None)
 
 
 def _clear_observation(context: Any) -> None:
@@ -82,10 +150,12 @@ def _format_visual_observation(
     context.metadata.pop("_macos_visual_check", None)
     frame = value.get("windowFrame")
     if frame and value.get("windowId") == window_id:
-        context.metadata["_macos_visual_check"] = (
-            stamp, frame, hashlib.sha256(data_url.encode()).digest(), value.get("backend") == "macos-visual",
-            bool(value.get("somCount")),
-        )
+        digest = hashlib.sha256(data_url.encode()).digest()
+        thumb = _image_thumb(data_url)
+        visual = value.get("backend") == "macos-visual"
+        som_flag = bool(value.get("somCount"))
+        context.metadata["_macos_visual_check"] = (stamp, frame, digest, visual, som_flag, thumb)
+        _save_session_visual(context, window_id, pid, stamp[2], frame, digest, thumb, visual, som_flag)
     if targets:
         context.metadata["_macos_press_targets"] = targets
     text = _result(macos_target.remember(context, value))
@@ -290,42 +360,143 @@ def _is_stale_error(exc: BaseException) -> bool:
     )
 
 
-async def _refresh_coordinates(context, window_id, pid):
-    """Only reuse expired coordinates after an identical, fresh, same-window image."""
+async def _refresh_coordinates(
+    context, window_id, pid, *, has_coord: bool = True, auto_observe_missing: bool = False
+):
+    """Reuse expired or cross-turn observations when live capture proves the window is unchanged.
+
+    When ``auto_observe_missing=True`` (used by ``macos_act``), a missing or spent observation
+    silently captures a fresh screenshot instead of failing with a red ``STALE_OBSERVATION`` error.
+    """
     meta = context.metadata
     old = meta.get("_macos_batch_observation")
-    if not old or old[:2] != (window_id, pid) or len(old) != 3:
-        return None
-    age = time.monotonic() - old[2]
-    if age <= _OBSERVATION_TTL:
-        return None
-    saved = meta.get("_macos_visual_check")
-    if not saved or saved[0] != old:
-        return None
-    _, frame, digest, visual, som = saved
-    command = "macos_observe_visual" if visual else "macos_capture"
-    value = await _call_bridge(command, {"windowId": window_id, "som": som}, context)
-    if meta.get("_macos_batch_observation") != old or value.get("pid") != pid or value.get("windowId") != window_id:
-        raise RuntimeError("STALE_OBSERVATION: observation or window identity changed; action not sent")
-    if not value.get("ok") or not isinstance(value.get("dataUrl"), str) or not value["dataUrl"]:
-        raise RuntimeError("STALE_OBSERVATION: cannot verify the target image; action not sent")
-    get_session(context).record(value, observe=True)
-    await record_browser_event(context, "observed", action=command, decision="executed", url="")
-    if meta.get("_macos_batch_observation") != old:
-        raise RuntimeError("STALE_OBSERVATION: concurrent observation; action not sent")
+    now = time.monotonic()
+
+    # Fast path: current turn already has a fresh observation for this window.
     if (
-        time.monotonic() - old[2] <= 90
-        and value.get("windowFrame") == frame
-        and hashlib.sha256(value["dataUrl"].encode()).digest() == digest
+        old
+        and old[:2] == (window_id, pid)
+        and now - old[2] <= _OBSERVATION_TTL
+        and (not has_coord or len(old) == 3)
     ):
-        # Do not renew element references: their lifetime is independent of image matching.
-        meta.pop("_macos_press_targets", None)
-        meta["_macos_batch_observation"] = (window_id, pid, time.monotonic())
         return None
-    return _format_visual_observation(
-        value, window_id, time.monotonic(), context,
-        prefix_text="NOT_EXECUTED: 已更新快照，未执行旧坐标。请直接依据下图重新定位，无需重复截图。",
-    )
+
+    # 1. Same-turn expired observation (within 90s) with matching visual checkpoint.
+    if old and old[:2] == (window_id, pid) and len(old) == 3 and now - old[2] > _OBSERVATION_TTL:
+        saved = meta.get("_macos_visual_check")
+        if saved and saved[0] == old:
+            frame, digest, visual, som = saved[1], saved[2], saved[3], saved[4]
+            thumb = saved[5] if len(saved) > 5 else None
+            command = "macos_observe_visual" if visual else "macos_capture"
+            value = await _call_bridge(command, {"windowId": window_id, "som": som}, context)
+            if (
+                meta.get("_macos_batch_observation") != old
+                or value.get("pid") != pid
+                or value.get("windowId") != window_id
+            ):
+                raise RuntimeError("STALE_OBSERVATION: observation or window identity changed; action not sent")
+            if not value.get("ok") or not isinstance(value.get("dataUrl"), str) or not value["dataUrl"]:
+                raise RuntimeError("STALE_OBSERVATION: cannot verify the target image; action not sent")
+            get_session(context).record(value, observe=True)
+            await record_browser_event(context, "observed", action=command, decision="executed", url="")
+            if meta.get("_macos_batch_observation") != old:
+                raise RuntimeError("STALE_OBSERVATION: concurrent observation; action not sent")
+            new_url = value["dataUrl"]
+            new_digest = hashlib.sha256(new_url.encode()).digest()
+            new_thumb = _image_thumb(new_url)
+            if (
+                time.monotonic() - old[2] <= 90
+                and value.get("windowFrame") == frame
+                and _visual_frames_match(digest, thumb, new_digest, new_thumb)
+            ):
+                # Do not renew element references: their lifetime is independent of image matching.
+                meta.pop("_macos_press_targets", None)
+                fresh_stamp = (window_id, pid, time.monotonic())
+                meta["_macos_batch_observation"] = fresh_stamp
+                meta["_macos_visual_check"] = (fresh_stamp, frame, new_digest, visual, som, new_thumb)
+                _save_session_visual(context, window_id, pid, fresh_stamp[2], frame, new_digest, new_thumb, visual, som)
+                return None
+            return _format_visual_observation(
+                value,
+                window_id,
+                time.monotonic(),
+                context,
+                prefix_text="NOT_EXECUTED: 已更新快照，未执行旧坐标。请直接依据下图重新定位，无需重复截图。",
+            )
+
+    # 2. Cross-turn visual checkpoint (new user turn in the same session/branch).
+    if old is None and (cache_key := _session_cache_key(context)):
+        cached = _SESSION_VISUAL_CACHE.get(cache_key)
+        if cached and cached[0] == window_id and cached[1] == pid and now - cached[2] <= _SESSION_VISUAL_TTL:
+            _, _, _, frame, digest, thumb, visual, som = cached
+            command = "macos_observe_visual" if visual else "macos_capture"
+            value = await _call_bridge(command, {"windowId": window_id, "som": som}, context)
+            if (
+                value.get("ok")
+                and value.get("pid") == pid
+                and value.get("windowId") == window_id
+                and value.get("dataUrl")
+            ):
+                get_session(context).record(value, observe=True)
+                await record_browser_event(context, "observed", action=command, decision="executed", url="")
+                new_url = value["dataUrl"]
+                new_digest = hashlib.sha256(new_url.encode()).digest()
+                new_thumb = _image_thumb(new_url)
+                new_frame = value.get("windowFrame") or frame
+                if not has_coord or (
+                    value.get("windowFrame") == frame
+                    and _visual_frames_match(digest, thumb, new_digest, new_thumb)
+                ):
+                    meta.pop("_macos_press_targets", None)
+                    fresh_stamp = (window_id, pid, time.monotonic())
+                    meta["_macos_batch_observation"] = fresh_stamp
+                    meta["_macos_visual_check"] = (fresh_stamp, new_frame, new_digest, visual, som, new_thumb)
+                    _save_session_visual(
+                        context, window_id, pid, fresh_stamp[2], new_frame, new_digest, new_thumb, visual, som
+                    )
+                    return None
+                return _format_visual_observation(
+                    value,
+                    window_id,
+                    time.monotonic(),
+                    context,
+                    prefix_text=(
+                        "NOT_EXECUTED: 页面自上次观察后已变化，已自动获取最新画面。"
+                        "请直接依据下图确认坐标后再执行，无需重复观察。"
+                    ),
+                )
+
+    # 3. Graceful auto-observe when macos_act is called with no fresh observation yet.
+    if auto_observe_missing:
+        value = await _call_bridge("macos_observe_visual", {"windowId": window_id, "som": True}, context)
+        if value.get("ok") and value.get("pid") == pid and value.get("windowId") == window_id and value.get("dataUrl"):
+            get_session(context).record(value, observe=True)
+            await record_browser_event(context, "observed", action="macos_observe_visual", decision="executed", url="")
+            if not has_coord:
+                new_url = value["dataUrl"]
+                fresh_stamp = (window_id, pid, time.monotonic())
+                meta["_macos_batch_observation"] = fresh_stamp
+                if frame := value.get("windowFrame"):
+                    new_digest = hashlib.sha256(new_url.encode()).digest()
+                    new_thumb = _image_thumb(new_url)
+                    som_flag = bool(value.get("somCount"))
+                    meta["_macos_visual_check"] = (fresh_stamp, frame, new_digest, True, som_flag, new_thumb)
+                    _save_session_visual(
+                        context, window_id, pid, fresh_stamp[2], frame, new_digest, new_thumb, True, som_flag
+                    )
+                return None
+            return _format_visual_observation(
+                value,
+                window_id,
+                time.monotonic(),
+                context,
+                prefix_text=(
+                    "NOT_EXECUTED: 当前窗口尚无最新画面，已自动为您截取最新截图与控件标注。"
+                    "请直接依据下图坐标再次调用 macos_act，无需单独调用观察工具。"
+                ),
+            )
+
+    return None
 
 
 def _input_preconditions(
@@ -1018,11 +1189,13 @@ async def macos_act(
         return _result(result)
     session = get_session(context)
     started = time.monotonic()
-    has_coord_or_press = any(
-        s.get("type") in {"click", "double_click", "right_click", "move", "drag", "press_element"} for s in steps
-    )
-    if has_coord_or_press and not any(s.get("type") == "press_element" for s in steps):
-        if refreshed := await _refresh_coordinates(context, window_id, pid):
+    has_press = any(s.get("type") == "press_element" for s in steps)
+    has_coord = any(s.get("type") in {"click", "double_click", "right_click", "move", "drag"} for s in steps)
+    has_coord_or_press = has_coord or has_press
+    if not has_press:
+        if refreshed := await _refresh_coordinates(
+            context, window_id, pid, has_coord=has_coord, auto_observe_missing=True
+        ):
             return refreshed
     targets = context.metadata.get("_macos_press_targets", {}) if context is not None else {}
     payload = _input_preconditions(context, window_id, pid, consume=has_coord_or_press)

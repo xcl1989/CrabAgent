@@ -32,7 +32,9 @@ declare global {
       collaborationBrowserAction?: (action: "back" | "forward" | "reload" | "stop" | "computer-stop" | "computer-resume") => Promise<void>;
       onCollaborationBrowserState?: (callback: (state: { url: string; title: string; canGoBack: boolean; canGoForward: boolean; loading: boolean; paused?: boolean; localPreviewOrigins?: string[] }) => void) => void;
       voiceFeedback?: (frame: import("../lib/voiceFeedback").Feedback) => void;
-      toggleVoice?: (enabled: boolean) => Promise<void>;
+      toggleVoice?: (enabled: boolean, startup?: boolean) => Promise<void>;
+      voiceStartup?: (enabled?: boolean) => Promise<{enabled:boolean; start:boolean}>;
+      voiceOffline?: () => void;
       onVoiceState?: (callback: (data: { event: string; text?: string; id?: string; interrupt?: string; target?: import("../api/sessions").VoiceTarget }) => void) => () => void;
       macosComputerGetStatus?: () => Promise<{
         config: { inputEnabled: boolean; allowlist: string[] };

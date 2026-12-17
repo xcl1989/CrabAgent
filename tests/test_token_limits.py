@@ -83,3 +83,15 @@ class TestTokenLimits:
 
     def test_glm_52_still_rejects_vision(self):
         assert is_vision_model("glm-5.2") is False
+
+    def test_deepseek_v4_flash_accepts_vision(self):
+        assert is_vision_model("deepseek-flash") is True
+        assert is_vision_model("deepseek-v4-flash") is True
+        assert is_vision_model("deepseek-v4.1-flash") is True
+        assert is_vision_model("openai/deepseek-v4.1-flash") is True
+        assert is_vision_model("openrouter/deepseek/deepseek-v4.1-flash") is True
+        assert is_vision_model("deepseek-v4.2-flash") is True
+        assert is_vision_model("deepseek-v4-pro") is False
+        assert is_vision_model("deepseek-reasoner") is False
+        assert get_model_token_limit("deepseek-v4.1-flash") == 1_000_000
+        assert get_model_token_limit("openrouter/deepseek/deepseek-v4.1-flash") == 1_000_000

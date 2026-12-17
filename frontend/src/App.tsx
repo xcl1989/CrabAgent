@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { api } from "./api/client";
 import LoginPage from "./pages/LoginPage";
+import { VoiceAssistantProvider } from "./components/VoiceAssistant";
 import ChatPage from "./pages/ChatPage";
 import AgentsPage from "./pages/AgentsPage";
 import MemoryPage from "./pages/MemoryPage";
@@ -373,7 +374,7 @@ function MainApp() {
     return <LoginPage onLogin={handleLogin} />;
   }
 
-  return <AuthenticatedApp onLogout={handleLogout} />;
+  return <VoiceAssistantProvider><AuthenticatedApp onLogout={handleLogout} /></VoiceAssistantProvider>;
 }
 
 export default function App() {

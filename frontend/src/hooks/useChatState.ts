@@ -10,6 +10,17 @@ import { useSSE } from "./useSSE";
 
 export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: string, onAutoLoadSession?: (session: Session) => void) {
   const [sessions, setSessions] = useState<Session[]>([]);
+  useEffect(() => {
+    let sequence = 0;
+    const refresh = () => {
+      const seq = ++sequence;
+      void sessionsApi.listSessions(workspace).then(rows => {
+        if (seq === sequence) setSessions(rows);
+      }).catch(() => {});
+    };
+    window.addEventListener('voice-sessions-changed', refresh);
+    return () => { sequence++; window.removeEventListener('voice-sessions-changed', refresh); };
+  }, [workspace]);
   const [activeSession, setActiveSession] = useState<Session | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [sending, setSendingState] = useState(false);
@@ -253,7 +264,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       // was clicked a second time.
       if (manualSelectRef.current) return;
       if (result.length > 0) {
-        const latest = result[0];
+        const latest = result.find(s => s.pinned || s.source !== 'voice') || result[0];
         const latestSeq = ++loadSeqRef.current;
         activeSessionRef.current = latest;
         setActiveSession(latest);
@@ -579,7 +590,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
       try {
         const s = await sessionsApi.getSession(sessionId);
         if (!s) return null;
-        if (s.workspace && workspace && s.workspace !== workspace) {
+        if (s.workspace && s.workspace !== workspace) {
           pendingOpenSessionRef.current = sessionId;
         }
         return s;

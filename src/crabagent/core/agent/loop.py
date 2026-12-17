@@ -611,7 +611,7 @@ async def _run_agent(
                     from crabagent.serve.api.chatgpt_auth import _codex_model_cache
 
                     levels = _codex_model_cache.get("efforts", {}).get(model.split("/", 1)[-1])
-                    if levels is not None and effort not in levels:
+                    if effort != "" and levels is not None and effort not in levels:
                         effort = "medium" if "medium" in levels else (levels[0] if levels else None)
                 if effort:
                     # 智谱 Coding Plan 端点（open.bigmodel.cn/api/coding/paas/v4）在
@@ -1204,8 +1204,12 @@ async def _run_agent(
                 else:
                     _err_compact = err_text.lower().replace(" ", "").replace("_", "")
                     _is_content_type_reject = (
-                        "content.type" in _err_compact or "contentparts" in _err_compact
-                    ) and "text" in _err_compact
+                        (("content.type" in _err_compact or "contentparts" in _err_compact) and "text" in _err_compact)
+                        or "unknownvariant`imageurl`" in _err_compact
+                        or "doesnotsupportimage" in _err_compact
+                        or "notsupportvision" in _err_compact
+                        or "imagesarenotsupported" in _err_compact
+                    )
                     if _is_content_type_reject and not _force_text_only:
                         _force_text_only = True
                         context.metadata["_force_text_only"] = True
@@ -1433,6 +1437,11 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
                         file_path = block.get("file_path", "")
                         mime = block.get("mime", "")
                         size_kb = block.get("size_kb", 0)
+                        if not size_kb:
+                            raw_url = (block.get("image_url") or {}).get("url", "")
+                            if isinstance(raw_url, str) and raw_url.startswith("data:") and "," in raw_url:
+                                b64_part = raw_url.split(",", 1)[1]
+                                size_kb = max(1, round(len(b64_part) * 3 / 4 / 1024))
                         if file_path:
                             text_parts.append(f"\n[Attached image: {file_path} ({mime}, {size_kb}KB)]")
                         elif mime:

@@ -1,12 +1,13 @@
 const { createInterface } = require('node:readline');
 
 // A separate helper lifetime lets us revoke capture even while a desktop action blocks.
-function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMonitor, hud, invalidate }) {
+function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMonitor, hud, invalidate, status }) {
   let current;
   const trusted = wc => wc && !wc.isDestroyed() && wc === getWindow()?.webContents && wc.getURL().startsWith(origin + '/');
   function stop(reason = '') {
     const old = current;
     current = undefined;
+    status?.('off');
     if (!old) return;
     invalidate?.();
     hud?.close();
@@ -15,14 +16,15 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
     if (trusted(old.wc)) old.wc.send('voice-state', { event: 'off', text: reason });
   }
   for (const key of ['lock-screen', 'suspend', 'user-did-resign-active']) powerMonitor.on(key, () => stop());
-  ipcMain.handle('voice-toggle', async (event, enable) => {
+  ipcMain.handle('voice-toggle', async (event, enable, startup) => {
     const wc = event.sender;
     if (!trusted(wc) || event.senderFrame !== wc.mainFrame) throw Error('Unauthorized voice request');
     stop();
     if (enable !== true) return;
     const owner = current = { wc };
     try {
-      const allowed = await ask();
+      status?.('starting');
+      const allowed = await ask(startup === true);
       if (owner !== current) return;
       if (!allowed || !trusted(wc)) return stop();
       const child = owner.child = launch();
@@ -36,7 +38,8 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
         try { msg = JSON.parse(line); } catch { return stop('语音进程输出异常'); }
         if (msg?.event === 'error') return stop(msg.text);
         if (!['installing','ready','hold','start','cancel','final'].includes(msg?.event)) return;
-        if (msg.event === 'hold') invalidate?.();
+        if (['ready','installing','start','final','cancel'].includes(msg.event)) status?.(msg.event);
+        if (msg.event === 'hold') { hud?.silence?.(); invalidate?.(); }
         if (msg.event === 'hold') owner.interrupt = owner.live ? owner.clip : null;
         if (owner.interrupt && ['hold','start','cancel','final'].includes(msg.event)) {
           msg.interrupt = owner.interrupt; // Never turn a late correction into a new request.

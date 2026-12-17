@@ -2,12 +2,42 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>CrabClaw · 语音反馈</title>
 <style>
-*{box-sizing:border-box}body{margin:0;padding:6px;font:13px -apple-system,BlinkMacSystemFont,sans-serif;color:#f6f7ff;user-select:none}
-main{--ink:#85e3cf;border:1px solid #ffffff26;border-radius:17px;background:linear-gradient(120deg,#222a37fa,#181c27f7);box-shadow:0 2px 6px #0004;padding:0 14px;height:172px;display:flex;flex-direction:column;overflow:hidden}
-header{display:flex;align-items:center;gap:9px;height:42px;flex:none;-webkit-app-region:drag;cursor:grab}
-i{width:8px;height:8px;background:var(--ink);border-radius:50%;box-shadow:0 0 9px var(--ink);animation:pulse 1.5s infinite} @keyframes pulse{50%{opacity:.42}}
-.done i{animation:none}.wait{--ink:#ffcd88}.error{--ink:#ffa49b}strong{color:var(--ink);font-size:13px}small{margin-right:auto;font-size:11px;color:#abb6c5}button{background:none;color:#c7d0db;border:0;border-radius:6px;width:24px;height:24px;font:17px -apple-system;cursor:pointer;-webkit-app-region:no-drag}button:hover{background:#ffffff1c;color:white}
-section{flex:1;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:21px;font-size:14px;color:#f1f5fc;user-select:text;scrollbar-width:thin}
-footer{display:flex;gap:8px;align-items:center;border-top:1px solid #ffffff17;margin-top:7px;height:32px;flex:none;color:#a4b2c5;font-size:11px}span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}time{margin-left:auto;flex:none;font-variant-numeric:tabular-nums}
-footer button{width:auto;padding:0 8px;flex:none;font-size:12px;border:1px solid #ffffff29;color:var(--ink)}#stop{color:#fff;background:#a73841;min-width:58px;height:28px;font-weight:600}#stop:hover{background:#cb404b}button:disabled{opacity:.5}footer span{min-width:0}
-</style></head><body><main><header title="拖动此处移动"><i></i><strong></strong><small>CrabClaw</small><button id="open" title="打开主窗口">↗</button><button id="close" title="隐藏反馈，不中止任务">×</button></header><section></section><footer><span></span><time></time><button id="toggle">暂停</button><button id="stop">停止</button></footer></main></body></html>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{padding:6px;font:12.5px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#eef2fa;user-select:none}
+main{--ink:#6ee7d2;border:1px solid #ffffff22;border-radius:15px;background:linear-gradient(140deg,#1f2734f7,#151a24fa);box-shadow:0 6px 20px #0006;padding:0 12px;height:100%;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:7px;height:34px;flex:none;-webkit-app-region:drag;cursor:grab;border-bottom:1px solid #ffffff12}
+i{width:7px;height:7px;background:var(--ink);border-radius:50%;box-shadow:0 0 8px var(--ink);animation:pulse 1.5s infinite;flex:none}
+@keyframes pulse{50%{opacity:.38}}
+.done i{animation:none}.wait{--ink:#ffcd88}.error{--ink:#ff9a92}
+strong{color:var(--ink);font-size:12.5px;font-weight:600;white-space:nowrap}
+small{margin-right:auto;font-size:10.5px;color:#8e9bb0;letter-spacing:.2px;white-space:nowrap}
+button{background:none;color:#b8c3d4;border:0;border-radius:6px;width:22px;height:22px;padding:0;display:inline-flex;align-items:center;justify-content:center;font:13px/1 -apple-system;cursor:pointer;-webkit-app-region:no-drag;transition:background .12s,color .12s}
+button:hover{background:#ffffff1a;color:#fff}
+.body-wrap{position:relative;flex:1;min-height:0;display:flex}
+section{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:7px 4px 7px 0;color:#edf2fc;user-select:text;scroll-padding:8px;scrollbar-width:thin;scrollbar-color:#ffffff33 transparent}
+section::-webkit-scrollbar{width:5px}
+section::-webkit-scrollbar-thumb{background:#ffffff2e;border-radius:99px}
+section::-webkit-scrollbar-thumb:hover{background:#ffffff4d}
+.body-wrap.fade-top section{-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 16px,#000 100%);mask-image:linear-gradient(to bottom,transparent 0,#000 16px,#000 100%)}
+.body-wrap.fade-bottom section{-webkit-mask-image:linear-gradient(to bottom,#000 0,#000 calc(100% - 16px),transparent 100%);mask-image:linear-gradient(to bottom,#000 0,#000 calc(100% - 16px),transparent 100%)}
+.body-wrap.fade-top.fade-bottom section{-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 16px,#000 calc(100% - 16px),transparent 100%);mask-image:linear-gradient(to bottom,transparent 0,#000 16px,#000 calc(100% - 16px),transparent 100%)}
+section p{margin:0 0 6px;overflow-wrap:anywhere}
+section p:last-child,section ul:last-child,section h4:last-child{margin-bottom:0}
+section h4{margin:4px 0 4px;font-size:12.5px;font-weight:600;color:#fff}
+section ul{margin:0 0 6px;padding-left:15px}
+section li{margin:2px 0;overflow-wrap:anywhere}
+section strong{color:#fff;font-weight:600;font-size:inherit;white-space:normal}
+section code{font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:#ffffff14;color:#b8f3e6;padding:1px 4px;border-radius:4px}
+footer{display:flex;gap:7px;align-items:center;border-top:1px solid #ffffff14;height:30px;flex:none;color:#93a2b8;font-size:11px}
+footer span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0}
+time{margin-left:auto;flex:none;font-variant-numeric:tabular-nums;color:#8796ad}
+footer button{width:auto;height:22px;padding:0 8px;flex:none;font-size:11.5px;border:1px solid #ffffff26;color:var(--ink)}
+#stop{color:#fff;background:#a73841;border-color:transparent;min-width:48px;font-weight:600}
+#stop:hover{background:#cb404b}
+button:disabled{opacity:.45;cursor:default}
+#route{flex:none;width:100%;display:block;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:12px/22px -apple-system;color:var(--ink)}
+[hidden]{display:none!important}
+.choice{display:block;width:100%;height:auto;padding:7px 10px;text-align:left;line-height:1.45;overflow-wrap:anywhere;color:#edf2fc;background:#ffffff0a;margin-top:5px;border:1px solid #ffffff18}
+.choice[aria-pressed=true]{border-color:var(--ink);color:var(--ink);background:#ffcd8814}
+</style></head><body><main><header title="拖动此处移动"><i></i><strong></strong><small>CrabClaw</small><button id="expand" title="展开/收起窗口">⤢</button><button id="open" title="打开主窗口">↗</button><button id="close" title="隐藏反馈，不中止任务">×</button></header><button hidden id="route"></button><div class="body-wrap"><section></section></div><footer><span></span><time></time><button hidden id="mute" title="停止朗读">静音</button><button hidden id="confirm">确认选择</button><button id="toggle">暂停</button><button id="stop">停止</button></footer></main></body></html>

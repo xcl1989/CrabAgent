@@ -228,6 +228,9 @@ class Conversation(Base):
     system_prompt: Mapped[str] = mapped_column(Text, default="")
     prompt_locale: Mapped[str] = mapped_column(String(10), default="")
     prompt_schema_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    voice_app: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    voice_effort: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    voice_finished: Mapped[float] = mapped_column(Float, default=0, server_default="0")
     source: Mapped[str] = mapped_column(String(20), default="chat")  # chat | wechat | email | scheduled
     current_file: Mapped[str] = mapped_column(Text, default="")
     workspace_type: Mapped[str] = mapped_column(Text, default="")
@@ -1164,6 +1167,9 @@ async def init_db() -> None:
 
         await ensure_column(conn, "users", "locale", "VARCHAR(10) DEFAULT 'en'")
 
+        await ensure_column(conn, "conversations", "voice_app", "VARCHAR(255) DEFAULT ''")
+        await ensure_column(conn, "conversations", "voice_effort", "VARCHAR(32) DEFAULT ''")
+        await ensure_column(conn, "conversations", "voice_finished", "FLOAT DEFAULT 0")
         await ensure_column(conn, "conversations", "tokens", "INTEGER DEFAULT 0")
         await ensure_column(conn, "conversations", "active_branch", "VARCHAR(32) DEFAULT 'main'")
         await ensure_column(conn, "conversations", "agent", "VARCHAR(100) DEFAULT 'default'")

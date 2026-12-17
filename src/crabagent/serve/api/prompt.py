@@ -591,7 +591,7 @@ It uses the most recently attached image automatically; do not use image_generat
 
     from crabagent.core.agent.skill.loader import discover_skills, register_skill_tool
 
-    skill_dirs = settings.skill_discovery_dirs()
+    skill_dirs = settings.model_copy(update={"workspace": workspace}).skill_discovery_dirs()
     skills = await asyncio.to_thread(discover_skills, skill_dirs)
     if req.voice_target:
         context.system_prompt += req.voice_target.hint()
@@ -641,7 +641,10 @@ It uses the most recently attached image automatically; do not use image_generat
     context.metadata["conversation_history_tool_enabled"] = await history_access_enabled(user.id)
     if not context.metadata["conversation_history_tool_enabled"]:
         context.tool_registry.unregister("conversation_search")
-    context.metadata["reasoning_effort"] = req.reasoning_effort or settings.reasoning_effort
+    context.metadata["reasoning_effort"] = (
+        req.reasoning_effort if req.voice_target and req.reasoning_effort is not None
+        else req.reasoning_effort or settings.reasoning_effort
+    )
 
     context.current_agent = effective_agent
     context.metadata["_current_agent"] = effective_agent
@@ -677,7 +680,7 @@ It uses the most recently attached image automatically; do not use image_generat
                 tool_permissions=context.tool_permissions,
                 allow_delegation=True,
             )
-            if agent_def.get("model"):
+            if agent_def.get("model") and not (req.voice_target and req.model):
                 context.model = agent_def["model"]
 
     # Add history messages first (any persisted agent_switch messages are included
@@ -1219,6 +1222,8 @@ It uses the most recently attached image automatically; do not use image_generat
             return "Error: no ask callback available"
         return await context.ask(question, options, multiple, recommended=recommended, header=header)
 
+    is_voice_session = bool(req.voice_target and getattr(conv, "source", None) == "voice")
+
     async def _run():
         nonlocal usage_flushed
         t0 = time.time()
@@ -1365,6 +1370,21 @@ It uses the most recently attached image automatically; do not use image_generat
             # reply) BEFORE emitting AGENT_END so the frontend's post-run DB sync
             # immediately sees the complete, authoritative history without racing.
             await persistence.finalize()
+            if (
+                is_voice_session
+                and not context.metadata.get("_run_cancelled")
+                and not context.metadata.get("_run_error")
+                and not context.metadata.get("_agent_error")
+            ):
+                try:
+                    async with async_session_factory() as voice_db:
+                        await conv_svc.update_conversation(
+                            voice_db, session_id, voice_finished=time.time(), voice_app=req.voice_target.bundleId,
+                            voice_effort=req.reasoning_effort or "", agent=effective_agent,
+                            model=req.model or resolved_model, provider=req.provider or resolved_provider,
+                        )
+                except Exception:
+                    logger.exception("Could not record voice session completion")
 
             try:
                 await context.event_bus.emit(
@@ -1503,8 +1523,8 @@ It uses the most recently attached image automatically; do not use image_generat
                     await conv_svc.update_conversation(
                         update_db,
                         session_id,
-                        model=resolved_model,
-                        provider=resolved_provider,
+                        model=(req.model or conv.model) if is_voice_session else resolved_model,
+                        provider=(req.provider or conv.provider) if is_voice_session else resolved_provider,
                         tokens=context.total_tokens,
                     )
             except Exception:

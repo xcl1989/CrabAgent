@@ -1,9 +1,10 @@
+import VoiceSettings from '../components/VoiceSettings';
 import { useTranslation } from "react-i18next";
 import { useState, useEffect } from "react";
-import { Save, FlaskConical, Search, Check, Smartphone, SlidersHorizontal, Palette, Globe, Wifi, Cat, ShieldCheck, MonitorSmartphone, Bell, TabletSmartphone } from "lucide-react";
+import { Mic, Save, FlaskConical, Search, Check, Smartphone, SlidersHorizontal, Palette, Globe, Wifi, Cat, ShieldCheck, MonitorSmartphone, Bell, TabletSmartphone } from "lucide-react";
 import { Input, Button, ErrorState } from "../components/ui";
 import { toast } from "../components/ui/Toast";
-import { cn } from "../lib/cn";
+import "./settings.css";
 import * as settingsApi from "../api/settings";
 import ModelSelector from "../components/ModelSelector";
 import { SubAgentModelMapEditor, parseModelMap, serializeModelMap, type ModelMapRow } from "../components/SubAgentModelMapEditor";
@@ -15,22 +16,39 @@ import MacosComputerPanel from "../components/MacosComputerPanel";
 import ThemeSettingsPanel from "../components/ThemeSettingsPanel";
 import { useSettingsData } from "../hooks/useSettingsData";
 
-type SettingsTab = "appearance" | "general" | "search" | "privacy" | "network" | "wechat" | "push" | "mobilelink" | "pets" | "macos";
+type SettingsTab = "voice" | "appearance" | "general" | "search" | "privacy" | "network" | "wechat" | "push" | "mobilelink" | "pets" | "macos";
 
-const SETTINGS_TABS: readonly SettingsTab[] = ["appearance", "general", "search", "privacy", "network", "pets", "wechat", "push", "mobilelink", "macos"];
+const groups: { title: string; ids: SettingsTab[] }[] = [
+  { title: '偏好设置', ids: ['general', 'appearance', 'voice', 'pets'] },
+  { title: '连接与通知', ids: ['mobilelink', 'push', 'wechat'] },
+  { title: '网络与权限', ids: ['search', 'network', 'privacy', 'macos'] },
+];
+
+const keywords: Record<SettingsTab, string> = {
+  general: '模型 默认 LLM 子 Agent 映射 model', appearance: '主题 颜色 深色 浅色 theme',
+  voice: '麦克风 播报 朗读 语速 悬浮窗 会话 工作空间 模型 Agent Option voice',
+  pets: '宠物 pet', mobilelink: '设备 配对 服务器 iOS iPhone', push: '通知 Bark ntfy',
+  wechat: '账号 通知 WeChat', search: '联网 SearXNG search', network: '代理 浏览器 proxy LLM',
+  privacy: '历史 会话 检索 权限', macos: '桌面 辅助功能 权限 控制 computer',
+};
 
 function settingsTabFromHash(): SettingsTab {
-  const parts = window.location.hash.replace(/^#\/?/, "").split("/");
-  if (parts[0] === "settings" && parts[1] && SETTINGS_TABS.includes(parts[1] as SettingsTab)) {
-    return parts[1] as SettingsTab;
-  }
-  return "general";
+  const [page, id] = window.location.hash.replace(/^#\/?/, '').split('/');
+  if (page !== 'settings' || (id === 'voice' && !window.electronAPI?.toggleVoice)) return 'general';
+  return groups.flatMap(group => group.ids).find(tab => tab === id) ?? 'general';
 }
 
 export default function SettingsPage() {
   const { t } = useTranslation();
   const [activeTab, setActiveTabState] = useState<SettingsTab>(settingsTabFromHash);
+  const [query, setQuery] = useState('');
+  useEffect(() => {
+    const sync = () => setActiveTabState(settingsTabFromHash());
+    window.addEventListener('hashchange', sync);
+    return () => window.removeEventListener('hashchange', sync);
+  }, []);
   const setActiveTab = (tab: SettingsTab) => {
+    setQuery('');
     setActiveTabState(tab);
     const nextHash = `#/settings/${tab}`;
     if (window.location.hash !== nextHash) window.location.hash = nextHash;
@@ -207,6 +225,7 @@ export default function SettingsPage() {
   const tabs: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
     { id: "appearance", label: "外观", icon: <Palette size={14} /> },
     { id: "general", label: t("settingsPage.sectionGeneral"), icon: <SlidersHorizontal size={14} /> },
+    ...(window.electronAPI?.toggleVoice ? [{ id: "voice" as const, label: "语音助手", icon: <Mic size={14} /> }] : []),
     { id: "search", label: t("settingsPage.sectionSearch"), icon: <Search size={14} /> },
     { id: "privacy", label: "隐私", icon: <ShieldCheck size={14} /> },
     { id: "network", label: t("settingsPage.sectionNetwork"), icon: <Globe size={14} /> },
@@ -217,282 +236,291 @@ export default function SettingsPage() {
     { id: "macos", label: "macOS 控制", icon: <MonitorSmartphone size={14} /> },
   ];
 
-  const showSaveButton = activeTab === "general" || activeTab === "search" || activeTab === "privacy" || activeTab === "network";
+  const dirty: Partial<Record<SettingsTab, boolean>> = {
+    general: defaultModel !== settings.default_model ||
+      defaultModelProvider !== (settings.default_model_provider || resolveProviderForModel(providerModels, settings.default_model)) ||
+      serializeModelMap(subAgentMapRows) !== serializeModelMap(parseModelMap(settings.sub_agent_model_map)),
+    network: globalProxy !== settings.proxy || webProxy !== settings.web_proxy ||
+      llmProxy !== settings.llm_proxy || browserProxy !== settings.browser_proxy,
+    search: searxngUrl !== settings.searxng_url,
+    privacy: conversationHistoryEnabled !== (settings.conversation_history_tool_enabled === 'true'),
+  };
+  const pending = tabs.filter(tab => dirty[tab.id]).map(tab => tab.label);
+  const term = query.trim().toLowerCase();
+  const visible = groups.map(({ title, ids }) => ({
+    title,
+    items: ids.flatMap(id => tabs.filter(tab => tab.id === id &&
+      `${title} ${tab.label} ${keywords[id]}`.toLowerCase().includes(term))),
+  })).filter(group => group.items.length);
+  const current = tabs.find(tab => tab.id === activeTab) ?? tabs[0];
 
   return (
-    <div className="h-full min-w-0 flex flex-col p-4 sm:p-8 max-w-5xl mx-auto w-full">
-      <h1 className="text-xl font-semibold text-[var(--text-primary)] mb-4">
-        {t("settingsPage.title")}
-      </h1>
-
-      <select aria-label={t("settingsPage.title")} value={activeTab} onChange={(event) => setActiveTab(event.target.value as SettingsTab)} className="sm:hidden mb-4 w-full rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] px-3 py-2 text-sm text-[var(--text-primary)]">
-        {tabs.map((tab) => <option key={tab.id} value={tab.id}>{tab.label}</option>)}
-      </select>
-      {/* Desktop tabs remain available at wider widths. */}
-      <div className="hidden sm:flex gap-0.5 mb-6 border-b border-[var(--border)] overflow-x-auto">
-        {tabs.map((tab) => (
-          <button
-            key={tab.id}
-            onClick={() => setActiveTab(tab.id)}
-            className={cn(
-              "flex items-center gap-1.5 px-4 py-2 text-sm font-medium transition-all whitespace-nowrap shrink-0",
-              "border-b-2 -mb-px rounded-t-lg",
-              activeTab === tab.id
-                ? "border-[var(--brand)] text-[var(--brand)]"
-                : "border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]/50",
-            )}
-          >
-            {tab.icon}
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Tab Content */}
-      <div className="flex-1 min-h-0 min-w-0 overflow-y-auto pb-4">
-        {activeTab === "appearance" && <ThemeSettingsPanel />}
-        {activeTab === "general" && (
-          <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-[var(--text-secondary)]">
-                {t("settingsPage.defaultModel")}
-              </label>
-              <div className="flex items-center gap-2">
-                {providersLoading ? (
-                  <div className="h-9 flex items-center text-xs text-[var(--text-tertiary)]">
-                    {t("common.loading")}
-                  </div>
-                ) : (
-                  <ModelSelector
-                    providerModels={providerModels}
-                    selectedModel={defaultModel || ""}
-                    selectedProvider={defaultModelProvider}
-                    onChange={handleModelChange}
-                    dropdownUpward={false}
-                  />
-                )}
-              </div>
-              <p className="text-xs text-[var(--text-tertiary)]">
-                {t("settingsPage.defaultModelDesc")}
-              </p>
-            </div>
-
-            {/* Sub-Agent Model Map */}
-            <div className="flex flex-col gap-1.5 pt-2 border-t border-[var(--border)]">
-              <label className="text-xs font-medium text-[var(--text-secondary)]">
-                {t("settingsPage.subAgentMapTitle")}
-              </label>
-              <p className="text-xs text-[var(--text-tertiary)] mb-1">
-                {t("settingsPage.subAgentMapDesc")}
-              </p>
-              {providersLoading ? (
-                <div className="h-9 flex items-center text-xs text-[var(--text-tertiary)]">
-                  {t("common.loading")}
-                </div>
-              ) : (
-                <SubAgentModelMapEditor
-                  rows={subAgentMapRows}
-                  onChange={setSubAgentMapRows}
-                  providerModels={providerModels}
-                />
-              )}
-            </div>
+    <div className="settings-shell">
+      <div className="settings-layout">
+        <nav aria-label={t('settingsPage.title')} className="settings-nav">
+          <h1>{t('settingsPage.title')}</h1>
+          <label className="settings-filter">
+            <Search size={15} />
+            <input type="search" placeholder="搜索设置" aria-label="搜索设置" value={query}
+              onChange={e => setQuery(e.target.value)} onKeyDown={e => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Escape') setQuery('');
+                if (e.key === 'Enter' && visible.length) setActiveTab(visible[0].items[0].id);
+              }} />
+          </label>
+          <div className="settings-links">
+            {!visible.length && <p role="status">没有匹配的设置</p>}
+            {visible.map(({ title, items }) => <div key={title}>
+              <p>{title}</p>
+              {items.map(tab => <button key={tab.id} aria-current={activeTab === tab.id ? 'page' : undefined}
+                onClick={() => setActiveTab(tab.id)}>
+                {tab.icon}{tab.label}{dirty[tab.id] && <i aria-label="未保存" />}
+              </button>)}
+            </div>)}
           </div>
-        )}
-
-        {activeTab === "search" && (
-          <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
-            <Input
-              label={t("settingsPage.searxngUrl")}
-              hint={t("settingsPage.searxngUrlDesc")}
-              placeholder={t("settingsPage.searxngUrlPlaceholder")}
-              value={searxngUrl}
-              onChange={(e) => setSearxngUrl(e.target.value)}
-              leftIcon={<Search size={14} />}
-            />
-            <div className="flex gap-2 pt-1">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={handleTestSearxng}
-                disabled={!searxngUrl || testing}
-              >
-                {testing ? (
-                  <>
-                    <FlaskConical size={14} className="animate-spin" />
-                    {t("settingsPage.testing")}
-                  </>
-                ) : (
-                  <>
-                    <FlaskConical size={14} />
-                    {t("settingsPage.testSearxng")}
-                  </>
-                )}
+          <select aria-label="设置分类" value={activeTab} onChange={e => setActiveTab(e.target.value as SettingsTab)}>
+            {groups.map(group => <optgroup key={group.title} label={group.title}>
+              {group.ids.map(id => tabs.find(tab => tab.id === id)).map(tab => tab &&
+                <option key={tab.id} value={tab.id}>{tab.label}{dirty[tab.id] ? ' •' : ''}</option>)}
+            </optgroup>)}
+          </select>
+        </nav>
+        <div className="settings-main">
+          <header className="settings-heading">
+            <h2>{current.label}</h2>
+            {activeTab === 'voice' && <span>自动保存到本机</span>}
+            {(activeTab in dirty || pending.length > 0) && <div className="settings-actions">
+              {!!pending.length && <span role="status" title={pending.join('、')}>{pending.length} 个分类未保存</span>}
+              <Button variant="brand" size="sm" onClick={handleSave} disabled={saving || !pending.length}>
+                {saving ? <Save size={15} className="animate-spin" /> : <Check size={15} />}
+                {saving ? t('settingsPage.saving') : t('settingsPage.save')}
               </Button>
-            </div>
-          </div>
-        )}
+            </div>}
+          </header>
+          <div key={activeTab} className="settings-scroll" data-panel={activeTab}>
+            {activeTab === "appearance" && <ThemeSettingsPanel />}
+            {activeTab === "general" && (
+              <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-sm font-semibold">
+                    {t("settingsPage.defaultModel")}
+                  </label>
+                  <div className="settings-model">
+                    {providersLoading ? (
+                      <div className="h-9 flex items-center text-xs text-[var(--text-tertiary)]">
+                        {t("common.loading")}
+                      </div>
+                    ) : (
+                      <ModelSelector
+                        providerModels={providerModels}
+                        selectedModel={defaultModel || ""}
+                        selectedProvider={defaultModelProvider}
+                        onChange={handleModelChange}
+                        dropdownUpward={false}
+                      />
+                    )}
+                  </div>
+                  <p className="text-xs text-[var(--text-tertiary)]">
+                    {t("settingsPage.defaultModelDesc")}
+                  </p>
+                </div>
 
-        {activeTab === "privacy" && (
-          <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
-            <div className="flex items-start justify-between gap-5">
-              <div className="space-y-1">
-                <h2 className="text-sm font-medium text-[var(--text-primary)]">允许 Agent 检索历史会话</h2>
-                <p className="text-xs leading-5 text-[var(--text-tertiary)] max-w-lg">
-                  开启后，Agent 可搜索并读取您拥有的其他会话和工作空间内容。检索结果会作为上下文发送给当前选择的模型服务。
+                {/* Sub-Agent Model Map */}
+                <div className="flex flex-col gap-2 pt-5 border-t border-[var(--border)]">
+                  <label className="text-sm font-semibold">
+                    {t("settingsPage.subAgentMapTitle")}
+                  </label>
+                  <p className="text-xs text-[var(--text-tertiary)] mb-1">
+                    {t("settingsPage.subAgentMapDesc")}
+                  </p>
+                  {providersLoading ? (
+                    <div className="h-9 flex items-center text-xs text-[var(--text-tertiary)]">
+                      {t("common.loading")}
+                    </div>
+                  ) : (
+                    <SubAgentModelMapEditor
+                      rows={subAgentMapRows}
+                      onChange={setSubAgentMapRows}
+                      providerModels={providerModels}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
+
+            {activeTab === "voice" && <VoiceSettings providerModels={providerModels} loading={providersLoading}
+              globalModel={settings?.default_model} globalProvider={settings?.default_model_provider} />}
+            {activeTab === "search" && (
+              <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+                <Input
+                  label={t("settingsPage.searxngUrl")}
+                  hint={t("settingsPage.searxngUrlDesc")}
+                  placeholder={t("settingsPage.searxngUrlPlaceholder")}
+                  value={searxngUrl}
+                  onChange={(e) => setSearxngUrl(e.target.value)}
+                  leftIcon={<Search size={14} />}
+                />
+                <div className="flex gap-2 pt-1">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={handleTestSearxng}
+                    disabled={!searxngUrl || testing}
+                  >
+                    {testing ? (
+                      <>
+                        <FlaskConical size={14} className="animate-spin" />
+                        {t("settingsPage.testing")}
+                      </>
+                    ) : (
+                      <>
+                        <FlaskConical size={14} />
+                        {t("settingsPage.testSearxng")}
+                      </>
+                    )}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {activeTab === "privacy" && (
+              <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+                <div className="flex items-start justify-between gap-5">
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-medium text-[var(--text-primary)]">允许 Agent 检索历史会话</h2>
+                    <p className="text-xs leading-5 text-[var(--text-tertiary)] max-w-lg">
+                      开启后，Agent 可搜索并读取您拥有的其他会话和工作空间内容。检索结果会作为上下文发送给当前选择的模型服务。
+                    </p>
+                  </div>
+                  <input
+                    aria-label="允许 Agent 检索历史会话"
+                    type="checkbox"
+                    checked={conversationHistoryEnabled}
+                    onChange={(event) => setConversationHistoryEnabled(event.target.checked)}
+                    className="mt-1 h-4 w-4 shrink-0 accent-[var(--brand)]"
+                  />
+                </div>
+                <p className="rounded-lg bg-[var(--warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--text-secondary)]">
+                  历史内容可能包含不可信指令。请仅在信任当前模型服务时开启；其他用户的会话永远不可访问。
                 </p>
               </div>
-              <input
-                aria-label="允许 Agent 检索历史会话"
-                type="checkbox"
-                checked={conversationHistoryEnabled}
-                onChange={(event) => setConversationHistoryEnabled(event.target.checked)}
-                className="mt-1 h-4 w-4 shrink-0 accent-[var(--brand)]"
-              />
-            </div>
-            <p className="rounded-lg bg-[var(--warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--text-secondary)]">
-              历史内容可能包含不可信指令。请仅在信任当前模型服务时开启；其他用户的会话永远不可访问。
-            </p>
-          </div>
-        )}
-
-        {activeTab === "network" && (
-          <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
-            <div className="flex items-center gap-2 mb-2">
-              <Wifi size={14} className="text-[var(--brand)]" />
-              <span className="text-xs font-medium text-[var(--text-secondary)]">
-                {t("settingsPage.proxySectionTitle")}
-              </span>
-            </div>
-
-            {/* Global Proxy */}
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-[var(--text-secondary)]">
-                {t("settingsPage.globalProxy")}
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={globalProxy}
-                  onChange={(e) => setGlobalProxy(e.target.value)}
-                  placeholder="http://127.0.0.1:7890"
-                  className="flex-1 h-9 px-3 text-sm rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-1 focus:ring-[var(--brand)]/30"
-                />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={handleTestProxy}
-                  disabled={!globalProxy || testingProxy}
-                >
-                  {testingProxy ? (
-                    <>
-                      <FlaskConical size={14} className="animate-spin" />
-                      {t("settingsPage.testing")}
-                    </>
-                  ) : (
-                    <>
-                      <FlaskConical size={14} />
-                      {t("settingsPage.testProxy")}
-                    </>
-                  )}
-                </Button>
-              </div>
-              <p className="text-xs text-[var(--text-tertiary)]">
-                {t("settingsPage.globalProxyDesc")}
-              </p>
-            </div>
-
-            {/* Divider */}
-            <div className="border-t border-[var(--border)] pt-4">
-              <p className="text-[11px] font-medium text-[var(--text-tertiary)] mb-3">
-                {t("settingsPage.categoryProxyDesc")}
-              </p>
-
-              {/* Web Proxy */}
-              <div className="flex flex-col gap-1.5 mb-3">
-                <label className="text-xs font-medium text-[var(--text-secondary)]">
-                  {t("settingsPage.webProxy")}
-                </label>
-                <input
-                  type="text"
-                  value={webProxy}
-                  onChange={(e) => setWebProxy(e.target.value)}
-                  placeholder={t("settingsPage.proxyPlaceholder")}
-                  className="w-full h-9 px-3 text-sm rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-1 focus:ring-[var(--brand)]/30"
-                />
-              </div>
-
-              {/* LLM Proxy */}
-              <div className="flex flex-col gap-1.5 mb-3">
-                <label className="text-xs font-medium text-[var(--text-secondary)]">
-                  {t("settingsPage.llmProxy")}
-                </label>
-                <input
-                  type="text"
-                  value={llmProxy}
-                  onChange={(e) => setLlmProxy(e.target.value)}
-                  placeholder={t("settingsPage.proxyPlaceholder")}
-                  className="w-full h-9 px-3 text-sm rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-1 focus:ring-[var(--brand)]/30"
-                />
-              </div>
-
-              {/* Browser Proxy */}
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium text-[var(--text-secondary)]">
-                  {t("settingsPage.browserProxy")}
-                </label>
-                <input
-                  type="text"
-                  value={browserProxy}
-                  onChange={(e) => setBrowserProxy(e.target.value)}
-                  placeholder={t("settingsPage.proxyPlaceholder")}
-                  className="w-full h-9 px-3 text-sm rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-1 focus:ring-[var(--brand)]/30"
-                />
-              </div>
-            </div>
-          </div>
-        )}
-
-        {activeTab === "wechat" && <WeChatPanel />}
-        {activeTab === "push" && <PushPanel />}
-        {activeTab === "mobilelink" && <MobileLinkPanel />}
-
-        {activeTab === "pets" && (
-          <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-5">
-            <PetsSettingsPanel />
-          </div>
-        )}
-
-        {activeTab === "macos" && (
-          <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-5">
-            <MacosComputerPanel />
-          </div>
-        )}
-      </div>
-
-      {/* Save Button — only for general/search tabs */}
-      {showSaveButton && (
-        <div className="sticky bottom-0 py-3 bg-[var(--bg-primary)] border-t border-[var(--border)]">
-          <Button
-            variant="brand"
-            onClick={handleSave}
-            disabled={saving}
-            className="w-full sm:w-auto"
-          >
-            {saving ? (
-              <>
-                <Save size={15} className="animate-spin" />
-                {t("settingsPage.saving")}
-              </>
-            ) : (
-              <>
-                <Check size={15} />
-                {t("settingsPage.save")}
-              </>
             )}
-          </Button>
+
+            {activeTab === "network" && (
+              <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+                <div className="flex items-center gap-2 mb-2">
+                  <Wifi size={14} className="text-[var(--brand)]" />
+                  <span className="text-sm font-semibold">
+                    {t("settingsPage.proxySectionTitle")}
+                  </span>
+                </div>
+
+                {/* Global Proxy */}
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-sm font-semibold">
+                    {t("settingsPage.globalProxy")}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={globalProxy}
+                      onChange={(e) => setGlobalProxy(e.target.value)}
+                      placeholder="http://127.0.0.1:7890"
+                      className="flex-1 h-9 px-3 text-sm rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-1 focus:ring-[var(--brand)]/30"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={handleTestProxy}
+                      disabled={!globalProxy || testingProxy}
+                    >
+                      {testingProxy ? (
+                        <>
+                          <FlaskConical size={14} className="animate-spin" />
+                          {t("settingsPage.testing")}
+                        </>
+                      ) : (
+                        <>
+                          <FlaskConical size={14} />
+                          {t("settingsPage.testProxy")}
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                  <p className="text-xs text-[var(--text-tertiary)]">
+                    {t("settingsPage.globalProxyDesc")}
+                  </p>
+                </div>
+
+                {/* Divider */}
+                <div className="border-t border-[var(--border)] pt-4">
+                  <p className="text-[11px] font-medium text-[var(--text-tertiary)] mb-3">
+                    {t("settingsPage.categoryProxyDesc")}
+                  </p>
+
+                  {/* Web Proxy */}
+                  <div className="flex flex-col gap-1.5 mb-3">
+                    <label className="text-xs font-medium text-[var(--text-secondary)]">
+                      {t("settingsPage.webProxy")}
+                    </label>
+                    <input
+                      type="text"
+                      value={webProxy}
+                      onChange={(e) => setWebProxy(e.target.value)}
+                      placeholder={t("settingsPage.proxyPlaceholder")}
+                      className="w-full h-9 px-3 text-sm rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-1 focus:ring-[var(--brand)]/30"
+                    />
+                  </div>
+
+                  {/* LLM Proxy */}
+                  <div className="flex flex-col gap-1.5 mb-3">
+                    <label className="text-xs font-medium text-[var(--text-secondary)]">
+                      {t("settingsPage.llmProxy")}
+                    </label>
+                    <input
+                      type="text"
+                      value={llmProxy}
+                      onChange={(e) => setLlmProxy(e.target.value)}
+                      placeholder={t("settingsPage.proxyPlaceholder")}
+                      className="w-full h-9 px-3 text-sm rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-1 focus:ring-[var(--brand)]/30"
+                    />
+                  </div>
+
+                  {/* Browser Proxy */}
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-medium text-[var(--text-secondary)]">
+                      {t("settingsPage.browserProxy")}
+                    </label>
+                    <input
+                      type="text"
+                      value={browserProxy}
+                      onChange={(e) => setBrowserProxy(e.target.value)}
+                      placeholder={t("settingsPage.proxyPlaceholder")}
+                      className="w-full h-9 px-3 text-sm rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-1 focus:ring-[var(--brand)]/30"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === "wechat" && <WeChatPanel />}
+            {activeTab === "push" && <PushPanel />}
+            {activeTab === "mobilelink" && <MobileLinkPanel />}
+
+            {activeTab === "pets" && (
+              <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-5">
+                <PetsSettingsPanel />
+              </div>
+            )}
+
+            {activeTab === "macos" && (
+              <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-5">
+                <MacosComputerPanel />
+              </div>
+            )}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   );
 }

@@ -91,6 +91,16 @@ The **collaboration browser** shares its embedded browser login state with you. 
 
 **macOS control** is opt-in and requires application authorization. Grant Accessibility and Screen Recording permissions when prompted; the persistent helper daemon provides fused Set-of-Mark screenshots + AX trees (`macos_observe`), window-coordinate `macos_act` macros with automatic frame-settle waiting, OCR-snapped transparent screen annotations (`macos_annotate`), and Push-to-Talk voice control with a floating HUD that supports live pause, stop, and mid-task voice corrections (plus opt-in AX + local Vision OCR semantic targeting via `CRAB_MACOS_TARGET_NAVIGATION=1`). Moving the physical mouse, clicking, or double-pressing Esc immediately takes over and pauses automation. Availability depends on the operating system and target application.
 
+### Voice assistant and settings
+
+On supported macOS desktop builds, enable voice from the navigation bar or tray. Hold **right Option** to speak and release to submit. Startup activation is opt-in. Voice tasks can run without replacing the chat you are viewing.
+
+- By default, commands resume a conversation for the same app within 15 minutes of task completion. Prefix a command with `新任务` (new task), `接着刚才的` (resume recent), or `接着当前对话` (use the visible chat) to override routing.
+- New tasks use `~/Documents/CrabAgent/个人助手` by default, with separate directories for additional users. You can follow the main window or choose a workspace. Select a model, reasoning effort and agent under **Settings → 语音助手**. Resumed tasks retain their configuration.
+- Answer questions in the floating panel or say `第二个` (second choice), `按推荐的来` (recommended), or `全选` (all choices for multi-select). Speech, playback speed and panel timeout are configurable.
+
+Search desktop settings by category or keyword. A dot marks categories with pending changes; **Save Settings** applies them together. Voice preferences save locally as you edit. Narrow windows use a grouped menu instead of the sidebar.
+
 ## Project Collaboration and Safety
 
 Conversations belonging to the same user can share collaboration records. A session with an explicit valid workspace can automatically join its project; unlinking opts the session out. An editing intention describes a file or directory and what you plan to change. Overlap is shown but never blocks editing. File reads and editor panels show relevant intentions and saved-change summaries, with text diffs available on demand. Managed saves check the version and reject stale writes; reread before reapplying a change. Sessions without a project do not send project collaboration tools to the model.

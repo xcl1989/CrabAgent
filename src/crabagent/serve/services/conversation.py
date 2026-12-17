@@ -14,12 +14,23 @@ async def create_conversation(
     workspace: str = "",
     model: str = "",
     title: str = "",
+    *,
+    source: str = "chat",
+    voice_app: str = "",
+    provider: str = "",
+    agent: str = "default",
+    voice_effort: str = "",
 ) -> Conversation:
     session_id = uuid.uuid4().hex[:16]
     conv = Conversation(
         session_id=session_id,
         user_id=user_id,
         title=title,
+        source=source,
+        voice_app=voice_app,
+        provider=provider,
+        agent=agent,
+        voice_effort=voice_effort,
         # A title supplied at creation time is the user's own; keep automatic
         # writers from replacing it later.
         title_source="manual" if title else "",

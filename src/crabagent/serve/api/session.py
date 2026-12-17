@@ -17,6 +17,13 @@ from crabagent.serve.deps import get_current_user, get_owned_conversation
 from crabagent.serve.services import conversation as conv_svc
 from crabagent.serve.services.chat_prompt import get_chat_base_prompt
 from crabagent.serve.services.message import get_messages, message_to_dict
+from crabagent.serve.services.voice_session import (
+    VoiceExecution,
+    VoiceRoute,
+    personal_workspace,
+    resolve_execution,
+    route_voice,
+)
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
@@ -64,6 +71,8 @@ class CompressSessionResponse(BaseModel):
 
 
 class SessionResponse(BaseModel):
+    source: str = "chat"
+    voice_app: str = ""
     session_id: str
     title: str
     workspace: str
@@ -84,6 +93,8 @@ class SessionResponse(BaseModel):
 def _conv_to_response(conv) -> SessionResponse:
     return SessionResponse(
         session_id=conv.session_id,
+        source=getattr(conv, "source", None) or "chat",
+        voice_app=getattr(conv, "voice_app", None) or "",
         title=conv.title,
         workspace=conv.workspace,
         model=conv.model,
@@ -567,6 +578,27 @@ async def create_session(
     if conv.workspace:
         await _bind_session_in_own_session(user.id, response.session_id, "new project session")
     return response
+
+
+@router.post("/voice-route")
+async def voice_route(req: VoiceRoute, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    conv, created = await route_voice(db, user.id, req)
+    task = _tasks.get(conv.session_id)
+    if task and not task.done():
+        raise HTTPException(409, "目标会话正在执行，请稍后再试")
+    choice = VoiceExecution(model=conv.model, provider=conv.provider, agent=conv.agent, effort=conv.voice_effort or "")
+    if not created:
+        if req.strategy == "current":
+            choice = req.execution
+        elif not choice.model or not choice.provider:
+            raise HTTPException(409, "原会话的模型配置缺失，请说“新任务”重新开始")
+        choice = await resolve_execution(choice)
+    return {
+        "execution": choice,
+        "session": _conv_to_response(conv),
+        "created": created,
+        "personal": conv.workspace == str(personal_workspace(user.id)),
+    }
 
 
 @router.get("/{session_id}", response_model=SessionResponse)

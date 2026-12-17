@@ -1,7 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { voiceRun } from "../lib/voiceRun";
-import VoiceButton from "../components/VoiceButton";
+import { useVoiceAssistant, useVoiceDestination } from "../components/VoiceAssistant";
 import ChatInput from "../components/ChatInput";
 import {
   Bot,
@@ -377,10 +376,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     }
   }, []);
 
-  const feedback = useRef<ReturnType<typeof voiceRun> | null>(null);
+  const feedback = useVoiceAssistant()?.run;
   const wrappedOnEvent = useCallback((event: SSEEvent) => {
-    feedback.current?.event(event);
-    if (event.type === "agent_end" && !event.data.replay) feedback.current = null;
     if (
       event.type === "iteration_end" ||
       event.type === "sub_agent_end" ||
@@ -439,19 +436,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     getSubAgentContent,
     requestMessageImages,
   } = useChatState(wrappedOnEvent, workspace, onAutoLoadSession);
-
-  useEffect(() => {
-    const detach = () => { feedback.current?.detach(); feedback.current = null; };
-    const off = window.electronAPI?.onVoiceState?.(({event, interrupt, text}) => {
-      const run = feedback.current;
-      if (event === "off") detach();
-      else if (run && interrupt === run.id) void run.interrupt(event, text);
-    });
-    return () => { off?.(); detach(); };
-  }, [activeSession?.session_id, activeBranch]);
-  useEffect(() => {
-    if (!connected) feedback.current?.event({ type: "lost", data: {} });
-  }, [connected]);
 
   // Restore saved model state only after the session's runtime is known.
   useEffect(() => {
@@ -1078,12 +1062,37 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     return matches;
   };
 
-  const doSend = async (rawText: string, images: string[], files: { name: string; path: string; size: number }[] = [], voiceTarget?: sessionsApi.VoiceTarget, clipId?: string) => {
+  const submitting = useRef(new Set<string>());
+  const visibleSession = useRef(activeSession?.session_id);
+  visibleSession.current = activeSession?.session_id;
+  const submitAnswer = useCallback(async (sid: string, inputId: string, answer: string) => {
+    if (!sid || submitting.current.has(inputId)) return false;
+    submitting.current.add(inputId);
+    if (visibleSession.current === sid) setMessages((prev) =>
+      prev.map((m) =>
+        m.confirm_id === inputId ? { ...m, confirmed: true, input_answer: answer } : m,
+      ),
+    );
+    try {
+      await sessionsApi.submitInput(sid, inputId, answer);
+      feedback?.current?.resolve(inputId);
+      return true;
+    } catch (err) {
+      if (visibleSession.current === sid) setMessages((prev) =>
+        prev.map((m) =>
+          m.confirm_id === inputId ? { ...m, confirmed: undefined, input_answer: undefined } : m,
+        ),
+      );
+      toast.error(err instanceof Error ? err.message : t("chat.inputFailed", "Failed to submit answer"));
+      return false;
+    } finally { submitting.current.delete(inputId); }
+  }, [setMessages, t]);
+  const handleUserInput = useCallback((inputId: string, answer: string) => {
+    if (activeSession) void submitAnswer(activeSession.session_id, inputId, answer);
+  }, [activeSession, submitAnswer]);
+
+  const doSend = async (rawText: string, images: string[], files: { name: string; path: string; size: number }[] = []) => {
     if (!activeSession) return;
-    const notify = window.electronAPI?.voiceFeedback;
-    const hud = clipId && voiceTarget && notify ? voiceRun(clipId, rawText, notify,
-      (action, text) => sessionsApi.voiceControl(activeSession.session_id, clipId, action, text)) : null;
-    if (!sending || hud) feedback.current = hud;
     const wasSending = sending;
     let text = rawText;
 
@@ -1130,10 +1139,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         currentDocPath || undefined,
         mode === "work" ? workspaceType : undefined,
         mode === "work" && workspaceType !== "browser",
-        voiceTarget,
-        hud?.id,
       );
-      hud?.ready();
       // Adopt persisted user_message_id so post-run DB sync & abort reload keep
       // the same React key and never duplicate the user bubble.
       if (result?.user_message_id) {
@@ -1141,7 +1147,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         setMessages((prev) => prev.map((m) => (m.id === localId ? { ...m, id: dbId } : m)));
       }
     } catch (error) {
-      hud?.event({ type: "send_failed", data: {} });
       if (!wasSending) setSending(false);
       // Roll back the failed optimistic bubble and restore composer draft/attachments
       setMessages((prev) => prev.filter((m) => m.id !== localId));
@@ -1151,6 +1156,31 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
       toast.error(error instanceof Error ? error.message : "Message could not be sent");
     }
   };
+
+  useVoiceDestination({
+    destination: JSON.stringify([
+      activeSession?.session_id,
+      activeBranch,
+      selectedAgent,
+      promptModel,
+      promptProvider,
+      activeEffort,
+      mode,
+      workspaceType,
+      currentDocPath,
+    ]),
+    blocked:
+      !activeSession ||
+      sending ||
+      replaying ||
+      !!localeMismatch ||
+      !!(activeSession.prompt_locale && activeSession.prompt_locale !== i18n.language),
+    send: text => void doSend(text, [], []),
+    options: {
+      current: activeSession?.session_id, workspace, submit: submitAnswer,
+      model: promptModel, provider: promptProvider, agent: selectedAgent, effort: activeEffort,
+    },
+  });
 
   const handleSend = async (text: string) => {
     if ((!text.trim() && pendingImages.length === 0 && pendingFiles.length === 0) || !activeSession)
@@ -1245,26 +1275,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         ),
       );
       toast.error(err instanceof Error ? err.message : t("chat.confirmFailed", "Confirmation failed or expired"));
-    }
-  }, [activeSession?.session_id, setMessages, t]);
-
-  const handleUserInput = useCallback(async (inputId: string, answer: string) => {
-    const sid = activeSession?.session_id;
-    if (!sid) return;
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.confirm_id === inputId ? { ...m, confirmed: true, input_answer: answer } : m,
-      ),
-    );
-    try {
-      await sessionsApi.submitInput(sid, inputId, answer);
-    } catch (err) {
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.confirm_id === inputId ? { ...m, confirmed: undefined, input_answer: undefined } : m,
-        ),
-      );
-      toast.error(err instanceof Error ? err.message : t("chat.inputFailed", "Failed to submit answer"));
     }
   }, [activeSession?.session_id, setMessages, t]);
 
@@ -1760,11 +1770,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
                     {/* Input row */}
                     <div className="flex flex-wrap gap-1.5 items-end sm:flex-nowrap">
-                      <VoiceButton
-                        key={JSON.stringify([activeSession?.session_id, activeBranch, selectedAgent, promptModel, promptProvider, activeEffort, mode, workspaceType, currentDocPath])}
-                        blocked={!activeSession || sending || replaying || !!localeMismatch || !!(activeSession.prompt_locale && activeSession.prompt_locale !== i18n.language)}
-                        send={(text, id, target) => void doSend(text, [], [], target, id)}
-                      />
                       <ChatInput
                         sending={sending}
                         replaying={replaying}
@@ -2309,11 +2314,6 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
 
               {/* Input row */}
               <div className="flex flex-wrap gap-1.5 items-end sm:flex-nowrap sm:gap-2">
-                <VoiceButton
-                  key={JSON.stringify([activeSession?.session_id, activeBranch, selectedAgent, promptModel, promptProvider, activeEffort, mode, workspaceType, currentDocPath])}
-                  blocked={!activeSession || sending || replaying || !!localeMismatch || !!(activeSession.prompt_locale && activeSession.prompt_locale !== i18n.language)}
-                  send={(text, id, target) => void doSend(text, [], [], target, id)}
-                />
                 <ChatInput
                   sending={sending}
                   replaying={replaying}

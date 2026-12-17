@@ -1334,7 +1334,7 @@ async function startCollaborationBridge() {
         }
         if (command === 'macos_hold_game_keys' || command === 'macos_game_plan') {
           if (collaborationStopped) throw new Error('STOPPED');
-          if (macosGameHold) throw new Error('GAME_HOLD_BUSY');
+          if (macosGameHold || macosInputBusy) throw new Error('GAME_HOLD_BUSY');
           if (command === 'macos_game_plan') validateGamePlan(body.payload);
           else validateGameKeys(body.payload);
           const { action_id: actionId, windowId, pid } = body.payload;
@@ -1392,9 +1392,14 @@ async function startCollaborationBridge() {
               pointer = voiceHud.overlaps(macosCommand, body.payload, frame);
             }
           }
-          if (pointer) voiceHud?.pointer(true);
+          // Recheck after any awaited window lookup. Never queue stale clicks behind another run.
+          const mutating = !silentMacCommands.has(command) &&
+            !['windows','observe','observe_visual','capture','annotate'].includes(macosCommand);
+          if (mutating && (macosInputBusy || macosGameHold)) throw new Error('DESKTOP_BUSY: 请重新观察后再操作');
+          if (mutating) macosInputBusy = true;
           let result;
           try {
+            if (pointer) voiceHud?.pointer(true);
             const request = { ...body.payload, command: macosCommand };
             delete request.navPoint;
             if (nav || request.targetPreview) request.navOwner = body.task_id;
@@ -1414,7 +1419,10 @@ async function startCollaborationBridge() {
               voiceHud?.navigation(clip, status);
             }
           }
-          finally { if (pointer) voiceHud?.pointer(false); }
+          finally {
+            if (mutating) macosInputBusy = false;
+            if (pointer) voiceHud?.pointer(false);
+          }
           collaborationBridgeJson(res, 200, { result });
           return;
         }
@@ -1529,6 +1537,7 @@ function macosHelperAvailable() {
 const MACOS_CONFIG_PATH = path.join(app.getPath('userData'), 'macos-computer-config.json');
 let macosHelperSecret = null;
 let macosHelperDaemon = null; // { child, inputEnabled, secret, buf, pending: Map<string, { resolve, timer }>, ready: Promise }
+let macosInputBusy = false;
 let macosGameHold = null;
 const macosGameActionIds = new Map();
 const macosGameCancellations = new Map();
@@ -2050,6 +2059,55 @@ function killBackend() {
   return backendStop;
 }
 
+let voiceOnline = false, voiceStatus = 'off', voiceStartupPending = true, autoPermit = false;
+function refreshVoiceMenu(state = voiceStatus) {
+  voiceStatus = state;
+  const item = voiceTrayItem;
+  if (!item) return;
+  item.enabled = voiceOnline;
+  item.checked = state !== 'off';
+  item.label = ({start:'正在听写', starting:'语音助手 · 准备中', installing:'语音助手 · 下载资源'})[state] || '语音助手 · 右 Option';
+}
+let voiceTrayItem;
+function voiceSender(event) {
+  return win && !win.isDestroyed() && event.sender === win.webContents &&
+    event.senderFrame === event.sender.mainFrame && event.sender.getURL().startsWith(BACKEND_URL + '/');
+}
+function installVoiceStartup() {
+  const file = path.join(app.getPath('userData'), 'voice-autostart.json');
+  const enabled = () => {
+    try { return JSON.parse(fs.readFileSync(file,'utf8')).enabled === true; } catch { return false; }
+  };
+  ipcMain.handle('voice-startup', async (event, value) => {
+    if (!voiceSender(event)) throw Error('Unauthorized voice request');
+    if (typeof value === 'boolean') {
+      if (value && !enabled()) {
+        const {response} = await dialog.showMessageBox(win, {
+          type:'question', buttons:['取消','允许自动开启'], defaultId:0, cancelId:0,
+          message:'每次启动 CrabAgent 时启用全局语音助手？',
+          detail:'此偏好适用于本机桌面客户端。按住右 Option 才录音，松开会提交任务并可能操作当前应用。外部任务附带应用标识、进程和窗口编号。音频在本机处理。',
+        });
+        if (response !== 1 || !voiceSender(event) || !voiceOnline) return {enabled:enabled(),start:false};
+      }
+      fs.writeFileSync(file, JSON.stringify({enabled:value}), {mode:0o600});
+      return {enabled:value,start:false};
+    }
+    voiceOnline = true;
+    refreshVoiceMenu();
+    const on = enabled();
+    const start = voiceStartupPending && on;
+    voiceStartupPending = false;
+    autoPermit = start;
+    return {enabled:on,start};
+  });
+  ipcMain.on('voice-offline', event => { if (voiceSender(event)) disconnectVoice(); });
+}
+function disconnectVoice() {
+  voiceOnline = autoPermit = false;
+  stopVoice();
+  refreshVoiceMenu('off');
+}
+
 // ── Create tray ──
 function createTray() {
   // macOS menu bars require a transparent template image, not the opaque app icon.
@@ -2073,6 +2131,19 @@ function createTray() {
       click: () => showWindow(),
       accelerator: 'CmdOrCtrl+Shift+C',
     },
+    ...(isMac ? [
+      { id:'voice-toggle', type:'checkbox', label:'语音助手 · 右 Option', enabled:false,
+        click: () => {
+          if (voiceOnline && win && !win.isDestroyed() && win.webContents.getURL().startsWith(BACKEND_URL + '/'))
+            win.webContents.send('voice-state', {event:'tray-toggle'});
+        } },
+      { label:'语音助手设置…', click: () => {
+        showWindow();
+        if (win?.webContents.getURL().startsWith(BACKEND_URL + '/'))
+          void win.webContents.executeJavaScript(`window.location.hash = '#/settings/voice'`);
+      } },
+      {type:'separator'},
+    ] : []),
     {
       label: '显示桌宠',
       click: () => showPet(),
@@ -2121,6 +2192,8 @@ function createTray() {
     },
   ]);
 
+  voiceTrayItem = contextMenu.getMenuItemById('voice-toggle');
+  refreshVoiceMenu();
   tray.setContextMenu(contextMenu);
 
   // Double-click tray icon to show window
@@ -2292,10 +2365,10 @@ function createWindow() {
   });
 
   win.webContents.on('did-start-navigation', (_event, _url, inPlace, main) => {
-    if (main && !inPlace) stopVoice();
+    if (main && !inPlace) disconnectVoice();
   });
-  win.webContents.on('render-process-gone', () => stopVoice());
-  win.once('closed', () => stopVoice());
+  win.webContents.on('render-process-gone', disconnectVoice);
+  win.once('closed', disconnectVoice);
   if (saved.maximized) win.maximize();
 
   // Load a local loading screen first (instant — no network needed)
@@ -2716,12 +2789,16 @@ let stopVoice = () => {};
 app.whenReady().then(async () => {
   if (isMac) {
     voiceHud = require('./voice-hud').createHud({
-      BrowserWindow, ipcMain, screen: require('electron').screen, showWindow,
-      control: (action, id) => {
+      BrowserWindow, ipcMain, screen: require('electron').screen,
+      showWindow: sid => {
+        showWindow();
+        if (sid && win && !win.isDestroyed()) win.webContents.send('open-session', sid);
+      },
+      control: (action, id, key, text) => {
         cancelNavigation();
         const wc = win?.webContents;
         if (wc && !wc.isDestroyed() && wc.getURL().startsWith(BACKEND_URL + '/')) {
-          wc.send('voice-state', { event: action, interrupt: id });
+          wc.send('voice-state', { event: action, interrupt: id, id: key, text });
         }
       },
     });
@@ -2729,13 +2806,18 @@ app.whenReady().then(async () => {
       hud: voiceHud, invalidate: () => cancelNavigation(),
       ipcMain, getWindow: () => win, origin: BACKEND_URL,
       powerMonitor: require('electron').powerMonitor,
-      ask: async () => {
-        const { response } = await dialog.showMessageBox(win, {
-          type: 'question', buttons: ['取消', '开启按键听写'], defaultId: 0, cancelId: 0,
-          message: '在当前会话开启按键听写？',
-          detail: '首次可能下载 Apple 中文听写资源。开启全局按键监听后，单独长按右 Option，看到“正在聆听”再说话，松开自动发送到当前模型并可能执行操作。在其他应用中会附带应用标识、进程和窗口编号，优先操作该窗口。Esc 取消。音频在本机处理。',
-        });
-        if (response !== 1) return false;
+      status: refreshVoiceMenu,
+      ask: async startup => {
+        const automatic = startup && autoPermit && voiceOnline;
+        autoPermit = false;
+        if (!automatic) {
+          const { response } = await dialog.showMessageBox(win, {
+            type: 'question', buttons: ['取消', '开启语音助手'], defaultId: 0, cancelId: 0,
+            message: '开启全局语音助手？',
+            detail: '首次可能下载 Apple 中文听写资源。按住右 Option 才录音，松开提交，Esc 取消。外部任务会附带应用标识、进程和窗口编号，并可能操作目标窗口。音频在本机处理。',
+          });
+          if (response !== 1) return false;
+        }
         if (!await require('electron').systemPreferences.askForMediaAccess('microphone')) {
           throw Error('请在系统设置 → 隐私与安全性 → 麦克风中允许 CrabAgent');
         }
@@ -2746,6 +2828,7 @@ app.whenReady().then(async () => {
         return spawn(MACOS_HELPER_PATH, ['--voice'], { stdio: ['pipe','pipe','ignore'] });
       },
     });
+    installVoiceStartup();
     app.on('before-quit', () => stopVoice());
   }
   rotateLogIfNeeded();

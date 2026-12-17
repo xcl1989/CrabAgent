@@ -1,6 +1,8 @@
 import { api } from "./client";
 
 export interface Session {
+  source?: string;
+  voice_app?: string;
   session_id: string;
   title: string;
   workspace: string;

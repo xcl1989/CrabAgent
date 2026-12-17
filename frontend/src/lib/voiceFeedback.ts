@@ -1,6 +1,7 @@
 import type { SSEEvent } from '../api/events';
 
-export type Feedback = { id: string; phase: string; text: string; tool: string; done: boolean; paused?: boolean; busy?: boolean };
+import type {VoiceQuestion, defaults} from './voiceQuestion';
+export type Feedback = { sessionId?: string; routeLabel?: string; question?: VoiceQuestion; prefs?: typeof defaults; id: string; phase: string; text: string; tool: string; done: boolean; paused?: boolean; busy?: boolean };
 const str = (x: unknown) => typeof x === 'string' ? x : '';
 
 // Only forward display text for this accepted voice clip. No tool payloads or reasoning tokens.
@@ -42,7 +43,7 @@ export function voiceFeedback(id: string, request: string, send: (f: Feedback) =
         if (data.cancelled) publish('已停止', '本次执行已取消', true);
         else publish('本轮结束', reply || '请在 CrabAgent 查看执行详情', true);
         break;
-      case 'send_failed': publish('未发送', '请返回 CrabAgent 检查会话', true); break;
+      case 'send_failed': publish('未发送', str(data.text) || '请返回 CrabAgent 检查会话', true); break;
       case 'lost': publish('连接中断', '请在 CrabAgent 查看最新进展'); break;
     }
   };

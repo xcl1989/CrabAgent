@@ -619,3 +619,95 @@ async def test_macos_annotate_supports_ocr_match_text_and_summary_card(monkeypat
     assert calls[0][1]["ttlSeconds"] == 30.0
     assert calls[0][1]["annotations"][0]["match_text"] == "Apple智能"
     assert calls[0][1]["annotations"][1]["kind"] == "card"
+
+
+@pytest.mark.asyncio
+async def test_macos_act_reuses_cross_turn_visual_checkpoint_when_unchanged(monkeypatch):
+    """A follow-up user turn on the same unchanged screen executes immediately without STALE_OBSERVATION."""
+    macos_computer._SESSION_VISUAL_CACHE.clear()
+    calls = []
+    frame = {"x": -1920, "y": 30, "width": 1920, "height": 1170}
+    img = "data:image/jpeg;base64,SAME_IMAGE"
+
+    async def bridge(command, payload, context=None):
+        calls.append(command)
+        if command == "macos_observe_visual":
+            return {
+                "ok": True,
+                "backend": "macos-visual",
+                "windowId": 7,
+                "pid": 42,
+                "windowFrame": frame,
+                "nodes": [],
+                "dataUrl": img,
+                "mime": "image/jpeg",
+            }
+        return {
+            "ok": True,
+            "completed": 1,
+            "results": [{"type": "click", "status": "executed"}],
+            "postObservation": {
+                "ok": True,
+                "backend": "macos-visual",
+                "windowId": 7,
+                "pid": 42,
+                "windowFrame": frame,
+                "nodes": [],
+                "dataUrl": "data:image/jpeg;base64,AFTER_CLICK",
+                "mime": "image/jpeg",
+            },
+        }
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    # Turn 1 observes window 7 in session "s1"
+    turn1 = SimpleNamespace(metadata={"session_id": "s1", "branch_id": "main"}, confirm_callback=None)
+    await macos_computer.macos_observe(7, 42, context=turn1, with_screenshot=True)
+
+    # Turn 2 gets a brand-new AgentContext (no _macos_batch_observation) and calls macos_act directly.
+    turn2 = SimpleNamespace(metadata={"session_id": "s1", "branch_id": "main"}, confirm_callback=None)
+    blocks = await macos_computer.macos_act(7, 42, [{"type": "click", "x": 1422, "y": 20}], context=turn2)
+    assert calls == ["macos_observe_visual", "macos_observe_visual", "macos_act"]
+    assert isinstance(blocks, list)
+    assert blocks[1]["image_url"]["url"] == "data:image/jpeg;base64,AFTER_CLICK"
+
+
+@pytest.mark.asyncio
+async def test_macos_act_returns_fresh_screenshot_instead_of_error_when_screen_changed_or_unobserved(monkeypatch):
+    """When screen changed across turns or has no observation yet, macos_act refreshes gracefully without raising."""
+    macos_computer._SESSION_VISUAL_CACHE.clear()
+    calls = []
+    frame = {"x": 0, "y": 0, "width": 1200, "height": 800}
+
+    async def bridge(command, payload, context=None):
+        calls.append(command)
+        if command == "macos_observe_visual":
+            return {
+                "ok": True,
+                "backend": "macos-visual",
+                "windowId": 7,
+                "pid": 42,
+                "windowFrame": frame,
+                "nodes": [],
+                "dataUrl": "data:image/jpeg;base64,CHANGED" if len(calls) > 1 else "data:image/jpeg;base64,BEFORE",
+                "mime": "image/jpeg",
+            }
+        return {"ok": True, "completed": 1, "results": [{"type": "key", "status": "executed"}]}
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    # 1. Cross-turn screen changed -> returns fresh screenshot without clicking or raising
+    t1 = SimpleNamespace(metadata={"session_id": "s2", "branch_id": "main"}, confirm_callback=None)
+    await macos_computer.macos_observe(7, 42, context=t1, with_screenshot=True)
+    t2 = SimpleNamespace(metadata={"session_id": "s2", "branch_id": "main"}, confirm_callback=None)
+    blocks = await macos_computer.macos_act(7, 42, [{"type": "click", "x": 100, "y": 100}], context=t2)
+    assert calls == ["macos_observe_visual", "macos_observe_visual"]
+    assert isinstance(blocks, list) and "NOT_EXECUTED" in blocks[0]["text"]
+    assert t2.metadata["_macos_batch_observation"][:2] == (7, 42)
+
+    # 2. Brand-new session with no prior observation + non-coordinate key step -> auto-observes and executes
+    t3 = SimpleNamespace(metadata={"session_id": "s3", "branch_id": "main"}, confirm_callback=None)
+    raw_out = await macos_computer.macos_act(
+        7, 42, [{"type": "key", "key": "cmd+w"}], context=t3, observe_after=False
+    )
+    out = json.loads(raw_out)
+    assert out["ok"] is True
+    assert calls[-2:] == ["macos_observe_visual", "macos_act"]

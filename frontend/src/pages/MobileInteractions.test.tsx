@@ -10,7 +10,7 @@ import ChatInput from "../components/ChatInput";
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 const mocks = vi.hoisted(() => ({ save: vi.fn(), cache: vi.fn() }));
 vi.mock("../hooks/useSettingsData", () => ({ useSettingsData: () => ({
-  settings: mockSettings,
+  settings: mocks.cache.mock.lastCall?.[0] ?? mockSettings,
   providerModels: [], settingsLoading: false, providersLoading: true, updateSettings: mocks.cache,
 }) }));
 const mockSettings = { default_model: "", default_model_provider: "", searxng_url: "old", proxy: "", web_proxy: "", llm_proxy: "", browser_proxy: "", sub_agent_model_map: "", conversation_history_tool_enabled: "false" };
@@ -45,6 +45,8 @@ describe("mobile interaction flows", () => {
     const input = container.querySelector<HTMLInputElement>('input[placeholder="settingsPage.searxngUrlPlaceholder"]')!;
     expect(input.value).toBe("old");
     await value(input, "https://search.example");
+    await value(select, "push");
+    expect(button("settingsPage.save").disabled).toBe(false);
     await value(select, "privacy");
     await value(select, "search");
     expect(container.querySelector<HTMLInputElement>('input[placeholder="settingsPage.searxngUrlPlaceholder"]')!.value).toBe("https://search.example");
