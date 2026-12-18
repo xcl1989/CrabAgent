@@ -86,12 +86,21 @@ class TestTokenLimits:
 
     def test_deepseek_v4_flash_accepts_vision(self):
         assert is_vision_model("deepseek-flash") is True
+        assert is_vision_model("deepseek-flash-fast") is True
         assert is_vision_model("deepseek-v4-flash") is True
+        assert is_vision_model("deepseek-v4-flash-fast") is True
         assert is_vision_model("deepseek-v4.1-flash") is True
+        assert is_vision_model("deepseek-v4.1-flash-fast") is True
         assert is_vision_model("openai/deepseek-v4.1-flash") is True
+        assert is_vision_model("openai/deepseek-v4.1-flash-fast") is True
         assert is_vision_model("openrouter/deepseek/deepseek-v4.1-flash") is True
+        assert is_vision_model("openrouter/deepseek/deepseek-v4.1-flash:free") is True
         assert is_vision_model("deepseek-v4.2-flash") is True
+        assert is_vision_model("deepseek-v4.2-flash-fast") is True
         assert is_vision_model("deepseek-v4-pro") is False
+        assert is_vision_model("deepseek-v4-pro-fast") is False
         assert is_vision_model("deepseek-reasoner") is False
+        assert is_vision_model("deepseek-flashback") is False
         assert get_model_token_limit("deepseek-v4.1-flash") == 1_000_000
+        assert get_model_token_limit("deepseek-v4.1-flash-fast") == 1_000_000
         assert get_model_token_limit("openrouter/deepseek/deepseek-v4.1-flash") == 1_000_000

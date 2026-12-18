@@ -1,15 +1,17 @@
 """Memory management API — list, search, update, create, delete."""
 
 from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
-from sqlalchemy import delete, or_, select
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crabagent.core.database import (
     AgentMemory,
     MemoryEmbedding,
+    MemoryRevision,
     User,
     agent_memory_ensure_embedding,
     agent_memory_upsert,
@@ -81,6 +83,7 @@ async def sync_memories(
     value updated after ``since``, returns a conflict so the phone puts it in
     the user's pending inbox rather than silently overwriting.
     """
+    shared = (AgentMemory.scope == "global", func.coalesce(AgentMemory.workspace_path, "") == "")
     since_dt: datetime | None = None
     if req.since:
         try:
@@ -104,7 +107,7 @@ async def sync_memories(
                 select(AgentMemory).where(
                     AgentMemory.user_id == user.id,
                     AgentMemory.key == key,
-                    AgentMemory.scope == "global",
+                    *shared,
                 )
             )
         ).scalars().first()
@@ -161,7 +164,7 @@ async def sync_memories(
                     select(AgentMemory).where(
                         AgentMemory.user_id == user.id,
                         AgentMemory.key == dkey,
-                        AgentMemory.scope == "global",
+                        *shared,
                         AgentMemory.source == "mobile_sync",
                     )
                 )
@@ -180,7 +183,7 @@ async def sync_memories(
 
     stmt = select(AgentMemory).where(
         AgentMemory.user_id == user.id,
-        AgentMemory.scope == "global",
+        *shared,
     )
     if since_dt is not None:
         stmt = stmt.where(AgentMemory.updated_at > since_dt)
@@ -209,11 +212,15 @@ async def sync_memories(
 def _memory_to_dict(m: AgentMemory) -> dict:
     return {
         "id": m.id,
+        "memory_uid": m.memory_uid,
+        "revision": m.content_revision,
+        "epoch": m.visibility_epoch,
         "memory_type": m.memory_type,
         "agent_name": m.agent_name,
         "category": m.category,
         "key": m.key,
         "content": m.content,
+        "summary": m.summary or "",
         "importance": m.importance,
         "confidence": m.confidence,
         "access_count": m.access_count,
@@ -234,6 +241,7 @@ async def list_memories(
     recall_policy: str = Query("", description="Filter by recall policy"),
     limit: int = Query(50, ge=1, le=500, description="Max results"),
     q: str = Query("", description="Search in content"),
+    offset: Annotated[int, Query(ge=0)] = 0,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -262,12 +270,170 @@ async def list_memories(
             AgentMemory.content.icontains(q, autoescape=True),
             AgentMemory.key.icontains(q, autoescape=True),
         ))
-    query = query.order_by(AgentMemory.updated_at.desc()).limit(limit)
+    query = query.order_by(AgentMemory.updated_at.desc(), AgentMemory.id.desc()).offset(offset).limit(limit)
 
     result = await db.execute(query)
     items = [_memory_to_dict(r) for r in result.scalars().all()]
 
     return items
+
+
+class MemoryStamp(BaseModel):
+    uid: str = Field(min_length=1, max_length=32)
+    revision: int = Field(ge=1)
+    epoch: int = Field(ge=1)
+
+
+class ContentChange(MemoryStamp):
+    content: str | None = None
+    restore: int | None = Field(default=None, ge=1)
+
+
+def _matches(stamp: MemoryStamp, user_id: int):
+    return (
+        AgentMemory.user_id == user_id,
+        AgentMemory.memory_uid == stamp.uid,
+        AgentMemory.content_revision == stamp.revision,
+        AgentMemory.visibility_epoch == stamp.epoch,
+    )
+
+
+@router.get("/history/{uid}")
+async def memory_history(uid: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    row = await db.scalar(select(AgentMemory).where(AgentMemory.user_id == user.id, AgentMemory.memory_uid == uid))
+    if not row:
+        raise HTTPException(404, "Memory not found")
+    from crabagent.core.memory_review import same_scope, suggestions
+
+    links = await db.scalars(select(AgentMemory).where(
+        *same_scope(row), or_(AgentMemory.replaced_by_uid == uid,
+                              AgentMemory.memory_uid == (row.replaced_by_uid or ""))
+    ).order_by(AgentMemory.id))
+    related = [{"id": link.id, "key": link.key, "direction": "successor" if link.memory_uid == row.replaced_by_uid else "previous"}
+               for link in links]
+    matches = await suggestions(db, row)
+    past = await db.scalars(
+        select(MemoryRevision)
+        .where(MemoryRevision.user_id == user.id, MemoryRevision.memory_uid == uid)
+        .order_by(MemoryRevision.revision.desc())
+        .limit(20)
+    )
+    return {
+        "current": _memory_to_dict(row),
+        "relations": related,
+        "suggestions": [{"entry": _memory_to_dict(r), "similarity": round(score, 4) if score is not None else None}
+                        for r, score in matches],
+        "history": [
+            {"revision": r.revision, "content": r.content, "replaced_at": r.replaced_at.isoformat() + "Z"} for r in past
+        ],
+    }
+
+
+@router.post("/content")
+async def change_content(
+    req: ContentChange, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+):
+    if (req.content is None) == (req.restore is None):
+        raise HTTPException(422, "Choose either content or a history revision")
+    body = req.content
+    if req.restore is not None:
+        body = await db.scalar(
+            select(MemoryRevision.content).where(
+                MemoryRevision.user_id == user.id,
+                MemoryRevision.memory_uid == req.uid,
+                MemoryRevision.revision == req.restore,
+            )
+        )
+        if body is None:
+            raise HTTPException(404, "Revision unavailable")
+    if not body or not body.strip():
+        raise HTTPException(422, "Empty content")
+    result = await db.execute(
+        update(AgentMemory)
+        .where(*_matches(req, user.id), AgentMemory.content != body)
+        .values(content=body, summary="")
+        .returning(AgentMemory.id, AgentMemory.key)
+    )
+    changed = result.first()
+    if not changed:
+        raise HTTPException(409, "Memory changed or identical")
+    await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == changed.id))
+    await db.commit()
+    try:
+        await agent_memory_ensure_embedding(changed.id, changed.key, body)
+    except Exception:
+        pass  # Startup backfill retries missing vectors.
+    return {"status": "updated"}
+
+
+class ConflictChoice(BaseModel):
+    keep: MemoryStamp
+    pause: MemoryStamp
+
+
+@router.post("/resolve-conflict")
+async def resolve_conflict(
+    req: ConflictChoice, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+):
+    """Resolve a reviewed pair, never infer precedence from timestamps or cosine scores."""
+    from sqlalchemy import func
+    from sqlalchemy.orm import aliased
+
+    if req.keep.uid == req.pause.uid:
+        raise HTTPException(422, "Choose two different memories")
+    kept = aliased(AgentMemory)
+    active = ("", "query_only", "always")
+    # Check both versions in one statement. Global authors need not be the same agent.
+    valid = (
+        select(kept.id)
+        .where(
+            kept.user_id == user.id,
+            kept.memory_uid == req.keep.uid,
+            kept.content_revision == req.keep.revision,
+            kept.visibility_epoch == req.keep.epoch,
+            func.coalesce(kept.recall_policy, "").in_(active),
+            func.coalesce(kept.scope, "") == func.coalesce(AgentMemory.scope, ""),
+            func.coalesce(kept.workspace_path, "") == func.coalesce(AgentMemory.workspace_path, ""),
+            kept.replaced_by_uid.is_(None),
+            or_(kept.scope.in_(("global", "workspace")),
+                func.coalesce(kept.agent_name, "") == func.coalesce(AgentMemory.agent_name, "")),
+        )
+        .correlate(AgentMemory)
+        .exists()
+    )
+    result = await db.execute(
+        update(AgentMemory)
+        .where(*_matches(req.pause, user.id), valid, func.coalesce(AgentMemory.recall_policy, "").in_(active))
+        .values(recall_policy="manual", replaced_by_uid=req.keep.uid)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise HTTPException(409, "Pair changed or scopes differ")
+    await db.commit()
+    return {"status": "paused"}
+
+
+class RecallPreviewRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2048)
+    workspace: str = Field(default="", max_length=4096)
+    agent: str = Field(default="default", min_length=1, max_length=128)
+
+
+@router.post("/preview")
+async def preview_memory(
+    req: RecallPreviewRequest, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+):
+    """Preview a new conversation, not a replay of an existing conversation."""
+    from crabagent.core.agent.session_memory import SessionMemory
+    from crabagent.core.config import settings
+
+    memory = SessionMemory(user.id, 0, "main", req.workspace)
+    trace = {}
+    selected = await memory.fresh_turn(db, req.query, req.agent, trace=trace)
+    return {
+        "enabled": bool(settings.memory_auto_recall and settings.memory_max_inject > 0),
+        "items": [dict(id=row.id, key=row.key, summary=row.summary or "", **trace[row.id]) for row, _ in selected],
+    }
 
 
 @router.get("/quality")
@@ -349,6 +515,8 @@ async def create_memory(
     user: User = Depends(get_current_user),
 ):
     """Create a new memory entry."""
+    if req.scope == "global" and req.workspace_path:
+        raise HTTPException(status_code=422, detail="Global memory cannot have a workspace")
     await agent_memory_upsert(
         user_id=user.id,
         memory_type=req.memory_type,
@@ -390,10 +558,15 @@ async def update_memory(
     if not m:
         raise HTTPException(status_code=404, detail="Memory not found")
 
+    if workspace_path and (scope or m.scope) == "global":
+        raise HTTPException(status_code=422, detail="Global memory cannot have a workspace")
+    if scope == "global":
+        m.workspace_path = ""
     content_changed = bool(content and content != m.content)
     if content_changed:
         await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == m.id))
         m.content = content
+        m.summary = ""  # The previous digest describes a different revision.
     if importance is not None:
         m.importance = importance
     if scope:

@@ -13,7 +13,7 @@ Detected issues
     refining an existing one. Paired with the nearest same-type neighbour so
     the user can see whether it is a duplicate.
 ``lesson_overflow``
-    An agent holds more than ``LESSON_CAP`` lessons; the stale tail is listed.
+    An agent holds more than ``LESSON_CAP`` lessons; a reporting threshold, not an eviction policy.
 """
 
 from __future__ import annotations
@@ -25,7 +25,8 @@ from datetime import datetime
 
 from sqlalchemy import select
 
-from crabagent.core.agent.lesson_dedup import string_similarity_score
+from crabagent.core.agent import lesson_metrics
+from crabagent.core.agent.lesson_dedup import lesson_signature, string_similarity_score
 from crabagent.core.database import AgentMemory, async_session_factory
 
 LESSON_CAP = 40
@@ -158,19 +159,24 @@ async def scan_user_preferences(user_id: int) -> list[dict]:
     return findings
 
 
-async def scan_lessons(user_id: int) -> list[dict]:
+async def _lesson_report(user_id: int) -> tuple[list[dict], list[dict]]:
     async with async_session_factory() as db:
         rows = (await db.execute(
             select(AgentMemory)
             .where(AgentMemory.user_id == user_id, AgentMemory.memory_type == "agent_lesson")
-            .order_by(AgentMemory.agent_name, AgentMemory.importance.desc())
-            .limit(MAX_ROWS_PER_TYPE)
+            .order_by(AgentMemory.agent_name, AgentMemory.importance.desc(), AgentMemory.id)
         )).scalars().all()
     by_agent: dict[str, list[AgentMemory]] = defaultdict(list)
     for row in rows:
         by_agent[row.agent_name or ""].append(row)
     overflow = []
+    stats = []
     for agent, items in by_agent.items():
+        active = [row for row in items if row.recall_policy != "manual"]
+        distinct = {(row.workspace_path or "", row.scope or "agent", lesson_signature(row.content))
+                    for row in active}
+        stats.append(dict(agent=agent, total=len(items), active=len(active), paused=len(items)-len(active),
+                          repeats=len(active)-len(distinct), overflow=max(0, len(items)-LESSON_CAP)))
         if len(items) <= LESSON_CAP:
             continue
         for row in items[LESSON_CAP:]:
@@ -179,15 +185,22 @@ async def scan_lessons(user_id: int) -> list[dict]:
                 "content": row.content or "", "importance": row.importance,
                 "access_count": row.access_count or 0,
                 "created_at": row.created_at.isoformat() if row.created_at else "",
-                "issues": ["lesson_overflow"],
+                "paused": row.recall_policy == "manual", "issues": ["lesson_overflow"],
             })
-    return overflow
+    return overflow, stats
+
+
+async def scan_lessons(user_id: int) -> list[dict]:
+    return (await _lesson_report(user_id))[0]
 
 
 async def build_report(user_id: int) -> dict:
-    preferences, lessons = await asyncio.gather(scan_user_preferences(user_id), scan_lessons(user_id))
+    preferences, (lessons, stats), health = await asyncio.gather(
+        scan_user_preferences(user_id), _lesson_report(user_id), scan_health(user_id)
+    )
     duplicates = [f for f in preferences if (f.get("nearest") or {}).get("duplicate")]
     return {
+        "health": health,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "summary": {
             "preferences_flagged": len(preferences),
@@ -199,4 +212,113 @@ async def build_report(user_id: int) -> dict:
         },
         "preferences": preferences,
         "lessons": lessons,
+        "lesson_stats": stats,
+        "lesson_writes": lesson_metrics.snapshot(user_id),
+        "lesson_threshold": LESSON_CAP,
     }
+
+
+def _counts() -> dict:
+    return dict(
+        total=0,
+        valid=0,
+        legacy=0,
+        missing=0,
+        invalid=0,
+        paused=0,
+        replaced=0,
+        temporary=0,
+        mixed=0,
+        pairs=0,
+        partial=False,
+    )
+
+
+def _pair_count(vectors: list) -> int | None:
+    if len(vectors) < 2:
+        return 0
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    matrix = np.stack(vectors)
+    scores = matrix @ matrix.T
+    return int(np.count_nonzero(np.triu(scores >= 0.90, k=1)))
+
+
+def _health(rows, runtime: dict) -> dict:
+    from crabagent.core.agent.memory_lifecycle import classify
+    from crabagent.core.memory_embed import _EMBEDDING_DIM, _MODEL_NAME, cosine_similarity
+    from crabagent.core.memory_review import _vector
+
+    model = runtime["configured"]
+    dim = {
+        _MODEL_NAME: _EMBEDDING_DIM,
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2": 384,
+        "paraphrase-multilingual-MiniLM-L12-v2": 384,
+    }.get(model)
+    account = _counts()
+    spaces = defaultdict(_counts)
+    buckets = defaultdict(list)
+    for row, name, blob in rows:
+        path = row.workspace_path or ""
+        life = classify(row)
+        paused = row.recall_policy == "manual"
+        if name is None:
+            status = "missing"
+        elif name != model:
+            status = "legacy"
+        else:
+            try:
+                vector = _vector(blob)
+                norm = cosine_similarity(vector, vector)
+                # Retrieval uses a dot product and assumes unit-normalised vectors.
+                valid = (dim is None or len(vector) == dim) and 0.999 <= norm <= 1.001
+            except (ValueError, TypeError, ImportError, OverflowError):
+                valid = False
+            status = "valid" if valid else "invalid"
+            if valid and not paused:
+                scope = row.scope or ""
+                agent = (row.agent_name or "") if scope in ("", "agent") else ""
+                bucket = buckets[path, scope, agent, len(vector)]
+                if len(bucket) < MAX_PAIRWISE:
+                    bucket.append(vector)
+                else:
+                    account["partial"] = spaces[path]["partial"] = True
+        for stats in (account, spaces[path]):
+            stats["total"] += 1
+            stats[status] += 1
+            stats["paused"] += int(paused)
+            stats["replaced"] += int(bool(row.replaced_by_uid))
+            stats["temporary"] += int(life.kind == "temporary")
+            stats["mixed"] += int(life.mixed)
+    for (path, *_), vectors in buckets.items():
+        pairs = _pair_count(vectors)
+        for stats in (account, spaces[path]):
+            if pairs is None:
+                stats["partial"] = True
+            else:
+                stats["pairs"] += pairs
+    return dict(
+        runtime=runtime,
+        account=account,
+        dimension=dim,
+        pair_limit=MAX_PAIRWISE,
+        workspaces=[dict(path=path, **counts) for path, counts in sorted(spaces.items()) if path],
+    )
+
+
+async def scan_health(user_id: int) -> dict:
+    from crabagent.core.database import MemoryEmbedding as E
+    from crabagent.core.memory_embed import runtime_status
+
+    async with async_session_factory() as db:
+        rows = (
+            await db.execute(
+                select(AgentMemory, E.model_name, E.embedding)
+                .outerjoin(E, E.memory_id == AgentMemory.id)
+                .where(AgentMemory.user_id == user_id)
+                .order_by(AgentMemory.id)
+            )
+        ).all()
+    return await asyncio.to_thread(_health, rows, runtime_status())

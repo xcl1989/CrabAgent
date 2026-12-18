@@ -44,7 +44,7 @@ Write-Host "  Done." -ForegroundColor Green
 # ── [3/5] PyInstaller build ──
 Write-Host "[3/5] Compiling Python backend with PyInstaller..." -ForegroundColor Yellow
 Push-Location $ProjectRoot
-pip install pyinstaller -q 2>$null
+pip install pyinstaller "onnxruntime>=1.20" "onnx>=1.19" "transformers>=5,<6" "torch>=2.8" -q 2>$null
 pyinstaller crabagent.spec --clean --noconfirm
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 Pop-Location

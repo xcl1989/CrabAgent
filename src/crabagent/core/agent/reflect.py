@@ -22,15 +22,8 @@ import re
 
 import litellm
 
-from crabagent.core.agent import preference_schema
-from crabagent.core.agent.lesson_dedup import (
-    EMBEDDING_DEDUP_THRESHOLD,
-    STRING_DEDUP_THRESHOLD,
-    embedding_similarity_score,
-    looks_like_meta_lesson,
-    normalize_lesson_text,
-    string_similarity_score,
-)
+from crabagent.core.agent import lesson_metrics, preference_schema
+from crabagent.core.agent.lesson_dedup import reject_lesson_write
 from crabagent.core.agent.preference_schema import GENERIC_SLUGS as GENERIC_SLUGS_IMPORTED
 from crabagent.core.provider_store import (
     get_default_provider,
@@ -172,6 +165,7 @@ async def llm_reflect_lesson(
     provider_name: str | None = None,
     error_msg: str = "",
     existing_lessons: list[dict] | None = None,
+    user_id: int = 0,
 ) -> dict | None:
     try:
         if error_msg:
@@ -245,7 +239,7 @@ async def llm_reflect_lesson(
         insight = ""
         slug = ""
         for line in text.split("\n"):
-            line = line.strip()
+            line = line.strip().replace("：", ":", 1) if ":" not in line else line.strip()
             if line.lower().startswith("category:") or line.startswith("类别:"):
                 cat = line.split(":", 1)[1].strip().lower()
                 if cat in {"code", "research", "analysis", "writing", "general"}:
@@ -255,33 +249,13 @@ async def llm_reflect_lesson(
             elif line.lower().startswith("insight:") or line.startswith("经验:") or line.startswith("反思:"):
                 insight = line.split(":", 1)[1].strip()
 
-        if not insight:
-            # Fallback: take the last non-empty line (LLMs often put the answer
-            # at the end after analysis).  Reject the whole response if it looks
-            # like meta-reflection rather than a lesson.
-            from crabagent.core.agent.lesson_dedup import looks_like_meta_lesson
-
-            lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
-            candidate = lines[-1] if lines else ""
-            if candidate and not looks_like_meta_lesson(candidate):
-                insight = candidate
-
+        # Only a labelled final answer is a lesson, never a trailing draft.
         if not insight:
             logger.debug("llm_reflect_lesson for %s: no insight extracted from response", agent_name)
             return None
 
-        if _is_generic_praise(insight):
-            logger.debug("llm_reflect_lesson for %s: insight too generic, skipping", agent_name)
-            return None
-
-        from crabagent.core.agent.lesson_dedup import looks_like_meta_lesson
-
-        if looks_like_meta_lesson(insight):
-            logger.info("llm_reflect_lesson for %s: insight looks like meta-reflection, skipping", agent_name)
-            return None
-
-        if len(insight) < 10:
-            logger.warning("llm_reflect_lesson for %s: insight too short (%d chars)", agent_name, len(insight))
+        if _is_generic_praise(insight) or reject_lesson_write(insight):
+            lesson_metrics.record(user_id, "invalid")
             return None
 
         # Importance scoring: base on signal quality, not flat 0.7
@@ -347,7 +321,8 @@ def _v2_prompt(conversation_text: str, max_prefs: int) -> str:
         "   subject, e.g. verify-build-before-install. Reuse the same slug for the\n"
         "   same subject across sessions.\n"
         "4. Preference — one sentence stating what the USER prefers, in the user's\n"
-        "   language. No 'the user asks...', no 'when the assistant...'.\n"
+        "   language. Copy the complete user sentence verbatim into BOTH Preference and Evidence.\n"
+        "   Preserve qualifiers, negation, numbers and project scope. No paraphrases.\n"
         "5. Evidence — a VERBATIM substring copied from a USER message. It must\n"
         "   appear character-for-character in the conversation. If you cannot quote\n"
         "   the user, drop the candidate.\n\n"
@@ -368,7 +343,7 @@ def _v2_prompt(conversation_text: str, max_prefs: int) -> str:
         "Kind: standing_rule\n"
         "Category: language\n"
         "Slug: chat-language\n"
-        "Preference: 用中文回复，代码注释保持原文。\n"
+        "Preference: 请使用简体中文回复\n"
         "Evidence: 请使用简体中文回复\n\n"
         f"Conversation:\n{conversation_text[:6000]}\n\n"
         "Respond with one block per preference, blank line between blocks, using\n"
@@ -392,9 +367,10 @@ def user_turns_from_messages(messages: list[dict]) -> list[str]:
         if isinstance(content, str):
             turns.append(content)
         elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    turns.append(block.get("text") or "")
+            parts = [block["text"] for block in content if isinstance(block, dict)
+                     and block.get("type") == "text" and isinstance(block.get("text"), str)]
+            if parts:
+                turns.append("\n".join(parts))
     return turns
 
 
@@ -415,7 +391,7 @@ async def llm_extract_user_preferences(
     new entries. Merge decisions happen per candidate in
     :func:`persist_preferences`.
     """
-    if len(conversation_text) < 80:
+    if not user_turns or not conversation_text.strip():
         return []
     if not _extraction_settings()["enabled"]:
         return []
@@ -488,76 +464,24 @@ async def persist_lesson(
     source_session: str = "",
     workspace_path: str = "",
 ) -> bool:
-    """Persist one agent lesson under a semantic key (see MEMORY-KEYS.md).
-
-    ``lesson["key"]`` should be ``lesson:<agent>:<slug>``. The similarity dedup
-    below may still redirect it to an existing lesson's key, which is the
-    intended convergence path.
-    """
+    """Let the database decide duplicates and slug collisions atomically."""
     if not user_id or not lesson:
         return False
-    from crabagent.core.database import (
-        agent_memory_get_by_agent,
-        agent_memory_upsert,
-    )
+    from crabagent.core.database import agent_memory_upsert
 
     content = (lesson.get("content") or "").strip()
     if not content:
         return False
 
-    if looks_like_meta_lesson(content):
-        logger.info("Skipping meta lesson for %s: %s", agent_name, content[:120])
+    if reject_lesson_write(content):
+        lesson_metrics.record(user_id, "invalid")
         return False
 
+    workspace_path = (workspace_path or lesson.get("workspace_path") or "").strip()
     task_category = (lesson.get("task_category") or "").strip()
-    existing_lessons = await agent_memory_get_by_agent(
-        user_id, agent_name, limit=80, workspace_path=workspace_path
-    )
-    same_task_lessons = [
-        item for item in existing_lessons if (item.get("task_category") or "").strip() == task_category
-    ]
-    candidate_lessons = same_task_lessons or existing_lessons
-
-    normalized = normalize_lesson_text(content)
-    best_match = None
-    best_score = 0.0
-    for item in candidate_lessons:
-        existing_content = (item.get("content") or "").strip()
-        if not existing_content or looks_like_meta_lesson(existing_content):
-            continue
-        score = string_similarity_score(normalized, normalize_lesson_text(existing_content))
-        if score > best_score:
-            best_match = item
-            best_score = score
-            if score >= 1.0:
-                break
-
     key = lesson["key"]
-    if best_match and best_score >= STRING_DEDUP_THRESHOLD:
-        key = best_match["key"]
-        previous = (best_match.get("content") or "").strip()
-        if previous and previous != content and previous not in content:
-            content = f"{previous}\n{content}"
-    elif candidate_lessons:
-        embedding_best_match = None
-        embedding_best_score = 0.0
-        for item in candidate_lessons:
-            existing_content = (item.get("content") or "").strip()
-            if not existing_content or looks_like_meta_lesson(existing_content):
-                continue
-            score = await embedding_similarity_score(content, existing_content)
-            if score > embedding_best_score:
-                embedding_best_match = item
-                embedding_best_score = score
-        if embedding_best_match and embedding_best_score >= EMBEDDING_DEDUP_THRESHOLD:
-            key = embedding_best_match["key"]
-            previous = (embedding_best_match.get("content") or "").strip()
-            if previous and previous != content and previous not in content:
-                content = f"{previous}\n{content}"
-
     memory_type = lesson.get("memory_type", "agent_lesson")
     scope = "agent" if memory_type == "agent_lesson" else "global"
-    workspace_path = (workspace_path or lesson.get("workspace_path") or "").strip()
     # Every memory is recalled on relevance only; scope decides visibility.
     recall_policy = "query_only"
     # The UI card shows ``summary`` when present and falls back to the raw key
@@ -565,7 +489,7 @@ async def persist_lesson(
     # the content is already the right digest — no extra LLM call needed.
     summary = (lesson.get("summary") or "").strip() or _lesson_summary(content)
 
-    await agent_memory_upsert(
+    written = await agent_memory_upsert(
         user_id=user_id,
         memory_type=memory_type,
         agent_name=agent_name,
@@ -581,9 +505,10 @@ async def persist_lesson(
         workspace_path=workspace_path if scope != "global" else "",
         recall_policy=recall_policy,
         summary=summary,
+        automatic_lesson=True,
     )
 
-    return True
+    return written is not False
 
 
 def _lesson_summary(content: str, limit: int = 200) -> str:
@@ -592,7 +517,7 @@ def _lesson_summary(content: str, limit: int = 200) -> str:
     Lessons are written as one actionable sentence, occasionally followed by
     a second one with the rationale. The first sentence is the digest.
     """
-    first = re.split(r"(?<=[。！？.!?\n])\s*", content.strip(), maxsplit=1)[0].strip()
+    first = re.split(r"(?<=[。！？!?\n])\s*|(?<=\.)\s+", content.strip(), maxsplit=1)[0].strip()
     return (first or content.strip())[:limit]
 
 
@@ -654,9 +579,7 @@ async def persist_preferences(
     """Persist already-gated preference candidates.
 
     Each candidate carries a stable ``user_pref:<slug>`` key. When a row with
-    that key already exists it is updated in place (the schema trigger bumps the
-    revision), so repeated observations converge instead of piling up
-    hash-suffixed duplicates. Content conflicts go through
+    that key already exists only a safe refinement may update it. Conflicts go through
     :func:`merge_preference`.
     """
     if not user_id or not preferences:
@@ -674,7 +597,10 @@ async def persist_preferences(
             if await merge_preference(user_id, pref, model, provider_name):
                 saved += 1
                 continue
-            await agent_memory_upsert(
+            written = await agent_memory_upsert(
+                automatic_preference=True,
+                # A refused/failed semantic merge must not overwrite the same key.
+                insert_only=bool(model),
                 user_id=user_id,
                 memory_type=pref.get("memory_type", "user_preference"),
                 agent_name="",  # preferences are user-scoped, not agent-scoped
@@ -692,7 +618,8 @@ async def persist_preferences(
                 evidence=(pref.get("evidence") or "")[:300],
                 evidence_kind=(pref.get("kind") or "")[:32],
             )
-            saved += 1
+            if written is not False:
+                saved += 1
         except Exception:
             logger.debug("Failed to persist preference %s", key, exc_info=True)
     return saved
@@ -724,15 +651,12 @@ def _extract_response_text(response) -> str:
     if not getattr(response, "choices", None):
         return ""
     msg = response.choices[0].message
-    text = (getattr(msg, "content", "") or "").strip()
-    if text:
-        return text
-    reasoning = getattr(msg, "reasoning_content", None)
-    if reasoning:
-        text = reasoning.strip()
-        if "<｜end▁of▁thinking｜>" in text:
-            text = text.rsplit(" response", 1)[-1].strip()
-    return text
+    content = getattr(msg, "content", None)
+    if not isinstance(content, str):
+        return ""
+    # Some local models put analysis inline. Discard incomplete reasoning too.
+    content = re.sub(r"<think>.*?(?:</think>|$)", "", content, flags=re.S | re.I)
+    return content.strip()
 
 
 _GENERIC_PRAISE = [

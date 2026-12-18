@@ -272,6 +272,10 @@ export function getCurrentWorkspace(): Promise<{ workspace: string }> {
 // ─── Memory Management (new API) ───
 
 export interface MemoryEntry {
+  memory_uid?: string;
+  revision?: number;
+  epoch?: number;
+  summary?: string;
   id: number;
   memory_type: string;
   agent_name: string;
@@ -282,6 +286,9 @@ export interface MemoryEntry {
   confidence: number;
   access_count: number;
   updated_at: string;
+  scope?: string;
+  workspace_path?: string;
+  recall_policy?: string;
 }
 
 export function listMemories(params?: {
@@ -291,6 +298,7 @@ export function listMemories(params?: {
   workspace?: string;
   q?: string;
   limit?: number;
+  offset?: number;
 }): Promise<MemoryEntry[]> {
   const search = new URLSearchParams();
   if (params?.memory_type) search.set("memory_type", params.memory_type);
@@ -299,6 +307,7 @@ export function listMemories(params?: {
   if (params?.workspace) search.set("workspace", params.workspace);
   if (params?.q) search.set("q", params.q);
   if (params?.limit !== undefined) search.set("limit", String(params.limit));
+  if (params?.offset !== undefined) search.set("offset", String(params.offset));
   const qs = search.toString();
   return api.get(`/memory${qs ? `?${qs}` : ""}`);
 }
@@ -315,6 +324,11 @@ export function createMemory(req: {
   recall_policy?: string;
 }): Promise<{ status: string; key: string }> {
   return api.post("/memory", req);
+}
+
+export function setAutomaticRecall(entry: MemoryEntry, enabled: boolean): Promise<unknown> {
+  const params = new URLSearchParams({ memory_id: String(entry.id), recall_policy: enabled ? "query_only" : "manual" });
+  return api.patch(`/memory/${encodeURIComponent(entry.key)}?${params}`, {});
 }
 
 export function updateMemory(key: string, content: string, importance?: number, memoryId?: number): Promise<{ status: string; key: string }> {
@@ -355,6 +369,7 @@ export function consolidateMemories(): Promise<MemoryConsolidationStatus> {
 // ─── Memory quality report (read-only triage, P1 step 1) ───
 
 export interface QualityFinding {
+  paused?: boolean;
   id: number;
   key: string;
   category: string;
@@ -368,7 +383,21 @@ export interface QualityFinding {
   nearest?: { key: string; similarity: number; duplicate: boolean };
 }
 
+interface HealthCounts {
+  total: number; valid: number; legacy: number; missing: number; invalid: number;
+  pairs: number; partial: boolean; paused: number; replaced: number; temporary: number; mixed: number;
+}
+
 export interface MemoryQualityReport {
+  health?: {
+    runtime: {
+      configured: string; loaded: string | null; loading: string | null;
+      state: 'ready' | 'loading' | 'disabled' | 'dependency' | 'cooldown' | 'failed' | 'idle' | 'mismatch';
+      failure: { at: number; model: string; type: string } | null;
+    };
+    dimension: number | null; pair_limit: number;
+    account: HealthCounts; workspaces: (HealthCounts & { path: string })[];
+  };
   generated_at: string;
   summary: {
     preferences_flagged: number;
@@ -380,8 +409,40 @@ export interface MemoryQualityReport {
   };
   preferences: QualityFinding[];
   lessons: QualityFinding[];
+  lesson_writes?: {added: number; distinct: number; duplicate: number; invalid: number; protected: number};
+  lesson_threshold?: number;
+  lesson_stats?: {agent: string; total: number; active: number; paused: number; repeats: number; overflow: number}[];
 }
 
 export function getMemoryQualityReport(): Promise<MemoryQualityReport> {
   return api.get("/memory/quality");
+}
+
+export interface RecallPreview {
+  enabled: boolean;
+  items: { id: number; key: string; summary: string; exact: boolean; terms: string[]; similarity: number | null;
+    lifecycle?: "preference" | "decision" | "experience" | "temporary";
+    mixed_status?: boolean; age_days?: number | null; time_weight?: number;
+  }[];
+}
+
+export function previewMemory(query: string, workspace: string, agent: string): Promise<RecallPreview> {
+  return api.post("/memory/preview", { query, workspace, agent });
+}
+
+export type HistoricalBody = { revision: number; content: string; replaced_at: string };
+export type MemoryTimeline = {
+  current: MemoryEntry; history: HistoricalBody[];
+  relations?: { id: number; key: string; direction: "successor" | "previous" }[];
+  suggestions?: { entry: MemoryEntry; similarity: number | null }[];
+};
+const memoryStamp = (e: MemoryEntry) => ({ uid: e.memory_uid, revision: e.revision, epoch: e.epoch });
+export function getMemoryHistory(e: MemoryEntry): Promise<MemoryTimeline> {
+  return api.get(`/memory/history/${encodeURIComponent(e.memory_uid!)}`);
+}
+export function reviseMemory(e: MemoryEntry, change: { content: string } | { restore: number }) {
+  return api.post('/memory/content', { ...memoryStamp(e), ...change });
+}
+export function resolveMemoryConflict(keep: MemoryEntry, pause: MemoryEntry) {
+  return api.post('/memory/resolve-conflict', { keep: memoryStamp(keep), pause: memoryStamp(pause) });
 }

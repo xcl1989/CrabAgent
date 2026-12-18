@@ -28,6 +28,7 @@ from crabagent.core.agent.reflect import (
     persist_lesson,
     persist_preferences,
     rule_extract_lesson,
+    user_turns_from_messages as _user_turn_texts,
 )
 
 if TYPE_CHECKING:
@@ -126,7 +127,7 @@ class ReflectMiddleware:
                 provider_name=provider_name,
                 conversation_text=conversation_text,
                 workspace_path=workspace_path,
-                user_turns=_user_turn_texts(context.messages),
+                user_turns=_user_turn_texts(context.messages[-20:]),
                 extract_lesson=lesson_signal,
                 extract_prefs=pref_signal,
             )
@@ -176,6 +177,7 @@ class ReflectMiddleware:
                     stats=stats,
                     model=model,
                     provider_name=provider_name,
+                    user_id=user_id,
                     existing_lessons=existing_lessons,
                 )
                 if llm_lesson:
@@ -258,22 +260,6 @@ def _last_user_message(messages: list[dict]) -> str:
     return ""
 
 
-def _user_turn_texts(messages: list[dict]) -> list[str]:
-    """Verbatim user-authored text, used to verify extracted evidence quotes."""
-    turns: list[str] = []
-    for msg in messages:
-        if msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str) and content.strip():
-            turns.append(content)
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text" and (block.get("text") or "").strip():
-                    turns.append(block["text"])
-    return turns
-
-
 def _last_assistant_text(messages: list[dict]) -> str:
     for msg in reversed(messages):
         if msg.get("role") != "assistant":
@@ -322,10 +308,10 @@ def _count_tool_calls_by_type(messages: list[dict], tool_set: frozenset) -> int:
 
 
 _PREFERENCE_SIGNAL_RE = re.compile(
-    r"(以后|今后|永远|总是|每次都|不要再|别再|请始终|一律|记住|默认用|偏好|习惯用|喜欢用|讨厌|别用|不要用"
+    r"(以后|今后|永远|总是|每次都|不要再|别再|请始终|一律|记住|默认|我选择|我选用|改用|改成|偏好|习惯用|喜欢用|讨厌|别用|不要用"
     r"|简洁一点|简洁点|简短一点|简短点|别写太长|不要太长|直接给结论"
     r"|from\s+now\s+on|going\s+forward|please\s+remember|don['’]t\s+use|do\s+not\s+use"
-    r"|stop\s+using|\b(always|never|prefer)\b)",
+    r"|stop\s+using|\b(always|never|prefer|choose|instead)\b)",
     re.IGNORECASE,
 )
 
@@ -344,7 +330,12 @@ def _has_preference_signal(messages: list[dict]) -> bool:
     combined = "\n".join(user_texts)
     if len(combined.encode("utf-8")) < 12:
         return False
-    return bool(_PREFERENCE_SIGNAL_RE.search(combined))
+    if _PREFERENCE_SIGNAL_RE.search(combined):
+        return True
+    from crabagent.core.agent.preference_schema import _REPEATABLE
+
+    requests = [text.strip() for text in user_texts if _REPEATABLE.search(text)]
+    return len(set(requests)) < len(requests)
 
 
 def _has_signal(context) -> bool:

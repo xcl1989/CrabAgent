@@ -164,3 +164,55 @@ def test_load_model_sync_falls_back_to_hf_mirror(monkeypatch: pytest.MonkeyPatch
         ("/tmp/mirror-model", True),
     ]
     assert snapshot_calls == [("BAAI/bge-small-zh-v1.5", memory_embed._HF_MIRROR_ENDPOINT)]
+
+
+def test_frozen_default_uses_bundled_encoder_without_hub(monkeypatch, tmp_path):
+    from crabagent.core import desktop_bge
+
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    monkeypatch.setattr(sys, '_MEIPASS', str(tmp_path), raising=False)
+    monkeypatch.setattr(desktop_bge, 'DesktopBGE', lambda directory: directory)
+    assert memory_embed._is_cached_locally(memory_embed._MODEL_NAME)
+    assert memory_embed._load_model_sync(memory_embed._MODEL_NAME) == tmp_path / 'memory_bge'
+    assert memory_embed._bundled_bge('other-model') is None
+
+
+async def test_desktop_bge_real_fusion_when_exported(monkeypatch):
+    """Run with CRAB_TEST_BGE_DIR pointing at the exported memory_bge directory."""
+    import os
+    from pathlib import Path
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from crabagent.core import database as d
+    from crabagent.core.agent.session_memory import SessionMemory
+
+    path = os.getenv('CRAB_TEST_BGE_DIR')
+    if not path:
+        pytest.skip('requires exported desktop BGE')
+    monkeypatch.setattr(memory_embed, '_bundled_bge', lambda _: Path(path))
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(d, 'async_session_factory', sessions)
+    try:
+        async with engine.begin() as conn:
+            for tab in (d.AgentMemory, d.MemoryEmbedding):
+                await conn.run_sync(tab.__table__.create)
+        async with sessions.begin() as db:
+            for i, text in enumerate(['苹果手机没有声音怎么办', '厨房炒菜的做法', '苹果手机没有声音怎么办']):
+                db.add(d.AgentMemory(id=i+1, memory_type='team', user_id=1, key=f'topic{i}', content=text,
+                                     scope='' if i == 2 else 'global', agent_name='researcher' if i == 2 else ''))
+            db.add(d.MemoryEmbedding(memory_id=1, model_name='old', embedding='AAAA'))
+        assert await memory_embed.warmup()
+        assert await d.agent_memory_backfill_embeddings() == 3
+        assert await d.agent_memory_backfill_embeddings() == 0
+        async with sessions() as db:
+            memory = SessionMemory(1, 0, 'main', '/x')
+            trace = {}
+            results = await memory.fresh_turn(db, 'iPhone 无声故障', 'coder', trace=trace)
+            assert [row.key for row, _ in results] == ['topic0']
+            assert not trace[1]['terms'] and trace[1]['similarity'] >= 0.70
+            assert not await memory.fresh_turn(db, '进度写一下文档，明天继续', 'coder')
+            assert not await memory.fresh_turn(db, '/tmp/docs/memory-progress-2026-12-17.md 看一下这个', 'coder')
+    finally:
+        await engine.dispose()

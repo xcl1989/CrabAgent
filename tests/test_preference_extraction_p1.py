@@ -8,7 +8,7 @@ BASE = {
     "kind": "standing_rule",
     "category": "language",
     "slug": "chat-language",
-    "content": "用中文回复，代码注释保持原文。",
+    "content": "请使用简体中文回复。",
     "evidence": "请使用简体中文回复",
 }
 USER_TURNS = ["你好，请看下这个 bug", "请使用简体中文回复，注释保持原文"]
@@ -25,7 +25,9 @@ def test_accepts_complete_candidate_and_derives_importance():
     ("standing_rule", 0.8), ("correction", 0.7), ("explicit_choice", 0.6), ("repeated_request", 0.6),
 ])
 def test_importance_comes_from_kind_not_the_model(kind, expected):
-    cleaned, _ = ps.validate({**BASE, "kind": kind}, USER_TURNS)
+    quote = {"correction": "改用中文回复", "explicit_choice": "我选择用中文回复"}.get(kind, BASE["evidence"])
+    turns = [quote] * (2 if kind == "repeated_request" else 1)
+    cleaned, _ = ps.validate({**BASE, "kind": kind, "content": quote, "evidence": quote}, turns)
     assert cleaned["importance"] == expected
 
 
@@ -64,7 +66,8 @@ def test_rejects_missing_evidence(evidence):
 def test_same_subject_maps_to_same_key():
     """Stable keys are what stop the hash-suffix explosion."""
     a, _ = ps.validate(BASE, USER_TURNS)
-    b, _ = ps.validate({**BASE, "content": "用户希望全程中文，代码保持英文。"}, USER_TURNS)
+    quote = "以后全程中文，代码保持英文。"
+    b, _ = ps.validate({**BASE, "content": quote, "evidence": quote}, [quote])
     assert a["key"] == b["key"] == "user_pref:chat-language"
 
 
@@ -193,40 +196,34 @@ async def test_merge_accepts_non_general_category(tmp_path, monkeypatch):
     async def fake_params(_p):
         return {"api_key": "test"}
 
-    class _Resp:
-        class choices:  # noqa: N801
-            @staticmethod
-            def _first():
-                from types import SimpleNamespace
-                return SimpleNamespace(message=SimpleNamespace(content='{"merge":true,"content":"合并后"}'))
-
     async def fake_completion(**_kwargs):
         from types import SimpleNamespace
         return SimpleNamespace(choices=[SimpleNamespace(
-            message=SimpleNamespace(content='{"merge":true,"content":"合并后"}'))])
+            message=SimpleNamespace(content='{"merge":true,"content":"User prefers terse answers in chat, with examples."}'))])
 
     import crabagent.core.agent.reflect as reflect
     monkeypatch.setattr(reflect, "_resolve_llm_params", fake_params)
+    monkeypatch.setattr("crabagent.core.provider_store.get_default_provider", _no_provider)
     monkeypatch.setattr(memory_merge.litellm, "acompletion", fake_completion)
     monkeypatch.setattr(memory_merge, "embedding_similarity_score", _zero)
 
     async with factory.begin() as db:
         db.add(database.AgentMemory(
             user_id=1, memory_type="user_preference", key="user_pref:terse-answers",
-            category="workflow", content="User prefers terse answers in chat.",
+            category="workflow", content="User prefers terse answers in chat",
             scope="global", workspace_path="", agent_name="",
         ))
     merged = await memory_merge.merge_preference(
         1,
         {"key": "user_pref:terse-answers", "category": "workflow",
-         "content": "User prefers terse answers in chat.", "importance": 0.7},
+         "content": "User prefers terse answers in chat, with examples.", "importance": 0.7},
         "gpt-4o",
     )
     assert merged is True
     async with factory() as db:
         row = await db.scalar(select(database.AgentMemory).where(
             database.AgentMemory.key == "user_pref:terse-answers"))
-        assert row.content == "合并后"
+        assert row.content == "User prefers terse answers in chat, with examples."
     await engine.dispose()
 
 

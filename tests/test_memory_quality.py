@@ -119,3 +119,101 @@ async def test_report_preserves_conditional_rule_issue(sessions):
     assert report["summary"]["conditional_rule"] == 1
     assert report["summary"]["assistant_behaviour"] == 0
     assert report["preferences"][0]["issues"] == ["conditional_rule"]
+
+
+async def test_health_snapshot_is_read_only_and_scoped(sessions, monkeypatch):
+    import base64
+    import struct
+    from unittest.mock import AsyncMock
+
+    from crabagent.core import memory_embed as embed
+
+    monkeypatch.setattr(embed, "get_model_name", lambda: embed._MODEL_NAME)
+    monkeypatch.setattr(embed, "_ensure_model", AsyncMock(side_effect=AssertionError))
+    monkeypatch.setattr(database, "agent_memory_backfill_embeddings", AsyncMock(side_effect=AssertionError))
+    monkeypatch.setattr(embed, "_is_cached_locally", lambda *_: pytest.fail("unexpected cache probe"))
+    blob = base64.b64encode(struct.pack("f", 1) + bytes(511 * 4)).decode()
+    zero = base64.b64encode(bytes(512 * 4)).decode()
+    wrong = base64.b64encode(struct.pack("f", 1)).decode()
+    async with sessions.begin() as db:
+        for i, data in enumerate([blob, blob, blob, blob, blob, None, "!", zero, wrong, blob]):
+            path = "/a" if i < 3 else "/b" if i == 3 else ""
+            row = database.AgentMemory(
+                user_id=8 if i == 9 else 7,
+                memory_type="team",
+                key=f"k{i}",
+                content="必须核实，尚未部署" if i == 1 else "正在下载" if not i else "正文",
+                scope="workspace" if path else "global",
+                workspace_path=path,
+                access_count=12,
+                recall_policy="manual" if i == 2 else "query_only",
+                replaced_by_uid="other" if i == 2 else None,
+            )
+            db.add(row)
+            await db.flush()
+            if data:
+                db.add(
+                    database.MemoryEmbedding(
+                        memory_id=row.id, model_name="old" if i == 4 else embed._MODEL_NAME, embedding=data
+                    )
+                )
+    health = (await build_report(7))["health"]
+    assert health["account"] == dict(
+        total=9,
+        valid=4,
+        legacy=1,
+        invalid=3,
+        missing=1,
+        pairs=1,
+        paused=1,
+        replaced=1,
+        temporary=1,
+        mixed=1,
+        partial=False,
+    )
+    a, b = health["workspaces"]
+    assert (a["path"], a["total"], a["pairs"], b["path"], b["total"], b["pairs"]) == ("/a", 3, 1, "/b", 1, 0)
+    assert (await build_report(99))["health"]["account"]["total"] == 0
+    monkeypatch.setattr(memory_quality, "MAX_PAIRWISE", 1)
+    assert (await build_report(7))["health"]["account"]["partial"]
+    embed._ensure_model.assert_not_called()
+    database.agent_memory_backfill_embeddings.assert_not_called()
+    async with sessions() as db:
+        assert (await db.scalars(select(database.AgentMemory.access_count))).all() == [12] * 10
+        assert await db.scalar(select(func.count(database.MemoryEmbedding.id))) == 9
+
+
+async def test_process_state_and_safe_failure(monkeypatch):
+    from crabagent.core import memory_embed as embed
+
+    for field in (
+        "_AVAILABLE",
+        "_MODEL",
+        "_LOADED_MODEL_NAME",
+        "_LAST_FAIL_MODEL",
+        "_LAST_FAIL_TIME",
+        "_LAST_FAILURE",
+        "_LOAD_TASK",
+        "_MISSING_DEPENDENCY",
+    ):
+        monkeypatch.setattr(embed, field, None)
+    monkeypatch.setenv("CRAB_MEMORY_EMBEDDING", "auto")
+    model = embed.get_model_name()
+    assert embed.runtime_status()["state"] == "idle"
+
+    def fail(_):
+        raise OSError("private-test-path")
+
+    monkeypatch.setattr(embed, "_load_model_sync", fail)
+    assert not await embed._load_in_background(model)
+    status = embed.runtime_status()
+    assert status["state"] == "cooldown" and status["failure"]["type"] == "OSError"
+    assert "private-test-path" not in str(status)
+    monkeypatch.setattr(embed, "_load_model_sync", lambda _: object())
+    assert await embed._load_in_background(model)
+    assert embed.runtime_status()["state"] == "ready"
+    assert embed.runtime_status()["failure"] == status["failure"]
+    monkeypatch.setattr(embed, "get_model_name", lambda: "changed")
+    assert embed.runtime_status()["state"] == "mismatch"
+    monkeypatch.setenv("CRAB_MEMORY_EMBEDDING", "off")
+    assert embed.runtime_status()["state"] == "disabled"

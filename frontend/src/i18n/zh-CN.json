@@ -53,10 +53,11 @@
     "version": "v0.20.7 · 本地优先的 AI Agent 平台"
   },
   "chat": {
-    "memoryReferences": "本轮已发送的记忆（{{count}} 条）",
-    "memoryReferences_one": "本轮已发送的记忆（{{count}} 条）",
-    "memoryReferences_other": "本轮已发送的记忆（{{count}} 条）",
+    "memoryReferences": "本轮引用 · {{count}} 条记忆",
+    "memoryReferences_one": "本轮引用 · {{count}} 条记忆",
+    "memoryReferences_other": "本轮引用 · {{count}} 条记忆",
     "memoryKind": {
+      "knowledge": "知识",
       "convention": "约定",
       "decision": "决策",
       "preference": "偏好",
@@ -166,7 +167,7 @@
     "keyContentRequired": "键名和内容为必填项",
     "edit": "编辑",
     "delete": "删除",
-    "review": "待清理"
+    "review": "健康度与核对"
   },
   "scheduledTask": {
     "title": "定时任务",

@@ -21,14 +21,14 @@ class TestReflectHelpers:
 
         assert reflect._extract_response_text(response) == "answer"
 
-    def test_extract_response_text_uses_reasoning_fallback(self):
+    def test_extract_response_text_rejects_reasoning_only(self):
         response = SimpleNamespace(
             choices=[
                 SimpleNamespace(message=SimpleNamespace(content="", reasoning_content="hidden response final answer"))
             ]
         )
 
-        assert "final answer" in reflect._extract_response_text(response)
+        assert reflect._extract_response_text(response) == ""
 
     def test_is_generic_praise_detects_known_phrases(self):
         assert reflect._is_generic_praise("Successfully completed the task in time") is True
@@ -115,7 +115,7 @@ class TestLLMReflectLesson:
 
 class TestPreferenceExtraction:
     @pytest.mark.asyncio
-    async def test_skips_short_conversations(self):
+    async def test_skips_without_user_turns(self):
         result = await reflect.llm_extract_user_preferences("too short", model="gpt-4o")
 
         assert result == []
@@ -140,8 +140,8 @@ class TestPreferenceExtraction:
                                 "Kind: explicit_choice\n"
                                 "Category: delivery_format\n"
                                 "Slug: json-output\n"
-                                "Preference: 尽量输出 JSON 格式。\n"
-                                "Evidence: 尽量输出 JSON 格式"
+                                "Preference: 我选择输出 JSON 格式。\n"
+                                "Evidence: 我选择输出 JSON 格式"
                             ),
                             reasoning_content="",
                         )
@@ -151,8 +151,9 @@ class TestPreferenceExtraction:
 
         monkeypatch.setattr(reflect, "litellm", SimpleNamespace(acompletion=fake_acompletion))
 
-        convo = "User: 请用中文回复，并尽量输出 JSON 格式。" * 20
-        prefs = await reflect.llm_extract_user_preferences(convo, model="gpt-4o", max_prefs=2)
+        convo = "User: 请用中文回复。我选择输出 JSON 格式。" * 20
+        prefs = await reflect.llm_extract_user_preferences(convo, model="gpt-4o", max_prefs=2,
+            user_turns=["请用中文回复。我选择输出 JSON 格式。"])
 
         assert len(prefs) == 2
         assert prefs[0]["category"] == "language"
@@ -220,7 +221,7 @@ class TestPreferenceExtraction:
         monkeypatch.setattr(reflect, "litellm", SimpleNamespace(acompletion=fake_acompletion))
 
         convo = "User: 重启后要验证打包版。" * 20
-        prefs = await reflect.llm_extract_user_preferences(convo, model="gpt-4o")
+        prefs = await reflect.llm_extract_user_preferences(convo, model="gpt-4o", user_turns=["重启后要验证打包版。"])
 
         assert prefs == []
 
@@ -247,7 +248,7 @@ class TestPreferenceExtraction:
                                 "Kind: correction\n"
                                 "Category: response_style\n"
                                 "Slug: concise-summaries\n"
-                                "Preference: 回答要简洁，不要废话。\n"
+                                "Preference: no fluff please\n"
                                 "Evidence: no fluff please"
                             ),
                             reasoning_content="",
@@ -259,7 +260,7 @@ class TestPreferenceExtraction:
         monkeypatch.setattr(reflect, "litellm", SimpleNamespace(acompletion=fake_acompletion))
 
         convo = "User keeps asking for concise summaries and says no fluff please." * 10
-        prefs = await reflect.llm_extract_user_preferences(convo, model="gpt-4o")
+        prefs = await reflect.llm_extract_user_preferences(convo, model="gpt-4o", user_turns=["no fluff please"])
 
         assert len(prefs) == 1
         assert prefs[0]["category"] == "response_style"
@@ -269,7 +270,7 @@ class TestPreferenceExtraction:
 class TestPersistenceHelpers:
     @pytest.mark.asyncio
     async def test_persist_lesson_skips_meta_content(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(reflect, "looks_like_meta_lesson", lambda content: True)
+        monkeypatch.setattr(reflect, "reject_lesson_write", lambda content: True)
 
         ok = await reflect.persist_lesson(
             user_id=1,
@@ -280,21 +281,15 @@ class TestPersistenceHelpers:
         assert ok is False
 
     @pytest.mark.asyncio
-    async def test_persist_lesson_reuses_key_on_string_dedup(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_persist_lesson_delegates_dedup_to_transaction(self, monkeypatch: pytest.MonkeyPatch):
         saved = {}
-
-        async def fake_get_by_agent(*args, **kwargs):
-            return [{"key": "existing-key", "content": "Use small commits", "task_category": "code"}]
 
         async def fake_upsert(**kwargs):
             saved.update(kwargs)
 
-        monkeypatch.setattr("crabagent.core.database.agent_memory_get_by_agent", fake_get_by_agent)
         monkeypatch.setattr("crabagent.core.database.agent_memory_upsert", fake_upsert)
         monkeypatch.setattr(reflect, "_enforce_lesson_cap", _async_return(None))
-        monkeypatch.setattr(reflect, "looks_like_meta_lesson", lambda content: False)
-        monkeypatch.setattr(reflect, "normalize_lesson_text", lambda text: text.lower())
-        monkeypatch.setattr(reflect, "string_similarity_score", lambda a, b: 0.99)
+        monkeypatch.setattr(reflect, "reject_lesson_write", lambda content: False)
 
         ok = await reflect.persist_lesson(
             user_id=1,
@@ -309,7 +304,8 @@ class TestPersistenceHelpers:
         )
 
         assert ok is True
-        assert saved["key"] == "existing-key"
+        assert saved["key"] == "new-key"
+        assert saved["automatic_lesson"] is True
         assert saved["source_session"] == "sess-1"
 
     @pytest.mark.asyncio

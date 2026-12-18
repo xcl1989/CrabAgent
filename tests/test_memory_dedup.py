@@ -26,7 +26,7 @@ def test_string_similarity_score_handles_exact_and_containment_matches():
 
 
 @pytest.mark.asyncio
-async def test_persist_lesson_reuses_existing_key_for_similar_content(monkeypatch):
+async def test_persist_lesson_does_not_redirect_added_requirements(monkeypatch):
     saved = []
 
     async def fake_get_by_agent(user_id, agent_name, limit=50, **kwargs):
@@ -63,7 +63,8 @@ async def test_persist_lesson_reuses_existing_key_for_similar_content(monkeypatc
 
     assert ok is True
     assert saved
-    assert saved[0]["key"] == "lesson:coder:llm:existing"
+    assert saved[0]["key"] == "lesson:coder:llm:new"
+    assert saved[0]["content"].endswith("and verify publication dates.")
 
 
 @pytest.mark.asyncio
@@ -180,7 +181,7 @@ async def test_persist_lesson_skips_analyze_request_meta_content(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_persist_lesson_reuses_embedding_match_with_same_task_category(monkeypatch):
+async def test_persist_lesson_does_not_merge_on_cosine_alone(monkeypatch):
     saved = []
 
     async def fake_get_by_agent(user_id, agent_name, limit=80, **kwargs):
@@ -214,7 +215,7 @@ async def test_persist_lesson_reuses_embedding_match_with_same_task_category(mon
         fake_upsert,
     )
     monkeypatch.setattr(
-        "crabagent.core.agent.reflect.embedding_similarity_score",
+        "crabagent.core.agent.lesson_dedup.embedding_similarity_score",
         fake_embedding_similarity,
     )
 
@@ -233,7 +234,8 @@ async def test_persist_lesson_reuses_embedding_match_with_same_task_category(mon
 
     assert ok is True
     assert saved
-    assert saved[0]["key"] == "lesson:coder:llm:existing"
+    assert saved[0]["key"] == "lesson:coder:llm:new"
+    assert saved[0]["automatic_lesson"] is True
     assert saved[0]["task_category"] == "code"
 
 
@@ -262,7 +264,7 @@ async def test_persist_lesson_defers_eviction_to_compaction(monkeypatch):
 
     monkeypatch.setattr("crabagent.core.database.agent_memory_get_by_agent", fake_get_by_agent)
     monkeypatch.setattr("crabagent.core.database.agent_memory_upsert", fake_upsert)
-    monkeypatch.setattr("crabagent.core.agent.reflect.embedding_similarity_score", fake_embedding_sim)
+    monkeypatch.setattr("crabagent.core.agent.lesson_dedup.embedding_similarity_score", fake_embedding_sim)
     monkeypatch.setattr("crabagent.core.agent.reflect._enforce_lesson_cap", fake_enforce_cap)
 
     ok = await persist_lesson(

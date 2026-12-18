@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from crabagent.core.config import settings
 
 DEFAULT_MODEL_TOKEN_LIMITS: dict[str, int] = {
@@ -8,6 +10,7 @@ DEFAULT_MODEL_TOKEN_LIMITS: dict[str, int] = {
     "deepseek-flash": 1_000_000,
     "deepseek-v4-flash": 1_000_000,
     "deepseek-v4.1-flash": 1_000_000,
+    "deepseek-v4.1-flash-fast": 1_000_000,
     "deepseek-v4-pro": 1_000_000,
     "gpt-4o": 128_000,
     "gpt-4o-mini": 128_000,
@@ -167,7 +170,7 @@ VISION_UNSUPPORTED_PREFIXES = [
 
 # Explicit capabilities take precedence over legacy family-level deny rules.
 # - 智谱：仅 glm-5.3-flash / glm-5.4 支持图片输入；glm-5.3（非 flash）不支持。
-# - DeepSeek：deepseek-flash / deepseek-v4-flash / deepseek-v4.1-flash（及后续 v4.x-flash）
+# - DeepSeek：deepseek-flash / deepseek-v4-flash / deepseek-v4.1-flash（含 -fast 等变体后缀及后续 v4.x-flash）
 #   原生支持图片输入；deepseek-chat / deepseek-reasoner / deepseek-v4-pro 仍为纯文本。
 VISION_SUPPORTED_EXACT = {
     "glm-5.3-flash",
@@ -176,6 +179,8 @@ VISION_SUPPORTED_EXACT = {
     "deepseek-v4-flash",
     "deepseek-v4.1-flash",
 }
+
+_DEEPSEEK_FLASH_VISION_RE = re.compile(r"^deepseek-(?:v\d+(?:\.\d+)?-)?flash(?:$|[-:])")
 
 # Model name fragments that unambiguously indicate vision capability.
 # Checked BEFORE the unsupported lists so e.g. "moonshot-v1-8k-vision-preview"
@@ -194,7 +199,7 @@ def is_vision_model(model: str) -> bool:
     low = clean.lower()
     if low in VISION_SUPPORTED_EXACT:
         return True
-    if low.startswith("deepseek-v4.") and low.endswith("-flash"):
+    if _DEEPSEEK_FLASH_VISION_RE.match(low):
         return True
     for fragment in VISION_SUPPORTED_FRAGMENTS:
         if fragment in low:

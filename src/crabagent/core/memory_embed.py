@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -54,6 +55,35 @@ _LOAD_TASK: asyncio.Task | None = None
 _LOAD_TASK_MODEL: str | None = None
 
 
+_LAST_FAILURE: dict | None = None
+
+
+def _record_failure(model: str, exc: Exception) -> None:
+    global _LAST_FAILURE
+    # Never expose exception messages (paths, proxy credentials or URLs).
+    _LAST_FAILURE = {"model": model, "at": int(time.time()), "type": type(exc).__name__}
+
+
+def runtime_status() -> dict:
+    """Snapshot only: no cache probes, loading, encoding or scheduling."""
+    target = get_model_name()
+    loaded = _LOADED_MODEL_NAME if _MODEL is not None else None
+    loading = _LOAD_TASK_MODEL if _LOAD_TASK and not _LOAD_TASK.done() else None
+    if _get_mode() == "off":
+        state = "disabled"
+    elif _MISSING_DEPENDENCY:
+        state = "dependency"
+    elif loaded == target and _AVAILABLE:
+        state = "ready"
+    elif loading == target:
+        state = "loading"
+    elif _LAST_FAIL_MODEL == target and _LAST_FAIL_TIME is not None:
+        state = "cooldown" if time.monotonic() - _LAST_FAIL_TIME < _RETRY_COOLDOWN_SECONDS else "failed"
+    else:
+        state = "mismatch" if loaded else "idle"
+    return dict(configured=target, loaded=loaded, loading=loading, state=state, failure=_LAST_FAILURE)
+
+
 def get_model_name() -> str:
     """Return the configured embedding model name."""
     try:
@@ -72,9 +102,15 @@ def _get_mode() -> str:
     return os.environ.get("CRAB_MEMORY_EMBEDDING", "auto").lower()
 
 
+def _bundled_bge(model_name: str) -> Path | None:
+    if model_name == _MODEL_NAME and getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS) / "memory_bge"
+    return None
+
+
 def _is_cached_locally(model_name: str) -> bool:
     """Fast (<1 ms) check for whether *model_name* already exists on disk."""
-    if Path(model_name).is_dir():
+    if _bundled_bge(model_name) or Path(model_name).is_dir():
         return True
     try:
         from huggingface_hub import try_to_load_from_cache
@@ -100,6 +136,12 @@ def _load_model_sync(target_model: str):
     Tries offline cache first, then default HF Hub (honouring ``web_proxy``),
     and finally falls back to ``hf-mirror.com`` when ``HF_ENDPOINT`` is unset.
     """
+    directory = _bundled_bge(target_model)
+    if directory is not None:
+        from crabagent.core.desktop_bge import DesktopBGE
+
+        return DesktopBGE(directory)
+
     from sentence_transformers import SentenceTransformer
 
     # 1. Instant offline load when already cached locally.
@@ -156,13 +198,15 @@ async def _load_in_background(target_model: str, *, schedule_backfill: bool = Fa
         if schedule_backfill:
             asyncio.create_task(_backfill_after_download())
         return True
-    except ImportError:
+    except ImportError as exc:
+        _record_failure(target_model, exc)
         _MISSING_DEPENDENCY = True
         _AVAILABLE = False
-        logger.info("sentence-transformers not installed, falling back to LIKE search")
+        logger.warning("Embedding dependency unavailable for %s; keyword fallback: %s", target_model, exc)
         return False
     except Exception as exc:
         _AVAILABLE = False
+        _record_failure(target_model, exc)
         _LAST_FAIL_TIME = time.monotonic()
         _LAST_FAIL_MODEL = target_model
         logger.warning("embedding model load failed (will retry after %ds): %s", int(_RETRY_COOLDOWN_SECONDS), exc)

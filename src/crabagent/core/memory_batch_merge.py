@@ -154,7 +154,7 @@ async def semantic_consolidate(
     """
     from crabagent.core.agent.loop import _get_default_model_settings
     from crabagent.core.agent.reflect import _resolve_llm_params
-    from crabagent.core.database import AgentMemory, MemoryEmbedding, async_session_factory, utcnow
+    from crabagent.core.database import AgentMemory, MemoryEmbedding, async_session_factory, unreviewed_memory, utcnow
     from crabagent.core.memory_embed import cosine_similarity, decode_embedding, encode_query, get_model_name
     from crabagent.core.provider_store import get_default_provider, get_provider, resolve_model_for_provider
 
@@ -181,7 +181,7 @@ async def semantic_consolidate(
     current_model = get_model_name()
     cached_embeddings: dict[int, object] = {}
     async with async_session_factory() as db:
-        rows = (await db.execute(select(AgentMemory).where(AgentMemory.user_id == user_id))).scalars().all()
+        rows = (await db.execute(select(AgentMemory).where(AgentMemory.user_id == user_id, *unreviewed_memory()))).scalars().all()
         items = [
             {
                 "id": r.id,
@@ -291,7 +291,10 @@ async def semantic_consolidate(
             return {"status": "unavailable", "reason": "unsupported_database", "merged": 0}
         await db.execute(text("BEGIN IMMEDIATE"))
         valid = []
+        eligible = set(await db.scalars(select(AgentMemory.id).where(AgentMemory.user_id == user_id, *unreviewed_memory())))
         for a, b in decisions:
+            if a["id"] not in eligible or b["id"] not in eligible:
+                continue
             left, right = await db.get(AgentMemory, a["id"]), await db.get(AgentMemory, b["id"])
             if (
                 not left

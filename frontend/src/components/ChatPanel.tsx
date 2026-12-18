@@ -92,6 +92,35 @@ interface Props {
   getSubAgentContent?: (subId: string) => string;
 }
 
+const BOTTOM_THRESHOLD = 24;
+const WHEEL_UNPIN_MIN_DELTA = 4;
+
+/**
+ * Return true if an inner scrollable descendant between `target` and `container`
+ * can still scroll vertically in the wheel/touch direction, so the gesture belongs
+ * to that nested scroller rather than the main chat viewport.
+ */
+function isHandledByInnerScroller(
+  target: EventTarget | null,
+  container: HTMLElement,
+  deltaY: number,
+): boolean {
+  if (deltaY === 0) return false;
+  let node = target instanceof HTMLElement ? target : null;
+  while (node && node !== container) {
+    const overflowY = window.getComputedStyle(node).overflowY;
+    if (
+      (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
+      node.scrollHeight > node.clientHeight + 1
+    ) {
+      if (deltaY < 0 && node.scrollTop > 0) return true;
+      if (deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1) return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 /* ---------- Main component ---------- */
 
 const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
@@ -147,6 +176,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     const isPinnedRef = useRef(true);
     const programmaticScrollRef = useRef(false);
     const scrollGuardTimerRef = useRef<number | null>(null);
+    const scrollEndCleanupRef = useRef<(() => void) | null>(null);
     const rafRef = useRef<number | null>(null);
     const prevMsgCountRef = useRef(messages.length);
     const [showJumpBtn, setShowJumpBtn] = useState(false);
@@ -168,24 +198,44 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       return el.scrollHeight - el.scrollTop - el.clientHeight;
     }, []);
 
+    const clearProgrammaticScrollGuard = useCallback((syncLastScrollTop = false) => {
+      if (scrollGuardTimerRef.current !== null) {
+        window.clearTimeout(scrollGuardTimerRef.current);
+        scrollGuardTimerRef.current = null;
+      }
+      if (scrollEndCleanupRef.current) {
+        scrollEndCleanupRef.current();
+        scrollEndCleanupRef.current = null;
+      }
+      programmaticScrollRef.current = false;
+      if (syncLastScrollTop && scrollRef.current) {
+        lastScrollTopRef.current = scrollRef.current.scrollTop;
+      }
+    }, []);
+
     /** Scroll to bottom instantly (for streaming) or smoothly (for user click). */
     const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
       const el = scrollRef.current;
       if (!el) return;
+      clearProgrammaticScrollGuard(false);
       programmaticScrollRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior });
       lastScrollTopRef.current = el.scrollTop;
-      // For smooth scrolls, keep the guard active until the animation settles
-      const ms = behavior === "smooth" ? 300 : 32;
-      if (scrollGuardTimerRef.current !== null) {
-        window.clearTimeout(scrollGuardTimerRef.current);
+
+      if (behavior === "smooth") {
+        const onScrollEnd = () => clearProgrammaticScrollGuard(true);
+        el.addEventListener("scrollend", onScrollEnd, { once: true });
+        scrollEndCleanupRef.current = () => el.removeEventListener("scrollend", onScrollEnd);
       }
+
+      // Fallback timer in case scrollend isn't supported or no scroll event fires
+      // (e.g. already at bottom). Smooth scrolls over long chats can exceed 300ms;
+      // handleScroll also releases the guard early as soon as dist <= BOTTOM_THRESHOLD.
+      const ms = behavior === "smooth" ? 1000 : 100;
       scrollGuardTimerRef.current = window.setTimeout(() => {
-        scrollGuardTimerRef.current = null;
-        programmaticScrollRef.current = false;
-        if (scrollRef.current) lastScrollTopRef.current = scrollRef.current.scrollTop;
+        clearProgrammaticScrollGuard(true);
       }, ms);
-    }, []);
+    }, [clearProgrammaticScrollGuard]);
 
     // Coalesce all auto-scroll requests (messages update + ResizeObserver) into
     // a single rAF per frame to avoid duplicate scrollHeight reads & scrollTo calls.
@@ -201,54 +251,77 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
 
     /** onScroll: update pinning state. Ignores programmatic scrolls.
      *  During streaming, detects explicit upward scroll (scrollbar drag, keyboard,
-     *  wheel) via scrollTop delta AND allows inertia/drag scroll back to bottom to re-pin. */
+     *  wheel) via scrollTop delta ONLY when the viewport actually moved away from
+     *  the bottom — avoiding false unpins when content shrinks (e.g. bash panel
+     *  collapsing, approval card resolving, composer shrinking) or macOS rubber-bands
+     *  at the bottom, where the browser clamps scrollTop while dist remains ~0. */
     const handleScroll = useCallback(() => {
       const el = scrollRef.current;
       if (!el) return;
       const curTop = el.scrollTop;
       const prevTop = lastScrollTopRef.current;
       lastScrollTopRef.current = curTop;
-      if (programmaticScrollRef.current) return;
       const dist = getDistanceFromBottom();
-      if (sendingRef.current) {
-        if (curTop < prevTop - 2) {
+
+      if (programmaticScrollRef.current) {
+        // User manually dragged/paged upward away from bottom mid-scroll
+        if (curTop < prevTop - 2 && dist > BOTTOM_THRESHOLD) {
+          clearProgrammaticScrollGuard(false);
           isPinnedRef.current = false;
           setShowJumpBtn(true);
-        } else if (!isPinnedRef.current && dist <= 24) {
+          return;
+        }
+        // Programmatic scroll settled at bottom — release guard immediately
+        if (dist <= BOTTOM_THRESHOLD) {
+          clearProgrammaticScrollGuard(false);
+        }
+        return;
+      }
+
+      if (sendingRef.current) {
+        if (curTop < prevTop - 2 && dist > BOTTOM_THRESHOLD) {
+          isPinnedRef.current = false;
+          setShowJumpBtn(true);
+        } else if (!isPinnedRef.current && dist <= BOTTOM_THRESHOLD) {
           isPinnedRef.current = true;
           setShowJumpBtn(false);
           setNewMsgHint(0);
         }
         return;
       }
-      const pinned = dist <= 24;
+
+      const pinned = dist <= BOTTOM_THRESHOLD;
       isPinnedRef.current = pinned;
       setShowJumpBtn(!pinned);
       if (pinned) setNewMsgHint(0);
-    }, [getDistanceFromBottom]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard]);
 
-    /** Wheel handler: detect scroll DIRECTION (not distance).
-     *  deltaY < 0 → user scrolling up → unpin immediately.
-     *  deltaY > 0 → user scrolling down → re-pin if near bottom.
-     *  NOTE: Do NOT check programmaticScrollRef here — wheel is a user
-     *  intent gesture and must always take precedence over programmatic
-     *  scroll-to-bottom. Checking the guard caused the ref to stay true
-     *  100% of the time during streaming (32ms timeout < 16ms frame interval),
-     *  making scrolling completely unresponsive. */
+    /** Wheel handler: detect explicit upward scroll intent.
+     *  Ignores horizontal swipes, nested scrollable descendants (thinking/code/bash
+     *  boxes), sub-threshold trackpad jitter, and attempts to scroll up when already
+     *  at scrollTop=0.
+     *  NOTE: Do NOT gate on programmaticScrollRef — wheel is a user intent gesture
+     *  and must immediately take precedence over programmatic scroll-to-bottom. */
     const onWheelIntent = useCallback((e: React.WheelEvent) => {
-      if (e.deltaY < 0) {
-        // User is actively scrolling away from the bottom
-        isPinnedRef.current = false;
-        setShowJumpBtn(true);
+      const el = scrollRef.current;
+      if (!el) return;
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (isHandledByInnerScroller(e.target, el, e.deltaY)) return;
+
+      if (e.deltaY < -WHEEL_UNPIN_MIN_DELTA) {
+        if (el.scrollTop > 0) {
+          clearProgrammaticScrollGuard(true);
+          isPinnedRef.current = false;
+          setShowJumpBtn(true);
+        }
       } else if (e.deltaY > 0) {
-        // User scrolling toward bottom — re-pin if close enough
-        if (getDistanceFromBottom() <= 24) {
+        if (getDistanceFromBottom() <= BOTTOM_THRESHOLD) {
           isPinnedRef.current = true;
           setShowJumpBtn(false);
           setNewMsgHint(0);
         }
       }
-    }, [getDistanceFromBottom]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard]);
 
     /** Touch handlers: detect swipe direction by tracking Y delta.
      *  NOTE: Do not check programmaticScrollRef — touch is a user intent gesture. */
@@ -257,28 +330,52 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     }, []);
 
     const onTouchMoveIntent = useCallback((e: React.TouchEvent) => {
+      const el = scrollRef.current;
+      if (!el) return;
       const currentY = e.touches[0]?.clientY ?? 0;
       const delta = currentY - touchStartYRef.current;
-      // Finger moving down (positive delta) = content scrolling up = user reading history
+      // Finger moving down (positive delta) = content scrolling up (wheel deltaY < 0)
       if (delta > 5) {
         touchStartYRef.current = currentY;
-        isPinnedRef.current = false;
-        setShowJumpBtn(true);
+        if (isHandledByInnerScroller(e.target, el, -delta)) return;
+        if (el.scrollTop > 0) {
+          clearProgrammaticScrollGuard(true);
+          isPinnedRef.current = false;
+          setShowJumpBtn(true);
+        }
       } else if (delta < -5) {
         touchStartYRef.current = currentY;
+        if (isHandledByInnerScroller(e.target, el, -delta)) return;
         // Finger moving up (negative delta) = content scrolling down = toward bottom
-        if (getDistanceFromBottom() <= 24) {
+        if (getDistanceFromBottom() <= BOTTOM_THRESHOLD) {
           isPinnedRef.current = true;
           setShowJumpBtn(false);
           setNewMsgHint(0);
         }
       }
-    }, [getDistanceFromBottom]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard]);
+
+    // Reset scroll state on session change (runs before the messages effect below)
+    useLayoutEffect(() => {
+      isPinnedRef.current = true;
+      prevMsgCountRef.current = 0;
+      setShowJumpBtn(false);
+      setNewMsgHint(0);
+      scrollToBottom("auto");
+    }, [sessionId, scrollToBottom]);
 
     // Auto-scroll on messages / sending changes — runs before browser paint.
     useLayoutEffect(() => {
       const delta = messages.length - prevMsgCountRef.current;
       prevMsgCountRef.current = messages.length;
+      const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+      // When the user sends a new message in this session, re-pin to the bottom
+      // so the new turn follows automatically even if they were reading history.
+      if (delta > 0 && lastMsg?.role === "user" && !replaying && !isPinnedRef.current) {
+        isPinnedRef.current = true;
+        setShowJumpBtn(false);
+        setNewMsgHint(0);
+      }
       if (isPinnedRef.current) {
         scheduleAutoScroll();
       } else if (delta > 0) {
@@ -288,10 +385,11 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
         // re-rendering ChatPanel on every 50ms chunk while user reads history.
         setNewMsgHint((n) => (n === 0 ? 1 : n));
       }
-    }, [messages, sending, scheduleAutoScroll]);
+    }, [messages, sending, replaying, scheduleAutoScroll]);
 
     // ResizeObserver: catch async DOM height changes (image load, code
-    // highlighting, markdown table reflow, <details> expand)
+    // highlighting, markdown table reflow, <details> expand) + catch up after
+    // returning from a backgrounded window/tab where rAF was throttled.
     useEffect(() => {
       const el = contentRef.current;
       if (!el) return;
@@ -300,32 +398,28 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
         scheduleAutoScroll();
       });
       observer.observe(el);
+      const onVisibilityChange = () => {
+        if (document.visibilityState === "visible" && isPinnedRef.current) {
+          scheduleAutoScroll();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibilityChange);
       return () => {
         observer.disconnect();
+        document.removeEventListener("visibilitychange", onVisibilityChange);
         if (rafRef.current !== null) {
           cancelAnimationFrame(rafRef.current);
           rafRef.current = null;
         }
-        if (scrollGuardTimerRef.current !== null) {
-          window.clearTimeout(scrollGuardTimerRef.current);
-          scrollGuardTimerRef.current = null;
-        }
+        clearProgrammaticScrollGuard(false);
       };
-    }, [scheduleAutoScroll]);
-
-    // Reset scroll state on session change
-    useLayoutEffect(() => {
-      isPinnedRef.current = true;
-      setShowJumpBtn(false);
-      setNewMsgHint(0);
-      scrollToBottom("auto");
-    }, [sessionId, scrollToBottom]);
+    }, [scheduleAutoScroll, clearProgrammaticScrollGuard]);
 
     const jumpToBottom = useCallback(() => {
       isPinnedRef.current = true;
       setShowJumpBtn(false);
       setNewMsgHint(0);
-      scrollToBottom("smooth");
+      scrollToBottom(sendingRef.current ? "auto" : "smooth");
     }, [scrollToBottom]);
 
     // Helper: scroll to bottom if user is currently at bottom (for details toggle)

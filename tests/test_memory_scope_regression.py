@@ -295,3 +295,90 @@ async def test_vector_search_enforces_min_similarity_and_keeps_vector_hits_first
     keys = [item["key"] for item in results]
     assert "low-sim" not in keys
     assert keys == ["high-sim", "unindexed"]
+
+
+async def test_memory_library_page_and_pause_are_scoped(db):
+    from types import SimpleNamespace
+
+    from crabagent.serve.api.memory import update_memory
+
+    async with db() as session:
+        session.add_all(
+            [
+                database.AgentMemory(
+                    user_id=u,
+                    memory_type="team",
+                    key="same",
+                    content="original",
+                    summary="digest",
+                    workspace_path=w,
+                    scope="workspace",
+                )
+                for u, w in [(1, "/a"), (1, "/b"), (2, "/a")]
+            ]
+        )
+        await session.commit()
+        args = dict(
+            memory_type="",
+            category="",
+            agent_name="",
+            workspace="",
+            scope="",
+            recall_policy="",
+            limit=1,
+            q="",
+            user=SimpleNamespace(id=1),
+            db=session,
+        )
+        first, second = (await list_memories(**args))[0], (await list_memories(**args, offset=1))[0]
+        assert first["id"] != second["id"] and first["summary"] == "digest"
+        assert not await list_memories(**args, offset=2)
+        for policy in ["manual", "query_only"]:
+            await update_memory(
+                key="same",
+                memory_id=first["id"],
+                content="",
+                importance=None,
+                scope="",
+                workspace_path="",
+                recall_policy=policy,
+                user=args["user"],
+                db=session,
+            )
+            rows = await list_memories(**{**args, "limit": 2})
+            assert {e["id"]: e["recall_policy"] for e in rows} == {first["id"]: policy, second["id"]: ""}
+            assert all(e["content"] == "original" for e in rows)
+
+
+async def test_legacy_role_does_not_become_shared_or_cross_workspaces(db):
+    async with db.begin() as session:
+        for key, scope, path, role in [
+            ('role', '', '', 'researcher'), ('local', '', '/a', 'researcher'),
+            ('broken', 'global', '/a', ''), ('public', '', '', ''),
+        ]:
+            session.add(database.AgentMemory(user_id=1, memory_type='team', key=key, scope=scope,
+                                            workspace_path=path, agent_name=role, content='sample'))
+
+    async def keys(agent, path):
+        found = await database.agent_memory_search(1, 'sample', visible_only=True, workspace_path=path, agent_name=agent)
+        return {m['key'] for m in found}
+
+    assert await keys('coder', '/a') == {'public'}
+    assert await keys('researcher', '/a') == {'role', 'local', 'public'}
+    assert await keys('researcher', '/b') == {'role', 'public'}
+    assert [m['key'] for m in await database.agent_memory_get_by_type(1, 'team', scope='global')] == ['public']
+    assert not await database.agent_memory_get_by_type(1, 'team', scope='workspace', workspace_path='/a')
+
+
+async def test_malformed_global_is_not_shared_with_mobile(db):
+    from types import SimpleNamespace
+    from crabagent.serve.api import memory as api
+
+    async with db() as session:
+        row = database.AgentMemory(user_id=1, memory_type='team', key='local', scope='global',
+                                   workspace_path='/a', source='mobile_sync', content='private')
+        session.add(row)
+        await session.commit()
+        response = await api.sync_memories(api.MemorySyncRequest(deleted_keys=['local']), SimpleNamespace(id=1), session)
+        assert not response.remote_updates
+        assert await session.get(database.AgentMemory, row.id) is not None

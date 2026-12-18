@@ -1,3 +1,8 @@
+import MemoryHealth from "../components/MemoryHealth";
+import MemoryHistory from "../components/MemoryHistory";
+import { ApiError } from "../api/client";
+import MemoryPreview from "../components/MemoryPreview";
+import { memoryGroup } from "../lib/memoryKind";
 import { useTranslation } from "react-i18next";
 import { useState, useEffect, useCallback, useRef } from "react";
 import {
@@ -28,6 +33,8 @@ import {
   restoreArchivedMemory,
   createMemory,
   updateMemory,
+  reviseMemory,
+  setAutomaticRecall,
   deleteMemoryEntry,
   getProjectMemory,
   listAgentProfiles,
@@ -39,23 +46,18 @@ import { Button, Input, Modal, EmptyState, toast } from "../components/ui";
 import { cn } from "../lib/cn";
 import FloatingMenu from "../components/ui/FloatingMenu";
 
-type MemoryTab = "project" | "agent_lesson" | "user_preference" | "review";
+type MemoryTab = "all" | "project" | "agent_lesson" | "user_preference" | "review";
 
 const TAB_KEYS: Record<MemoryTab, string> = {
+  all: "全部记忆",
   project: "memory.teamKnowledge",
   agent_lesson: "memory.lessons",
   user_preference: "memory.preferences",
   review: "memory.review",
 };
 
-const TAB_TYPES: Record<MemoryTab, string> = {
-  project: "",
-  agent_lesson: "agent_lesson,lesson",
-  user_preference: "user_preference,user_profile",
-  review: "",
-};
-
 const CREATE_TYPES: Record<MemoryTab, string> = {
+  all: "team",
   project: "team",
   agent_lesson: "agent_lesson",
   user_preference: "user_preference",
@@ -78,7 +80,7 @@ const ISSUE_LABELS: Record<string, string> = {
   assistant_behaviour: "助手行为",
   conditional_rule: "条件规则",
   random_key: "随机 key",
-  lesson_overflow: "经验超限",
+  lesson_overflow: "报告阈值外",
 };
 
 function QualityRow({ finding, onDelete }: { finding: QualityFinding; onDelete: (entry: MemoryEntry) => void }) {
@@ -89,6 +91,7 @@ function QualityRow({ finding, onDelete }: { finding: QualityFinding; onDelete: 
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="break-all text-xs font-semibold text-[var(--text-primary)]">{finding.key}</span>
             {finding.agent_name && <span className="text-[10px] text-[var(--text-tertiary)]">{finding.agent_name}</span>}
+            {finding.paused && <span className="text-xs text-[var(--text-secondary)]">已暂停</span>}
             {finding.issues.map((issue) => (
               <span key={issue} className="rounded bg-[var(--bg-tertiary)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
                 {ISSUE_LABELS[issue] || issue}
@@ -115,7 +118,11 @@ function QualityRow({ finding, onDelete }: { finding: QualityFinding; onDelete: 
 
 export default function MemoryPage() {
   const { t } = useTranslation();
-  const [tab, setTab] = useState<MemoryTab>("project");
+  const [tab, setTab] = useState<MemoryTab>("all");
+  const review = tab === "review";
+  const [pageSize, setPageSize] = useState(60);
+  const [pausedOnly, setPausedOnly] = useState(false);
+  const [changing, setChanging] = useState<number | null>(null);
   const [entries, setEntries] = useState<MemoryEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -126,12 +133,16 @@ export default function MemoryPage() {
   const [starting, setStarting] = useState(false);
   const [statusError, setStatusError] = useState(false);
   const previousStatus = useRef<string | undefined>(undefined);
+  const [preview, setPreview] = useState(false);
   const [showArchives, setShowArchives] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<MemoryEntry | null>(null);
   const [quality, setQuality] = useState<MemoryQualityReport | null>(null);
   const [qualityLoading, setQualityLoading] = useState(false);
   const requestId = useRef(0);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(() => new URLSearchParams(window.location.hash.split("?")[1] || window.location.search).get("key") || "");
+  const [scopeFilter, setScopeFilter] = useState("");
+  const [sortBy, setSortBy] = useState("updated");
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [agentFilter, setAgentFilter] = useState("");
 
   // Project memory specific
@@ -158,48 +169,58 @@ export default function MemoryPage() {
   const [allAgentNames, setAllAgentNames] = useState<string[]>([]);
 
   // CRUD modals
+  const [historyEntry, setHistoryEntry] = useState<MemoryEntry | null>(null);
   const [editingEntry, setEditingEntry] = useState<MemoryEntry | null>(null);
   const [editContent, setEditContent] = useState("");
   const [showCreate, setShowCreate] = useState(false);
   const [createForm, setCreateForm] = useState({ key: "", content: "", category: "" });
 
   const fetchEntries = useCallback(async () => {
-    if (tab === "review") return;
+    if (review) return;
     const id = ++requestId.current;
     setLoading(true);
     setLoadError(false);
     try {
-      const type = TAB_TYPES[tab];
-      const params: Record<string, string | number> = { limit: 500 };
-      if (type) params.memory_type = type;
-      if (tab === "project" && selectedWorkspace) params.workspace = selectedWorkspace;
-      if (search) params.q = search;
-      if (agentFilter && tab === "agent_lesson") params.agent_name = agentFilter;
-      const items = await listMemories(params);
-      if (id === requestId.current) setEntries(items);
+      // Fetch every page so counts, filtering and sorting cover the complete library.
+      const items: MemoryEntry[] = [];
+      for (let offset = 0; ; offset += 500) {
+        const page = await listMemories({ limit: 500, offset });
+        if (id !== requestId.current) return;
+        if (offset && page.length && items[0]?.id === page[0].id) break; // legacy server without offset
+        items.push(...page);
+        if (page.length < 500) break;
+      }
+      if (id === requestId.current) setEntries([...new Map(items.map(item => [item.id, item])).values()]);
     } catch {
       if (id === requestId.current) setLoadError(true);
     } finally {
       if (id === requestId.current) setLoading(false);
     }
-  }, [tab, search, agentFilter, selectedWorkspace]);
+  }, [review]);
+
+  const qualityId = useRef(0);
+  const loadQuality = useCallback(async () => {
+    const id = ++qualityId.current;
+    setQualityLoading(true);
+    try {
+      const report = await getMemoryQualityReport();
+      if (id === qualityId.current) setQuality(report);
+    } catch {
+      if (id === qualityId.current) toast.error("无法加载质量报告");
+    } finally {
+      if (id === qualityId.current) setQualityLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (tab === "review") {
-      setQualityLoading(true);
-      getMemoryQualityReport()
-        .then((report) => setQuality(report))
-        .catch(() => toast.error("无法加载质量报告"))
-        .finally(() => setQualityLoading(false));
-      return;
+    if (review) {
+      ++requestId.current;
+      void loadQuality();
+      return () => { ++qualityId.current; };
     }
     const timer = setTimeout(fetchEntries, 250);
-    return () => clearTimeout(timer);
-  }, [fetchEntries, tab]);
-
-  const loadQuality = useCallback(async () => {
-    try { setQuality(await getMemoryQualityReport()); } catch { /* keep previous */ }
-  }, []);
+    return () => { clearTimeout(timer); ++requestId.current; };
+  }, [fetchEntries, review, loadQuality]);
 
   const fetchEntriesRef = useRef(fetchEntries);
   fetchEntriesRef.current = fetchEntries;
@@ -263,6 +284,7 @@ export default function MemoryPage() {
     setSelectedWorkspace(ws);
     setWsOpen(false);
     setProjectMemory(null);
+    if (!ws) return;
     try {
       const pm = await getProjectMemory(ws);
       if (pm) setProjectMemory(pm);
@@ -283,16 +305,23 @@ export default function MemoryPage() {
   const handleEdit = async () => {
     if (!editingEntry) return;
     try {
-      await updateMemory(editingEntry.key, editContent, undefined, editingEntry.id);
+      if (editingEntry.memory_uid) await reviseMemory(editingEntry, { content: editContent });
+      else await updateMemory(editingEntry.key, editContent, undefined, editingEntry.id);
       toast.success(t("memory.memoryUpdated"));
       setEditingEntry(null);
       fetchEntries();
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        toast.error("记忆已变化，请复制草稿并重新打开编辑。未覆盖新版本。");
+        void fetchEntries();
+        return;
+      }
       toast.error(t("memory.failedUpdate"));
     }
   };
 
   const handleCreate = async () => {
+    if (tab === "agent_lesson" && !selectedWorkspace) { toast.error("请先在团队知识页选择工作区"); return; }
     if (!createForm.key || !createForm.content) {
       toast.error(t("memory.keyContentRequired"));
       return;
@@ -300,13 +329,13 @@ export default function MemoryPage() {
     try {
       await createMemory({
         memory_type: CREATE_TYPES[tab] || "team",
-        agent_name: tab === "user_preference" ? "" : agentFilter || "default",
+        agent_name: tab === "user_preference" ? "" : (tab === "agent_lesson" && agentFilter) || "default",
         category: createForm.category || "general",
         key: createForm.key,
         content: createForm.content,
         importance: 0.5,
         scope: tab === "project" ? (selectedWorkspace ? "workspace" : "global") : tab === "agent_lesson" ? "agent" : "global",
-        workspace_path: tab === "project" ? selectedWorkspace : "",
+        workspace_path: tab === "project" || tab === "agent_lesson" ? selectedWorkspace : "",
         recall_policy: "query_only",
       });
       toast.success(t("memory.memoryCreated"));
@@ -320,11 +349,43 @@ export default function MemoryPage() {
 
   // Agent names for filter (from agent profiles, not from current results)
   const displayAgentNames = allAgentNames;
+  const query = search.trim().toLocaleLowerCase();
+  const scopeOf = (e: MemoryEntry) => e.scope || (e.workspace_path ? "workspace" : "global");
+  const filtered = entries.filter(e => (!pausedOnly || e.recall_policy === "manual") && (!scopeFilter || scopeOf(e) === scopeFilter) &&
+    (!query || [e.key, e.category, e.summary, e.content, e.agent_name].some(v => v?.toLocaleLowerCase().includes(query))));
+  const lists = {
+    all: filtered,
+    project: filtered.filter(e => memoryGroup(e) === "project" && (!selectedWorkspace || e.workspace_path === selectedWorkspace)),
+    agent_lesson: filtered.filter(e => memoryGroup(e) === "agent_lesson" && (!agentFilter || e.agent_name === agentFilter)),
+    user_preference: filtered.filter(e => memoryGroup(e) === "user_preference"),
+    review: [],
+  };
+  const visibleEntries = lists[tab].sort((a, b) => {
+    if (query) {
+      const exact = Number(b.key.toLocaleLowerCase() === query) - Number(a.key.toLocaleLowerCase() === query);
+      if (exact) return exact;
+    }
+    if (sortBy === "importance") return b.importance - a.importance;
+    if (sortBy === "access") return b.access_count - a.access_count;
+    return (b.updated_at || "").localeCompare(a.updated_at || "");
+  });
+  useEffect(() => setPageSize(60), [pausedOnly, query, tab, scopeFilter, selectedWorkspace, sortBy, agentFilter]);
+
+  async function toggleRecall(entry: MemoryEntry) {
+    const enable = entry.recall_policy === "manual";
+    setChanging(entry.id);
+    try {
+      await setAutomaticRecall(entry, enable);
+      await fetchEntries();
+      toast.success(enable ? "已恢复自动召回" : "已暂停自动召回，记忆仍保留在库中");
+    } catch { toast.error("无法修改召回设置"); }
+    finally { setChanging(null); }
+  }
 
   return (
     <div className="h-full flex flex-col overflow-hidden bg-[var(--bg-primary)]">
       {/* Header */}
-      <div className="flex items-center gap-4 px-6 h-12 border-b border-[var(--border)] bg-[var(--bg-secondary)]">
+      <div className="flex flex-wrap items-center gap-2 px-4 py-2 min-h-12 border-b border-[var(--border)] bg-[var(--bg-secondary)]">
         <Brain size={15} className="text-[var(--text-tertiary)]" />
         <span className="text-sm font-semibold tracking-wide text-[var(--text-primary)] font-mono">
           {t("memory.title").toUpperCase()}
@@ -336,6 +397,7 @@ export default function MemoryPage() {
             consolidation?.status === "completed" ? `上次整理：${consolidation.result?.candidates || 0} 组候选，合并 ${consolidation.result?.merged || 0} 组；范围为全部记忆${consolidation.result?.recall_incomplete ? "（候选扫描未覆盖全部记录）" : ""}` :
             consolidation?.status === "failed" ? `整理未完成：${consolidation.result?.reason || "未知错误"}` : "整理范围：全部记忆"}
         </span>
+        <Button variant="brand" size="xs" onClick={() => setPreview(true)}>召回试查</Button>
         <Button variant="ghost" size="xs" disabled={!consolidation || statusError || starting || consolidation.status === "running"} onClick={async () => {
           setStarting(true);
           try {
@@ -350,25 +412,37 @@ export default function MemoryPage() {
           catch { toast.error("无法加载记忆归档"); }
         }}>归档与恢复</Button>
         <span className="text-xs text-[var(--text-tertiary)]">
-          {t("memory.entries", { count: entries.length })}
+          {tab !== "review" && `当前 ${visibleEntries.length} / 全库 ${entries.length}`}
         </span>
       </div>
 
+      {historyEntry && <MemoryHistory entry={historyEntry} entries={entries} close={() => setHistoryEntry(null)} refresh={() => void fetchEntries()} />}
+      {preview && <MemoryPreview agents={allAgentNames} workspaces={workspaces.map(w => w.workspace)}
+        initialWorkspace={selectedWorkspace} close={() => setPreview(false)} inspect={(item) => {
+          setPreview(false);
+          setTab("all");
+          setScopeFilter("");
+          setPausedOnly(false);
+          setExpanded(new Set([item.id]));
+          setSearch(item.key);
+        }} />}
+
       {/* Tabs */}
       <div className="px-5 pt-5">
-        <div className="flex items-center gap-1 mb-4 border-b border-[var(--border)] pb-2">
+        <div className="flex items-center gap-1 mb-4 overflow-x-auto border-b border-[var(--border)] pb-2">
           {(Object.keys(TAB_KEYS) as MemoryTab[]).map((tabId) => (
             <button
               key={tabId}
+              aria-pressed={tab === tabId}
               onClick={() => setTab(tabId)}
               className={cn(
-                "px-3 py-1.5 rounded-lg text-sm font-medium transition-all relative",
+                "shrink-0 px-3 py-1.5 rounded-lg text-sm font-medium transition-all relative",
                 tab === tabId
                   ? "text-[var(--text-primary)] bg-[var(--bg-tertiary)]"
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/60",
               )}
             >
-              {t(TAB_KEYS[tabId])}
+              {tabId === "all" ? "全部记忆" : t(TAB_KEYS[tabId])}{tabId !== "review" && ` (${lists[tabId].length})`}
               {tab === tabId && (
                 <span className="absolute -bottom-[10px] left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[var(--brand)]" />
               )}
@@ -380,7 +454,7 @@ export default function MemoryPage() {
       {/* Project Memory Tab: Workspace selector + tech stack (fixed) */}
       {tab === "project" && (
         <div className="px-5 pb-3">
-          {workspaces.length > 1 && (
+          {workspaces.length > 0 && (
             <div className="relative mb-3" ref={wsAnchorRef}>
               <button
                 onClick={() => setWsOpen((o) => !o)}
@@ -390,7 +464,7 @@ export default function MemoryPage() {
                 <span className="flex-1 truncate">
                   {selectedWorkspace
                     ? selectedWorkspace.split("/").slice(-2).join("/")
-                    : t("workspaceSwitcher.directory")}
+                    : "所有工作区"}
                 </span>
                 <ChevronDown
                   size={12}
@@ -406,6 +480,7 @@ export default function MemoryPage() {
                   gap={4}
                   className="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] shadow-[var(--shadow-lg)] max-h-48 overflow-auto max-w-xs"
                 >
+                  <button onClick={() => handleSwitchWorkspace("")} className="w-full px-3 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]">所有工作区</button>
                   {workspaces.map((ws) => (
                     <button
                       key={ws.workspace}
@@ -426,9 +501,11 @@ export default function MemoryPage() {
               )}
             </div>
           )}
+          {projectMemory && selectedWorkspace && <details className="text-xs text-[var(--text-tertiary)]">
+          <summary className="cursor-pointer mb-2">项目资料</summary>
           {(projectMemory?.tech_stack?.length ?? 0) > 0 && (
             <div className="flex items-center gap-2 mb-2">
-              <span className="text-xs text-[var(--text-tertiary)] font-medium">Tech Stack:</span>
+              <span className="text-xs text-[var(--text-tertiary)] font-medium">技术栈：</span>
               <div className="flex flex-wrap gap-1.5">
                 {projectMemory?.tech_stack!.map((t) => (
                   <span key={t} className="px-2 py-0.5 rounded-md text-[11px] font-mono font-medium bg-[var(--bg-tertiary)] text-[var(--text-secondary)]">
@@ -440,18 +517,20 @@ export default function MemoryPage() {
           )}
           {projectMemory?.last_active && (
             <div className="text-xs text-[var(--text-tertiary)] mb-2">
-              Last active: {projectMemory?.last_active}
+              最后活跃： {projectMemory?.last_active}
             </div>
           )}
+          </details>}
         </div>
       )}
 
       {tab !== "review" && <>
       {/* Search + Filter bar (fixed) */}
-      <div className="flex items-center gap-2 px-5 pb-3">
-        <div className="relative flex-1 max-w-sm">
+      <div className="flex flex-wrap items-center gap-2 px-5 pb-3">
+        <div className="relative flex-1 min-w-[12rem] max-w-xl">
           <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)]" />
           <input
+            aria-label="搜索记忆内容、键、分类或 Agent"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={t("memory.searchPlaceholder")}
@@ -459,6 +538,7 @@ export default function MemoryPage() {
           />
           {search && (
             <button
+              aria-label="清除搜索"
               onClick={() => setSearch("")}
               className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
             >
@@ -480,6 +560,15 @@ export default function MemoryPage() {
           </select>
         )}
 
+        <select aria-label="记忆范围" value={scopeFilter} onChange={(e) => setScopeFilter(e.target.value)} className="h-8 rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] px-2 text-xs text-[var(--text-primary)]">
+          <option value="">全部范围</option><option value="global">全局</option><option value="workspace">工作区</option><option value="agent">Agent</option>
+        </select>
+        <select aria-label="排序" value={sortBy} onChange={(e) => setSortBy(e.target.value)} className="h-8 rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] px-2 text-xs text-[var(--text-primary)]">
+          <option value="updated">最近更新</option><option value="importance">重要程度</option><option value="access">访问次数</option>
+        </select>
+        <label className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+          <input type="checkbox" checked={pausedOnly} onChange={e => setPausedOnly(e.target.checked)} className="accent-[var(--brand)]" />仅看已暂停
+        </label>
         <Button variant="ghost" size="xs" onClick={() => setShowCreate(true)}>
           <Plus size={13} /> {t("memory.add")}
         </Button>
@@ -488,7 +577,7 @@ export default function MemoryPage() {
       </>}
 
       {/* Memory list (scrollable) */}
-      {tab !== "review" && <div className="flex-1 overflow-y-auto px-5 pb-5">
+      {tab !== "review" && <div key={[tab, search, scopeFilter, selectedWorkspace, sortBy, agentFilter].join(":")} className="flex-1 overflow-y-auto px-3 sm:px-5 pb-5">
 
         {/* Memory list */}
         {loading ? (
@@ -497,7 +586,7 @@ export default function MemoryPage() {
           </div>
         ) : loadError ? (
           <div className="py-12 text-center text-sm text-[var(--text-secondary)]">加载失败 <button className="text-[var(--brand)] underline" onClick={fetchEntries}>重试</button></div>
-        ) : entries.length === 0 ? (
+        ) : visibleEntries.length === 0 ? (
           <EmptyState
             icon={<Brain size={28} className="text-[var(--text-tertiary)]" />}
             title={search ? t("memory.noMatching") : t("memory.noMemoriesYet")}
@@ -512,45 +601,39 @@ export default function MemoryPage() {
             }
           />
         ) : (
-          <div className="space-y-1.5">
-            {entries.map((entry) => (
-              <div
-                key={entry.id}
-                className="flex items-start gap-3 px-4 py-3 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] group hover:border-[var(--border-strong)] transition-colors"
-              >
-                {/* Category badge */}
-                <span className={cn(
-                  "text-[10px] px-1.5 py-0.5 rounded shrink-0 font-mono mt-0.5",
-                  entry.memory_type === "user_preference"
-                    ? "bg-purple-500/15 text-purple-400"
-                    : entry.memory_type === "agent_lesson"
-                      ? "bg-emerald-500/15 text-emerald-400"
-                      : "bg-blue-500/15 text-blue-400",
-                )}>
-                  {entry.category}
-                </span>
-
-                {/* Content */}
+          <div className="mx-auto max-w-6xl divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)]">
+            {visibleEntries.slice(0, pageSize).map((entry) => {
+              const open = expanded.has(entry.id);
+              const paused = entry.recall_policy === "manual";
+              const label = { user_preference: t("chat.memoryKind.preference"), agent_lesson: t("chat.memoryKind.lesson"), project: t("chat.memoryKind.knowledge") }[memoryGroup(entry)];
+              const scope = scopeOf(entry);
+              return (
+              <div key={entry.id} className="flex items-start gap-2 sm:gap-4 px-3 sm:px-5 py-3 hover:bg-[var(--bg-tertiary)]/40">
                 <div className="flex-1 min-w-0">
-                  <div className="text-xs font-semibold text-[var(--text-primary)] break-all mb-1">{entry.key}</div>
-                  <div className="text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
-                    {entry.content}
+                  <button type="button" aria-expanded={open} onClick={() => setExpanded(old => {
+                    const next = new Set(old);
+                    if (open) next.delete(entry.id); else next.add(entry.id);
+                    return next;
+                  })} className="flex w-full items-start gap-2 text-left text-sm leading-relaxed text-[var(--text-primary)]">
+                    <ChevronDown size={14} className={cn("mt-1 shrink-0 text-[var(--text-tertiary)] transition-transform", !open && "-rotate-90")} />
+                    <span className="line-clamp-2 break-words [overflow-wrap:anywhere]">{entry.summary?.trim() || entry.content}</span>
+                  </button>
+                  <div className="ml-[22px] mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-tertiary)]">
+                    <span className="font-medium text-[var(--brand)]">{label}</span>
+                    <span title={entry.workspace_path} className="truncate max-w-52">{scope === "workspace" ? entry.workspace_path?.split("/").pop() || "工作区" : scope === "agent" ? "Agent" : "全局"}</span>
+                    {entry.agent_name && <span>@{entry.agent_name}</span>}
+                    <span>{formatDate(entry.updated_at)}</span>
+                    <span>访问 {entry.access_count || 0} 次</span>
+                    {paused && <span className="text-amber-600">已暂停召回</span>}
                   </div>
-                  <div className="flex items-center gap-2 mt-1">
-                    {entry.agent_name && (
-                      <span className="text-[10px] font-mono text-[var(--text-tertiary)]">
-                        @{entry.agent_name}
-                      </span>
-                    )}
-                    <span className="text-[10px] text-[var(--text-tertiary)]">
-                      {formatDate(entry.updated_at)}
-                    </span>
-                    {entry.confidence > 0 && (
-                      <span className="text-[10px] text-[var(--text-tertiary)]">
-                        {Math.round(entry.confidence * 100)}%
-                      </span>
-                    )}
-                  </div>
+                  {open && <div className="ml-[22px] mt-3 border-l-2 border-[var(--brand)] pl-3 text-xs leading-relaxed text-[var(--text-secondary)] [overflow-wrap:anywhere]">
+                    <p className="whitespace-pre-wrap">{entry.content}</p>
+                    <p className="my-2 font-mono text-[11px] text-[var(--text-tertiary)]">{entry.key} · {entry.category} · {entry.memory_type} · {entry.workspace_path}</p>
+                    {entry.memory_uid && <button className="mr-4 text-[var(--brand)] hover:underline" onClick={() => setHistoryEntry(entry)}>版本与冲突 · v{entry.revision}</button>}
+                    <button disabled={changing !== null} onClick={() => toggleRecall(entry)} className="text-[var(--brand)] hover:underline disabled:opacity-50">
+                      {paused ? "恢复自动召回" : "暂停自动召回"}
+                    </button>
+                  </div>}
                 </div>
 
                 {/* Actions */}
@@ -574,7 +657,9 @@ export default function MemoryPage() {
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
+            {visibleEntries.length > pageSize && <button onClick={() => setPageSize(n => n + 60)} className="w-full py-3 text-xs text-[var(--brand)]">加载更多 · 剩余 {visibleEntries.length - pageSize} 条</button>}
           </div>
         )}
       </div>}
@@ -583,16 +668,16 @@ export default function MemoryPage() {
         <div className="flex-1 px-6 py-10 text-sm text-[var(--text-tertiary)]">正在扫描记忆…</div>
       ) : quality ? (
         <div className="flex-1 overflow-y-auto px-5 pb-6 pt-1 space-y-5">
+          <MemoryHealth report={quality} refresh={loadQuality} busy={qualityLoading} />
           <p className="text-xs text-[var(--text-secondary)]">
-            只读扫描，不会自动修改或删除。勾选前请自行判断；删除后不可撤销。
+            以下是账户级文本检查，不随上方范围切换。删除前请核对，删除不可撤销。
           </p>
           <div className="flex flex-wrap gap-2 text-xs">
             {([
               ["assistant_behaviour", "助手行为被记成偏好", quality.summary.assistant_behaviour],
               ["conditional_rule", "条件规则（习惯或单次指令）", quality.summary.conditional_rule],
               ["random_key", "随机 key（未经合并）", quality.summary.random_key],
-              ["likely_duplicates", "疑似重复", quality.summary.likely_duplicates],
-              ["lesson_overflow", "Agent 经验超限", quality.summary.lesson_overflow],
+              ["likely_duplicates", "偏好疑似重复", quality.summary.likely_duplicates],
             ] as const).map(([issue, label, count]) => (
               <span key={issue} className={cn("rounded-full border px-2.5 py-1",
                 count ? "border-amber-500/40 bg-amber-500/10 text-[var(--text-primary)]" : "border-[var(--border)] text-[var(--text-tertiary)]")}>
@@ -623,24 +708,60 @@ export default function MemoryPage() {
             ) : <p className="text-xs text-[var(--text-tertiary)]">没有发现问题的偏好。</p>}
           </section>
 
+          {quality.lesson_writes && (
+            <section className="space-y-2">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">自动经验写入 · 本次服务启动以来</h3>
+              <dl className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                {([['added', '新键写入'], ['distinct', '同键差异保留'], ['duplicate', '重复跳过'],
+                  ['invalid', '无效拦截'], ['protected', '保护跳过']] as const).map(([key, label]) => (
+                  <div key={key} className="rounded-lg bg-[var(--bg-tertiary)] px-3 py-2">
+                    <dt className="text-xs text-[var(--text-secondary)]">{label}</dt>
+                    <dd className="mt-1 text-lg font-semibold tabular-nums text-[var(--text-primary)]">{quality.lesson_writes![key]}</dd>
+                  </div>
+                ))}
+              </dl>
+              <p className="text-xs leading-5 text-[var(--text-secondary)]">本账户当前进程累计，重启清零。前两项相加为实际新增；同键差异不一定是条件变化。保护跳过包括已暂停、替代关系和键冲突。未提取到经验及手动编辑不计入。</p>
+            </section>
+          )}
+          {!!quality.lesson_stats?.length && (
+            <section className="space-y-2">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">自动经验 · 按角色统计</h3>
+              <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
+                <table className="w-full whitespace-nowrap text-right text-xs tabular-nums text-[var(--text-primary)]">
+                  <thead className="bg-[var(--bg-tertiary)] text-[var(--text-secondary)]">
+                    <tr>{["角色", "总量", "未暂停", "已暂停", "重复风险", "超出阈值"].map(label =>
+                      <th key={label} scope="col" className="px-3 py-2 font-medium first:text-left">{label}</th>)}</tr>
+                  </thead>
+                  <tbody>{quality.lesson_stats.map(row => (
+                    <tr key={row.agent} className="border-t border-[var(--border)]">
+                      <th scope="row" className="px-3 py-2 text-left font-medium">{row.agent || "未指定"}</th>
+                      {(["total", "active", "paused", "repeats", "overflow"] as const).map(k =>
+                        <td key={k} className="px-3 py-2">{row[k]}</td>)}
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+              <p className="text-xs leading-5 text-[var(--text-secondary)]">重复风险只统计同范围未暂停经验中，正文规范化后除首条外的重复条数，不等于向量相似对数。每个角色按总量（含暂停）计算超出 {quality.lesson_threshold ?? 40} 条的部分，仅供核对，不是待删除数量。</p>
+            </section>
+          )}
           {quality.lessons.length > 0 && (
             <section>
-              <h3 className="mb-2 text-sm font-semibold text-[var(--text-primary)]">超出上限的 Agent 经验</h3>
-              <p className="text-xs mb-2 text-[var(--text-secondary)]">同一 Agent 超过 40 条时按重要度截断，以下为末尾部分。</p>
+              <h3 className="mb-2 text-sm font-semibold text-[var(--text-primary)]">报告阈值外的经验 · {quality.summary.lesson_overflow} 条</h3>
+              <p className="text-xs mb-2 text-[var(--text-secondary)]">按角色分组，重要度从高到低排列，同分按记录 ID 排序。</p>
               <div className="space-y-2">
                 {quality.lessons.map((f) => <QualityRow key={f.id} finding={f} onDelete={(entry) => setDeleteTarget(entry)} />)}
               </div>
             </section>
           )}
         </div>
-      ) : null)}
+      ) : <button className="m-5 text-sm" onClick={loadQuality}>重试加载质量报告</button>)}
 
       <Modal open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}
         title={t("memory.delete")} size="md" footer={<div className="flex gap-2">
           <Button variant="ghost" onClick={() => setDeleteTarget(null)}>{t("memory.cancel")}</Button>
           <Button variant="danger" onClick={() => deleteTarget && handleDelete(deleteTarget)}>{t("memory.delete")}</Button>
         </div>}>
-        <p className="text-sm text-[var(--text-secondary)]">确认删除这条记忆？此操作无法撤销。</p>
+        <p className="text-sm text-[var(--text-secondary)]">确认删除这条记忆及其正文历史？此操作无法撤销。</p>
         <p className="mt-3 break-all text-xs text-[var(--text-primary)]">{deleteTarget?.key}</p>
       </Modal>
 
@@ -676,7 +797,7 @@ export default function MemoryPage() {
         size="md"
         footer={
           <div className="flex gap-2">
-            <Button variant="brand" onClick={handleEdit}>
+            <Button variant="brand" disabled={!editContent.trim() || editContent === editingEntry?.content} onClick={handleEdit}>
               <Check size={13} /> {t("memory.save")}
             </Button>
             <Button variant="ghost" onClick={() => setEditingEntry(null)}>
@@ -717,6 +838,8 @@ export default function MemoryPage() {
         }
       >
         <div className="space-y-3">
+          {tab === "agent_lesson" && <p className="text-xs text-[var(--text-secondary)]">Agent：{agentFilter || "default"} · 工作区：{selectedWorkspace || "未选择"}</p>}
+          {tab === "all" && <p className="text-xs text-[var(--text-secondary)]">将在全局添加团队知识。要限定工作区，请从团队知识页添加。</p>}
           <Input
             label={t("memory.key")}
             value={createForm.key}

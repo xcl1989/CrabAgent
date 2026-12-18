@@ -1,3 +1,4 @@
+import { memoryGroup } from "../lib/memoryKind";
 import { parseApproval, shouldCollapse } from "../lib/toolApproval";
 import { terminalOutput } from "../lib/terminalOutput";
 import { getToolSummary, toolDisplayName } from "../lib/toolSummary";
@@ -724,15 +725,18 @@ const TaskCardItem = memo(function TaskCardItem({ msg }: { msg: ChatMessage }) {
 
 /** Short type badge for a memory: convention / decision / preference / lesson. */
 function memoryKind(ref: MemoryReference, t: (key: string) => string): { label: string; cls: string } {
-  const type = ref.memory_type || "";
+  const group = memoryGroup(ref);
   const key = ref.key;
   // Category is embedded in the key prefix for team memories.
   const isConvention = key.startsWith("convention:") || key.startsWith("tech_stack:");
   const isDecision = key.startsWith("decision:");
-  const isLesson = type === "lesson" || type === "agent_lesson" || key.startsWith("lesson:");
+
   if (isConvention) return { label: t("chat.memoryKind.convention"), cls: "bg-sky-500/15 text-sky-600 dark:text-sky-400" };
   if (isDecision) return { label: t("chat.memoryKind.decision"), cls: "bg-violet-500/15 text-violet-600 dark:text-violet-400" };
-  if (isLesson) return { label: t("chat.memoryKind.lesson"), cls: "bg-amber-500/15 text-amber-600 dark:text-amber-400" };
+  if (group === "agent_lesson") return { label: t("chat.memoryKind.lesson"), cls: "bg-amber-500/15 text-amber-600 dark:text-amber-400" };
+  if (group === "project") {
+    return { label: t("chat.memoryKind.knowledge"), cls: "bg-sky-500/15 text-sky-600 dark:text-sky-400" };
+  }
   return { label: t("chat.memoryKind.preference"), cls: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" };
 }
 
@@ -742,7 +746,7 @@ function MemoryReferenceChip({ ref, t }: { ref: MemoryReference; t: (key: string
   // One line only: the digest when we have one, otherwise the key itself.
   // The key (a technical identifier) is kept out of the visible row and is
   // reachable via tooltip only when it is not already what is shown.
-  const title = summary || ref.key;
+  const title = summary || ref.key.split(":").pop()?.replace(/[-_]+/g, " ") || ref.key;
   return (
     <li className="flex items-center gap-2 rounded-md bg-[var(--bg-secondary)] px-2 py-1.5" title={ref.key}>
       <span
@@ -753,7 +757,9 @@ function MemoryReferenceChip({ ref, t }: { ref: MemoryReference; t: (key: string
       >
         {kind.label}
       </span>
-      <span className="min-w-0 flex-1 text-[var(--text-secondary)]">{title}</span>
+      <a href={`#/memory?key=${encodeURIComponent(ref.key)}`} className="min-w-0 flex-1 truncate text-[var(--text-secondary)] hover:text-[var(--brand)] hover:underline" title={`${summary || ref.key} · ${t("memory.title")}`}>
+        {title}
+      </a>
     </li>
   );
 }
@@ -763,8 +769,8 @@ function MemoryReferencesItem({ msg }: { msg: ChatMessage }) {
   const refs = msg.memory_references?.map(toMemoryReference);
   if (!refs?.length) return null;
   return (
-    <details className="my-1 w-fit min-w-[16rem] max-w-[min(100%,28rem)] rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text-muted)]">
-      <summary className="cursor-pointer select-none">{t("chat.memoryReferences", { count: refs.length })}</summary>
+    <details className="my-1 w-fit max-w-[min(100%,34rem)] px-1 py-1 text-xs text-[var(--text-muted)]">
+      <summary className="cursor-pointer select-none hover:text-[var(--brand)] focus-visible:outline-offset-2">{t("chat.memoryReferences", { count: refs.length })}</summary>
       <ul className="mt-2 space-y-1">
         {refs.map((ref, i) => (
           <MemoryReferenceChip key={`${i}-${ref.key}`} ref={ref} t={t} />

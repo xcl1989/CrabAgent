@@ -223,26 +223,25 @@ class TestInjectAgentLessons:
         assert result == "original"
 
     @pytest.mark.asyncio
-    async def test_appends_lessons_section(self, monkeypatch: pytest.MonkeyPatch):
-        async def fake_get_by_agent(*a, **kw):
-            return [
-                {"key": "lesson:1", "content": "Always commit before pushing.", "category": "effective_strategy", "source": "llm"},
-                {"key": "lesson:2", "content": "Don't use print for debugging.", "category": "failed_approach", "source": "rule"},
-            ]
+    async def test_appends_lessons_section(self, sessions, monkeypatch):
+        from crabagent.core import database
 
-        async def fake_search_vector(*a, **kw):
-            return []
-
-        monkeypatch.setattr("crabagent.core.database.agent_memory_get_by_agent", fake_get_by_agent)
-        monkeypatch.setattr("crabagent.core.database.agent_memory_search_vector", fake_search_vector)
-
-        result = await agents_module.inject_agent_lessons("base prompt", user_id=1, agent_name="coder")
-
-        assert "Past Experiences" in result
-        assert "Always commit" in result
-        assert "Don't use print" in result
-        assert "Pitfalls to Avoid" in result
-        assert "What Worked Before" in result
+        monkeypatch.setattr(agents_module, "async_session_factory", sessions)
+        monkeypatch.setattr(database, "agent_memory_vector_candidates", _async_return([]))
+        async with sessions.begin() as db:
+            for key, category, policy, content in [
+                ("commit", "effective_strategy", "query_only", "Always commit before pushing."),
+                ("debugging", "failed_approach", "query_only", "Don't use print for debugging."),
+                ("other", "effective_strategy", "query_only", "Choose blue icons."),
+                ("paused", "effective_strategy", "manual", "Never commit before pushing."),
+            ]:
+                db.add(database.AgentMemory(user_id=7, key=key, content=content, memory_type="agent_lesson",
+                                            category=category, scope="agent", agent_name="coder", recall_policy=policy))
+        assert await agents_module.inject_agent_lessons("base", 7, "coder") == "base"
+        result = await agents_module.inject_agent_lessons("base", 7, "coder", "commit before pushing and print debugging")
+        assert "Past Experiences" in result and "Always commit" in result and "Don't use print" in result
+        assert "Pitfalls to Avoid" in result and "What Worked Before" in result
+        assert "Never commit" not in result and "blue icons" not in result
 
 
 # ── build_memory_prompt ───────────────────────────────────────────────
@@ -255,47 +254,32 @@ class TestBuildMemoryPrompt:
         assert result == ""
 
     @pytest.mark.asyncio
-    async def test_does_not_inject_team_memories_unconditionally(self, monkeypatch: pytest.MonkeyPatch):
-        """Team memories are recall-only now; the prompt must not carry a
-        fixed block built from ``agent_memory_get_by_type``."""
-        calls = []
+    async def test_does_not_inject_team_memories_unconditionally(self, sessions, monkeypatch):
+        from crabagent.core import database
+        from tests.test_session_memory_guard import add_source
 
-        async def fake_get_by_type(*a, **kw):
-            calls.append(kw)
-            return [
-                {"key": "tech:stack", "content": "Python/FastAPI", "category": "tech_stack"},
-            ]
-
-        async def fake_search_vector(*a, **kw):
-            return []
-
-        monkeypatch.setattr("crabagent.core.database.agent_memory_get_by_type", fake_get_by_type)
-        monkeypatch.setattr("crabagent.core.database.agent_memory_search_vector", fake_search_vector)
-
-        result = await agents_module.build_memory_prompt(user_id=1, query="test")
-
+        monkeypatch.setattr(agents_module, "async_session_factory", sessions)
+        monkeypatch.setattr(database, "agent_memory_vector_candidates", _async_return([]))
+        await add_source(sessions, "tech:stack", "Python/FastAPI", recall_policy="always")
+        result = await agents_module.build_memory_prompt(user_id=7, query="test")
         assert "Python/FastAPI" not in result
-        assert calls == []
         assert "memory_save" in result
 
     @pytest.mark.asyncio
-    async def test_injects_related_lessons(self, monkeypatch: pytest.MonkeyPatch):
-        async def fake_get_by_type(*a, **kw):
-            return []
+    async def test_injects_related_lessons(self, sessions, monkeypatch):
+        from crabagent.core import database
 
-        async def fake_search_vector(*a, **kw):
-            return [
-                {"key": "lesson:1", "content": "Use type hints.", "memory_type": "agent_lesson", "importance": 0.8, "agent_name": "coder"},
-                {"key": "pref:lang", "content": "Prefer Python.", "memory_type": "user_preference", "importance": 0.9},
-            ]
-
-        monkeypatch.setattr("crabagent.core.database.agent_memory_get_by_type", fake_get_by_type)
-        monkeypatch.setattr("crabagent.core.database.agent_memory_search_vector", fake_search_vector)
-
-        result = await agents_module.build_memory_prompt(user_id=1, query="how to code")
-
-        assert "Prefer Python." in result
-        assert "type hints" in result.lower() or "Use type hints" in result
+        monkeypatch.setattr(agents_module, "async_session_factory", sessions)
+        monkeypatch.setattr(database, "agent_memory_vector_candidates", _async_return([]))
+        async with sessions.begin() as db:
+            for key, kind, content, policy in [
+                ("lesson:1", "agent_lesson", "Use Python type hints.", "query_only"),
+                ("pref:lang", "user_preference", "Prefer Python type hints.", "query_only"),
+                ("paused", "user_preference", "Avoid Python type hints.", "manual"),
+            ]:
+                db.add(database.AgentMemory(user_id=7, key=key, content=content, memory_type=kind, recall_policy=policy))
+        result = await agents_module.build_memory_prompt(user_id=7, query="Python type hints")
+        assert "Prefer Python" in result and "Use Python" in result and "Avoid Python" not in result
 
 
 # ── spawn_sub_agent ───────────────────────────────────────────────────

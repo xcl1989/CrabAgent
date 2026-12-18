@@ -50,7 +50,7 @@ echo "  Done."
 # 3. PyInstaller build
 echo "[3/5] Compiling Python backend with PyInstaller..."
 cd "$PROJECT_ROOT"
-pip install pyinstaller -q
+pip install pyinstaller "onnxruntime>=1.20" "onnx>=1.19" "transformers>=5,<6" "torch>=2.8" -q
 pyinstaller crabagent.spec --clean --noconfirm 2>&1 | tail -1
 ls -lh dist/crabagent-backend
 echo "  Done."

@@ -120,7 +120,11 @@ async def compact_memories(
             return (row.id == protected_id, row.source == "user", row.memory_type == "user_preference",
                     row.importance or 0, row.access_count or 0, row.updated_at or datetime.min, row.id)
 
-        removed = sorted(rows, key=score, reverse=True)[target:]
+        linked = {r.replaced_by_uid for r in rows if r.replaced_by_uid}
+        removed = [r for r in sorted(rows, key=score, reverse=True)[target:]
+                   if not r.replaced_by_uid and r.memory_uid not in linked and r.recall_policy != "manual"]
+        if not removed:
+            return 0
         ids = [row.id for row in removed]
         embeddings = (await db.execute(select(MemoryEmbedding).where(
             MemoryEmbedding.memory_id.in_(ids)
@@ -212,7 +216,7 @@ async def restore_archived_memory(user_id: int, name: str, memory_id: int) -> st
         if existing.scalars().first():
             return "exists"
         values = {col.name: row[col.name] for col in AgentMemory.__table__.columns
-                  if col.name in row and col.name not in ("id", "created_at", "updated_at")}
+                  if col.name in row and col.name not in ("id", "created_at", "updated_at", "replaced_by_uid")}
         restored = AgentMemory(**values)
         db.add(restored)
         await db.flush()

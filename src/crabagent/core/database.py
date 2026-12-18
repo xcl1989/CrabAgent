@@ -585,8 +585,21 @@ class AgentMemory(Base):
     # P2: one-line digest used for resident injection. Blank means "use content".
     summary: Mapped[str] = mapped_column(Text, default="")
     supersedes_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Multiple old rows may point at one reviewed successor. Never reuse numeric IDs.
+    replaced_by_uid: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class MemoryRevision(Base):
+    """Historical text only. Deliberately outside all retrieval and embedding tables."""
+
+    __tablename__ = "memory_revisions"
+    memory_uid: Mapped[str] = mapped_column(String(32), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    replaced_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
 
 
 class ConversationMemoryAnchor(Base):
@@ -1068,8 +1081,60 @@ async def _migrate_session_memory(conn) -> None:
     await ensure_column(conn, "agent_memory", "evidence_kind", "VARCHAR(32) DEFAULT ''")
     await ensure_column(conn, "agent_memory", "summary", "TEXT DEFAULT ''")
     await ensure_column(conn, "agent_memory", "supersedes_id", "INTEGER")
+    await ensure_column(conn, "agent_memory", "replaced_by_uid", "VARCHAR(32)")
+    await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_memory_successor ON agent_memory(user_id, replaced_by_uid)"))
+    # Removing or moving the successor must not silently reactivate historical facts.
+    for action, event, condition in (
+        ("delete", "DELETE", ""),
+        ("move", "UPDATE OF user_id, scope, workspace_path, agent_name",
+         "WHEN OLD.user_id IS NOT NEW.user_id OR OLD.scope IS NOT NEW.scope "
+         "OR OLD.workspace_path IS NOT NEW.workspace_path OR OLD.agent_name IS NOT NEW.agent_name"),
+    ):
+        await conn.execute(text(f"""
+            CREATE TRIGGER IF NOT EXISTS memory_unlink_{action}_v1 AFTER {event} ON agent_memory {condition}
+            BEGIN
+                UPDATE agent_memory SET replaced_by_uid = NULL
+                WHERE replaced_by_uid = OLD.memory_uid OR (id = OLD.id AND replaced_by_uid IS NOT NULL);
+            END
+        """))
+    await conn.execute(text("""
+        CREATE TRIGGER IF NOT EXISTS memory_unlink_resume_v1 AFTER UPDATE OF recall_policy ON agent_memory
+        WHEN NEW.replaced_by_uid IS NOT NULL AND COALESCE(NEW.recall_policy,'') != 'manual'
+        BEGIN
+            UPDATE agent_memory SET replaced_by_uid = NULL WHERE id = NEW.id;
+        END
+    """))
     await conn.execute(text("UPDATE agent_memory SET memory_uid = lower(hex(randomblob(16))) WHERE memory_uid IS NULL"))
     await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_memory_uid ON agent_memory(memory_uid)"))
+
+    await conn.run_sync(lambda sync: MemoryRevision.__table__.create(sync, checkfirst=True))
+    # Record the old body in the writer's transaction, including raw SQL and mobile sync.
+    # History is local to the owner and live row; never resurrect a deleted memory.
+    await conn.execute(
+        text("""
+        CREATE TRIGGER IF NOT EXISTS memory_archive_content_v1
+        BEFORE UPDATE OF content ON agent_memory
+        WHEN OLD.content IS NOT NEW.content AND OLD.user_id IS NEW.user_id AND OLD.memory_uid IS NOT NULL
+        BEGIN
+            INSERT INTO memory_revisions(memory_uid, revision, user_id, content, replaced_at)
+            VALUES (OLD.memory_uid, OLD.content_revision, OLD.user_id, COALESCE(OLD.content,''), CURRENT_TIMESTAMP);
+            DELETE FROM memory_revisions WHERE memory_uid = OLD.memory_uid AND revision NOT IN (
+                SELECT revision FROM memory_revisions WHERE memory_uid = OLD.memory_uid ORDER BY revision DESC LIMIT 20
+            );
+        END
+    """)
+    )
+    for action, event_sql in (("delete", "DELETE"), ("owner", "UPDATE OF user_id")):
+        condition = "WHEN OLD.user_id IS NOT NEW.user_id" if action == "owner" else ""
+        await conn.execute(
+            text(f"""
+            CREATE TRIGGER IF NOT EXISTS memory_clear_history_{action}_v1
+            AFTER {event_sql} ON agent_memory {condition}
+            BEGIN
+                DELETE FROM memory_revisions WHERE memory_uid = OLD.memory_uid;
+            END
+        """)
+        )
 
     # SQLite triggers cover ORM updates, bulk cleanup, and legacy SQL writers alike.
     content_fields = ("key", "content", "category", "memory_type", "evidence")
@@ -1727,6 +1792,21 @@ async def shared_memory_delete(session_id: str, key: str) -> None:
         await db.commit()
 
 
+def unreviewed_memory(*, active_only: bool = True):
+    """Only active rows outside reviewed replacement chains are automatic merge targets."""
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import aliased
+
+    old = aliased(AgentMemory)
+    referenced = select(old.id).where(
+        old.user_id == AgentMemory.user_id, old.replaced_by_uid == AgentMemory.memory_uid
+    ).correlate(AgentMemory).exists()
+    filters = (AgentMemory.replaced_by_uid.is_(None), ~referenced)
+    if active_only:
+        return (*filters, func.coalesce(AgentMemory.recall_policy, "").in_(("", "always", "query_only")))
+    return filters
+
+
 async def agent_memory_upsert(
     user_id: int,
     memory_type: str,
@@ -1745,7 +1825,10 @@ async def agent_memory_upsert(
     evidence: str = "",
     evidence_kind: str = "",
     summary: str = "",
-) -> None:
+    automatic_preference: bool = False,
+    insert_only: bool = False,
+    automatic_lesson: bool = False,
+) -> bool | None:
     from sqlalchemy import delete, func, select
 
     effective_scope = scope or ("workspace" if workspace_path else "global")
@@ -1778,11 +1861,78 @@ async def agent_memory_upsert(
         )
         existing = result.scalars().first()
         mem_id: int | None = None
+        if existing and insert_only:
+            return False
+        from crabagent.core.agent import lesson_metrics
+
+        track_lesson = automatic_lesson and memory_type == "agent_lesson"
+        decision = "added"
+        if existing and memory_type == "agent_lesson" and not await db.scalar(
+            select(AgentMemory.id).where(AgentMemory.id == existing.id, *unreviewed_memory(active_only=False))
+        ):
+            if track_lesson:
+                lesson_metrics.record(user_id, "protected")
+            return False
+        if track_lesson:
+            import hashlib
+
+            from crabagent.core.agent.lesson_dedup import lesson_signature
+
+            # Include paused rows and old merged lines, independent of rank or inferred topic.
+            signature = lesson_signature(content)
+            rows = await db.execute(select(AgentMemory.key, AgentMemory.content, AgentMemory.recall_policy).where(
+                AgentMemory.user_id == user_id, AgentMemory.memory_type == memory_type,
+                func.coalesce(AgentMemory.agent_name, "") == agent_name,
+                func.coalesce(AgentMemory.workspace_path, "") == workspace_path,
+                scope_match | legacy_scope,
+            ))
+            keys = set()
+            for old_key, body, policy in rows:
+                if old_key == key and policy == "manual":
+                    lesson_metrics.record(user_id, "protected")
+                    return False
+                keys.add(old_key)
+                if lesson_signature(body) == signature or ("\n" in body and any(
+                    lesson_signature(line) == signature for line in body.splitlines()
+                )):
+                    lesson_metrics.record(user_id, "protected" if policy == "manual" else "duplicate")
+                    return False
+            # A shared slug or a high cosine score is not evidence of equivalent constraints.
+            if key in keys:
+                suffix = hashlib.sha256(signature.encode()).hexdigest()[:16]
+                key = f"{key[:183]}:{suffix}"
+                if key in keys:
+                    lesson_metrics.record(user_id, "protected")
+                    return False
+                decision = "distinct"
+                existing = None
+        if automatic_preference and memory_type == "user_preference":
+            from crabagent.core.agent.preference_schema import safe_refinement
+
+            if existing and not safe_refinement(existing.content, content):
+                return False
+            # Keep this check inside BEGIN IMMEDIATE: two reflection runs can race.
+            if existing and not await db.scalar(select(AgentMemory.id).where(
+                AgentMemory.id == existing.id, *unreviewed_memory()
+            )):
+                return False
+            if not existing:
+                from crabagent.core.agent.memory_merge import preference_signature
+
+                previous = await db.scalars(select(AgentMemory.content).where(
+                    AgentMemory.user_id == user_id, AgentMemory.memory_type == memory_type,
+                    AgentMemory.scope == effective_scope, AgentMemory.agent_name == agent_name,
+                    AgentMemory.workspace_path == workspace_path,
+                ))
+                signature = preference_signature(content)
+                if any(preference_signature(body) == signature for body in previous):
+                    return False
         if existing:
             existing.memory_type = memory_type
             existing.agent_name = agent_name
             existing.category = category
             if existing.content != content:
+                existing.summary = ""
                 await db.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id == existing.id))
             existing.content = content
             existing.importance = importance
@@ -1797,7 +1947,8 @@ async def agent_memory_upsert(
                 existing.scope = scope
             if workspace_path:
                 existing.workspace_path = workspace_path
-            if recall_policy:
+            # Only an explicit management edit may resume a paused memory.
+            if recall_policy and existing.recall_policy != "manual":
                 existing.recall_policy = recall_policy
             if evidence:
                 existing.evidence = evidence
@@ -1836,6 +1987,9 @@ async def agent_memory_upsert(
         ).scalar_one()
         await db.commit()
 
+    if track_lesson:
+        lesson_metrics.record(user_id, decision)
+
     # Compaction runs asynchronously in the background when the user hits the
     # high-water mark so multi-round semantic consolidation never stalls a turn.
     try:
@@ -1863,18 +2017,12 @@ async def agent_memory_get_by_type(
     workspace_path: str = "",
     recall_policy: str = "",
 ) -> list[dict]:
-    from sqlalchemy import and_, or_, select
+    from sqlalchemy import and_, func, or_, select
 
     stmt = select(AgentMemory).where(AgentMemory.user_id == user_id, AgentMemory.memory_type == memory_type)
-    # Infer the scope of legacy records from their workspace, if present.
-    legacy_scope = or_(AgentMemory.scope == "", AgentMemory.scope.is_(None))
+    legacy_scope = and_(func.coalesce(AgentMemory.scope, "") == "", func.coalesce(AgentMemory.agent_name, "") == "")
     if scope == "global":
-        stmt = stmt.where(
-            or_(
-                AgentMemory.scope == scope,
-                and_(legacy_scope, or_(AgentMemory.workspace_path == "", AgentMemory.workspace_path.is_(None))),
-            )
-        )
+        stmt = stmt.where(or_(AgentMemory.scope == scope, legacy_scope), func.coalesce(AgentMemory.workspace_path, "") == "")
     elif scope == "workspace":
         if not workspace_path:
             return []
@@ -1929,6 +2077,7 @@ async def agent_memory_get_by_agent(
             .where(
                 AgentMemory.user_id == user_id,
                 AgentMemory.memory_type.in_(("agent_lesson", "lesson")),
+                *unreviewed_memory(),
                 AgentMemory.agent_name == agent_name,
                 *([_memory_visible(workspace_path, agent_name)] if workspace_path is not None else []),
             )
@@ -1999,10 +2148,14 @@ def _memory_visible(workspace_path: str, agent_name: str):
     scope = func.coalesce(AgentMemory.scope, "")
     workspace = func.coalesce(AgentMemory.workspace_path, "")
     agent = func.coalesce(AgentMemory.agent_name, "")
-    global_memory = and_(scope.in_(["global", ""]), workspace == "")
-    project_memory = and_(scope.in_(["workspace", ""]), workspace == workspace_path, workspace != "")
+    # Legacy rows with an explicit role are not shared memories. Require
+    # that role, and keep any recorded workspace restriction intact.
+    legacy_role = and_(scope == "", agent != "", agent == agent_name, or_(workspace == "", workspace == workspace_path))
+    unowned = and_(scope == "", agent == "")
+    global_memory = and_(or_(scope == "global", unowned), workspace == "")
+    project_memory = and_(or_(scope == "workspace", unowned), workspace == workspace_path, workspace != "")
     agent_memory = and_(scope == "agent", workspace == workspace_path, agent == agent_name)
-    return or_(global_memory, project_memory, agent_memory)
+    return or_(global_memory, project_memory, agent_memory, legacy_role)
 
 
 async def agent_memory_search(

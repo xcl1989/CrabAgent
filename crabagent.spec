@@ -33,7 +33,7 @@ EXCLUDES = [
     # Browser automation (not needed in serve mode)
     "playwright", "selenium",
     # Scientific computing (not used)
-    "numpy", "pandas", "matplotlib", "scipy", "sklearn",
+    "pandas", "matplotlib", "scipy", "sklearn",
     "cv2", "opencv",
     # ML frameworks (not used)
     "tensorflow", "torch", "torchvision", "torchaudio", "keras",
@@ -43,7 +43,7 @@ EXCLUDES = [
     "tornado", "django", "flask",
     # Email (keep because pkg_resources needs it)
     # ML frameworks (not used — litellm calls remote APIs, no local inference)
-    "transformers", "onnxruntime", "torch",
+    "transformers", "sentence_transformers", "onnx", "torch",
     "tensorflow", "keras", "tf2onnx",
     # Database drivers not used (SQLite only)
     "psycopg2", "MySQLdb", "_mysql_connector",
@@ -258,6 +258,19 @@ HIDDEN_IMPORTS = [
 
 # ── Data files: static frontend assets ─────────────────────────
 DATAS = []
+# Export in a separate build process; never ship PyTorch or the exporter.
+import subprocess
+import importlib.util
+for dep in ("onnxruntime", "tokenizers", "numpy"):
+    if importlib.util.find_spec(dep) is None:
+        raise RuntimeError(f"Missing {dep}: install desktop build dependencies")
+HIDDEN_IMPORTS.extend(["onnxruntime", "tokenizers", "numpy", "crabagent.core.desktop_bge"])
+_bge = Path(workpath) / "memory_bge"
+_exporter = SRC / "crabagent" / "core" / "export_desktop_bge.py"
+if not _exporter.exists():
+    _exporter = SRC / "core" / "export_desktop_bge.py"
+subprocess.run([sys.executable, "-P", str(_exporter), str(_bge)], check=True)
+DATAS.extend((str(_bge / name), "memory_bge") for name in ("model.onnx", "tokenizer.json"))
 if STATIC.exists():
     for f in STATIC.rglob("*"):
         if f.is_file():

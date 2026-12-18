@@ -437,3 +437,84 @@ async def test_vector_skips_stale_model_and_backfill_rebuilds_it(sessions, tmp_p
     assert len(encoded) == 1
     hits = await database.agent_memory_vector_candidates("截图", 5)
     assert len(hits) == 1 and hits[0]["key"] == "old-model-mem"
+
+
+async def test_installer_failure_is_not_a_rebuild_request(sessions, tmp_path, monkeypatch):
+    await _seed_corpus(sessions, 90)
+    await add_source(sessions, "collaboration", "CrabAgent 协作提示和编辑认领")
+    await add_source(sessions, "lesson:ios", "CrabAgent 真机安装测试注意事项")
+    async with sessions.begin() as db:
+        db.add(
+            database.AgentMemory(
+                user_id=7, memory_type="user_preference", key="build-flow", content="重新打包流程：先安装依赖再打包 DMG"
+            )
+        )
+
+    async def offline(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(database, "agent_memory_vector_candidates", offline)
+    memory = sm.SessionMemory(7, 1, "main", str(tmp_path))
+    q = "刚才我想安装打包好的 dmg，提示这个是为啥 /Users/example/code/CrabAgent/CrabAgent-0.21.1-arm64.dmg"
+    assert not await memory.prepare(1, q, set(), "coder")
+    await add_source(sessions, "mount-guide", "安装 DMG 时挂载失败，检查磁盘镜像")
+    assert await memory.prepare(2, q, set(), "coder")
+    assert [json.loads(x)["key"] for x in (await payload(memory, {2}, "coder"))[2]] == ["mount-guide"]
+    assert await memory.prepare(3, "重新打包 DMG 安装依赖流程", set(), "coder")
+    assert "build-flow" in [json.loads(x)["key"] for x in (await payload(memory, {3}, "coder"))[3]]
+
+
+async def test_computer_use_rejects_ambiguous_vectors_but_keeps_direct_match(sessions, tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    await _seed_corpus(sessions)
+    await add_source(sessions, "share", "CrabAgent 通过其他 app 打开分享对话")
+    await add_source(sessions, "assistant", "CrabAgent 其他信息单独查看")
+    async with sessions() as db:
+        ids = list(await db.scalars(select(sm.Source.memory_uid).where(sm.Source.key.in_(["share", "assistant"]))))
+
+    async def ambiguous(*args, **kwargs):
+        return [{"memory_uid": uid, "similarity": sim} for uid, sim in zip(ids, (0.705, 0.687))]
+
+    monkeypatch.setattr(database, "agent_memory_vector_candidates", ambiguous)
+    memory = sm.SessionMemory(7, 1, "main", str(tmp_path))
+    query = "关于computeruse，语音控制其他app时会有单独的小框，但通过CrabAgent对话操作时没有，所有信息都在对话里查看"
+    assert not await memory.prepare(1, query, set(), "coder")
+    await add_source(sessions, "overlay", "ComputerUse 语音控制和对话操作共用提示小框")
+    assert await memory.prepare(2, query, set(), "coder")
+    assert [json.loads(x)["key"] for x in (await payload(memory, {2}, "coder"))[2]] == ["overlay"]
+
+
+async def test_progress_handoff_needs_a_subject(sessions, tmp_path, monkeypatch):
+    await _seed_corpus(sessions)
+    await add_source(sessions, "project:minimax-h3", "MiniMax H3 权重下载进度")
+    await add_source(sessions, "release", "明天发布 PyPI")
+    calls = []
+
+    async def offline(query, *args, **kwargs):
+        calls.append(query)
+        return []
+
+    monkeypatch.setattr(database, "agent_memory_vector_candidates", offline)
+    memory = sm.SessionMemory(7, 1, "main", str(tmp_path))
+    assert not await memory.prepare(1, "进度写一下文档，明天继续", set(), "coder")
+    assert not calls
+    assert await memory.prepare(2, "查看 MiniMax H3 权重下载进度", set(), "coder")
+    assert [json.loads(x)["key"] for x in (await payload(memory, {2}, "coder"))[2]] == ["project:minimax-h3"]
+
+
+async def test_dated_filename_does_not_match_release_year(sessions, tmp_path, monkeypatch):
+    await _seed_corpus(sessions)
+    await add_source(sessions, "release-notes", "2026-12-01: memory 模块改版")
+    await add_source(sessions, "twine", "2026-11-30: twine upload --disable-progress-bar")
+
+    async def offline(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(database, "agent_memory_vector_candidates", offline)
+    memory = sm.SessionMemory(7, 1, "main", str(tmp_path))
+    query = "/Users/example/code/CrabAgent/docs/memory-progress-2026-12-17.md\n看一下这个"
+    assert not await memory.prepare(1, query, set(), "coder")
+    await add_source(sessions, "handover", "memory-progress 记录召回优化")
+    assert await memory.prepare(2, query, set(), "coder")
+    assert [json.loads(x)["key"] for x in (await payload(memory, {2}, "coder"))[2]] == ["handover"]
