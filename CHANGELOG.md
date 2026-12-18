@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.21.3] — Memory review, offline retrieval and calendar queries (2026-12-18)
+
+- **Memory management:** Search and paginate records, pause or resume recall, follow chat references, preview a first turn, restore revisions and confirm replacements. Health separates vector coverage, similarity candidates, reporting thresholds and write outcomes. Thresholds are not deletion recommendations.
+- **Retrieval and writes:** Main and delegated tasks use relevance filtering. Reduce false matches from paths, dates and generic handoffs; age temporary state; check preference evidence and conflicts. SQLite transactions deduplicate lessons without overwriting distinct conditions. Reject reflection drafts and protect paused and linked records during compaction and batch merging.
+- **Desktop builds:** CLI and Windows/macOS build scripts prepare an offline BGE ONNX encoder. Desktop builds require model assets and build dependencies; the Python wheel does not bundle weights.
+- **Chat and models:** Improve scroll anchoring during streaming, nested scrolling and layout changes. Recognize more DeepSeek Flash vision variants and configure a one-million-token context for `deepseek-v4.1-flash-fast`.
+- **iOS source:** Fix background task callback isolation and add date-range calendar queries. Privacy change: detailed mode can send titles, locations, calendar names and note excerpts to the model. Choose busy-only mode for times alone. Updating the Python package does not update the iOS app.
+
+---
+
 ## [0.21.2] — Desktop pet polish, chat HUD feedback & stale request cleanup (2026-12-17)
 
 ### Added
