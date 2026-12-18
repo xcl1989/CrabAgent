@@ -75,6 +75,7 @@ struct CrabAgentApp: App {
         #endif
         appModel.reminderWriter = schedule
         appModel.calendarWriter = schedule
+        appModel.calendarReader = schedule
         appModel.freeSlotProvider = schedule
         appModel.reminderReader = schedule
         let systemContacts = SystemContacts()

@@ -404,7 +404,7 @@ struct ScheduleSettingsView: View {
             } header: {
                 Text("日历")
             } footer: {
-                Text("日程详情仅在本机显示。开启日历后，助手可查询空闲时间段（仅看起止时间，不读取标题）并在你确认后新建日程。")
+                Text("「仅忙碌时段」下助手只能查询起止时间，不读取标题；「显示详情」下，助手查询日程时可向模型发送标题、时间、地点、日历名称及最多 80 字的备注摘要。新建日程仍需你确认。")
             }
 
             Section {
@@ -495,7 +495,7 @@ struct ScheduleSettingsView: View {
             } header: {
                 Text("主动提醒")
             } footer: {
-                Text("日程通知需将日历显示设为「本机显示详情」；跟进和待确认记忆仅在「今天」显示。")
+                Text("日程通知需将日历显示设为「显示详情」；跟进和待确认记忆仅在「今天」显示。")
             }
             .onChange(of: center.authorization) { _, status in
                 if status != .denied { deniedHint = false }
@@ -506,7 +506,7 @@ struct ScheduleSettingsView: View {
 
     private func detail(_ kind: Suggestion.Kind) -> String {
         switch kind {
-        case .event: schedule.mode == .detailed ? "开始前发送系统通知" : "需开启「本机显示详情」"
+        case .event: schedule.mode == .detailed ? "开始前发送系统通知" : "需开启「显示详情」"
         case .followUp: "超过一天未处理的跟进事项"
         case .memoryInbox: "待确认记忆达到 3 条时提示"
         }

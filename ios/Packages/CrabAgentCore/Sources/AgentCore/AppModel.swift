@@ -59,6 +59,7 @@ public final class AppModel {
     }
     public var reminderWriter: (any ReminderWriting)?
     public var calendarWriter: (any CalendarWriting)?
+    public var calendarReader: (any CalendarReading)?
     public var freeSlotProvider: (any ScheduleFreeSlotProviding)?
     public var reminderReader: (any ReminderReading)?
     public var contactSearcher: (any ContactSearching)?

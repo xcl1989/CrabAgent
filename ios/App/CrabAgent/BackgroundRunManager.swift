@@ -119,7 +119,11 @@ final class BackgroundRunManager {
             active[tokenID] = token
         }
 
-        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { [weak self] bgTask in
+        // Swift checks inherited MainActor isolation on callback entry,
+        // before any Task inside the closure can hop to the main actor.
+        let registered = BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: identifier, using: .main
+        ) { [weak self] bgTask in
             guard let continued = bgTask as? BGContinuedProcessingTask else {
                 bgTask.setTaskCompleted(success: false)
                 return
@@ -158,7 +162,7 @@ final class BackgroundRunManager {
         continuedTask.progress.totalUnitCount = 100
         continuedTask.progress.completedUnitCount = 10
 
-        continuedTask.expirationHandler = { [weak self] in
+        continuedTask.expirationHandler = { @Sendable [weak self] in
             _Concurrency.Task { @MainActor [weak self] in
                 guard let self, let expired = self.active[tokenID] else { return }
                 expired.onExpire?()

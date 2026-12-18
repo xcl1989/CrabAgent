@@ -123,6 +123,119 @@ struct SystemCapabilitiesAndExtractorsTests {
         #expect(freeReceipt.output.contains("09:00–19:00"))
     }
 
+    @Test("list_calendar_events formats detailed events, all-day/multi-day spans, privacy mode, and range validation")
+    @MainActor
+    func listCalendarEventsTool() async {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        func d(_ y: Int, _ m: Int, _ day: Int, _ h: Int = 0, _ min: Int = 0, _ sec: Int = 0) -> Date {
+            cal.date(from: DateComponents(year: y, month: m, day: day, hour: h, minute: min, second: sec))!
+        }
+
+        final class MockReader: CalendarReading {
+            var events: [CalendarEventItem] = []
+            var error: Error?
+            var lastRange: (Date, Date)?
+
+            func fetchEvents(from start: Date, to end: Date) throws -> [CalendarEventItem] {
+                lastRange = (start, end)
+                if let error { throw error }
+                return events
+            }
+        }
+
+        let mock = MockReader()
+        let anchorNow = d(2026, 12, 18, 12, 30)
+        var registry = ToolRegistry()
+        registry.register(ToolRegistry.listCalendarEventsTool(reader: mock, calendar: cal, now: { anchorNow }))
+
+        #expect(registry.requiresApproval(name: "list_calendar_events") == false)
+
+        // 1. Empty calendar returns clear message and defaults to 7 days from today.
+        let empty = await registry.execute(name: "list_calendar_events", argumentsJSON: "{}")
+        #expect(empty.ok)
+        #expect(empty.output.contains("2026-12-18 至 2026-12-24"))
+        #expect(empty.output.contains("没有日程"))
+        #expect(mock.lastRange?.0 == d(2026, 12, 18, 0, 0))
+        #expect(mock.lastRange?.1 == d(2026, 12, 25, 0, 0))
+
+        // 2. Detailed mode with all-day, multi-day, and timed events.
+        mock.events = [
+            CalendarEventItem(
+                id: "timed-1",
+                title: "产品周会",
+                start: d(2026, 12, 18, 14, 0),
+                end: d(2026, 12, 18, 15, 30),
+                isAllDay: false,
+                location: "3楼会议室",
+                calendarName: "工作",
+                notes: "同步 Q1 路线图\n确认发版窗口"
+            ),
+            CalendarEventItem(
+                id: "allday-1",
+                title: "版本冻结日",
+                start: d(2026, 12, 18, 0, 0),
+                end: d(2026, 12, 18, 23, 59, 59),
+                isAllDay: true,
+                calendarName: "工作"
+            ),
+            CalendarEventItem(
+                id: "multiday-1",
+                title: "技术峰会",
+                start: d(2026, 12, 19, 0, 0),
+                end: d(2026, 12, 20, 23, 59, 59),
+                isAllDay: true
+            ),
+        ]
+        let detailed = await registry.execute(
+            name: "list_calendar_events",
+            argumentsJSON: #"{"start_date":"2026-12-18","end_date":"2026-12-20"}"#
+        )
+        #expect(detailed.ok)
+        #expect(detailed.output.contains("2026-12-18 至 2026-12-20，共 3 条"))
+        #expect(detailed.output.contains("全天 | 版本冻结日 [工作]"))
+        #expect(detailed.output.contains("14:00–15:30 | 产品周会 @ 3楼会议室 [工作] | 备注：同步 Q1 路线图 确认发版窗口"))
+        #expect(detailed.output.contains("全天（12-19 至 12-20） | 技术峰会"))
+        // All-day event should appear before timed event on the same day.
+        if let allDayRange = detailed.output.range(of: "版本冻结日"),
+           let timedRange = detailed.output.range(of: "产品周会") {
+            #expect(allDayRange.lowerBound < timedRange.lowerBound)
+        }
+
+        // 3. Basic (busy-only) privacy mode omits titles and includes settings hint.
+        mock.events = [
+            CalendarEventItem(
+                id: "busy-1",
+                title: nil,
+                start: d(2026, 12, 18, 10, 0),
+                end: d(2026, 12, 18, 11, 0),
+                isAllDay: false,
+                isBusyOnly: true
+            )
+        ]
+        let basic = await registry.execute(name: "list_calendar_events", argumentsJSON: #"{"days":1}"#)
+        #expect(basic.ok)
+        #expect(basic.output.contains("10:00–11:00 | 忙碌时段"))
+        #expect(basic.output.contains("仅忙碌时段"))
+
+        // 4. Reversed date range returns clear error.
+        let reversed = await registry.execute(
+            name: "list_calendar_events",
+            argumentsJSON: #"{"start_date":"2026-12-20","end_date":"2026-12-18"}"#
+        )
+        #expect(!reversed.ok)
+        #expect(reversed.error?.contains("不能早于") == true)
+
+        // 5. Reader error (e.g. calendar disconnected) propagates cleanly.
+        struct DummyError: LocalizedError {
+            var errorDescription: String? { "还未连接系统日历。" }
+        }
+        mock.error = DummyError()
+        let failed = await registry.execute(name: "list_calendar_events", argumentsJSON: "{}")
+        #expect(!failed.ok)
+        #expect(failed.error == "还未连接系统日历。")
+    }
+
     // MARK: - Contacts & Location Tools
 
     @Test("Contacts and Location tools validate arguments and format bounded results")

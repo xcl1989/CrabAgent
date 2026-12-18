@@ -150,4 +150,53 @@ struct SystemScheduleTests {
         let later = TodayView.formatDaySectionTitle(date(2026, 12, 11, 0, 0), relativeTo: anchor, calendar: utcCalendar)
         #expect(!later.hasPrefix("今天") && !later.hasPrefix("明天") && !later.hasPrefix("后天"))
     }
+
+    @Test("projectEvents respects off, basic (redacted), and detailed privacy modes")
+    func projectEventsPrivacyModes() {
+        let events: [SystemSchedule.RawEvent] = [
+            .init(
+                id: "free-1",
+                start: date(2026, 12, 18, 9, 0),
+                end: date(2026, 12, 18, 10, 0),
+                isAllDay: false,
+                title: "可选分享",
+                location: "线上",
+                attendees: [],
+                notes: "可选参加",
+                isFree: true,
+                calendarName: "工作"
+            ),
+            .init(
+                id: "busy-1",
+                start: date(2026, 12, 18, 14, 0),
+                end: date(2026, 12, 18, 15, 0),
+                isAllDay: false,
+                title: "季度评审",
+                location: "A栋 301",
+                attendees: ["王五"],
+                notes: "带财务数据",
+                isFree: false,
+                calendarName: "工作"
+            ),
+        ]
+
+        #expect(SystemSchedule.projectEvents(rawEvents: events, mode: .off).isEmpty)
+
+        let basic = SystemSchedule.projectEvents(rawEvents: events, mode: .basic)
+        #expect(basic.count == 1)
+        #expect(basic[0].id == "busy-1")
+        #expect(basic[0].isBusyOnly == true)
+        #expect(basic[0].title == nil)
+        #expect(basic[0].location == nil)
+        #expect(basic[0].notes == nil)
+        #expect(basic[0].calendarName == nil)
+
+        let detailed = SystemSchedule.projectEvents(rawEvents: events, mode: .detailed)
+        #expect(detailed.count == 2)
+        #expect(detailed[1].isBusyOnly == false)
+        #expect(detailed[1].title == "季度评审")
+        #expect(detailed[1].location == "A栋 301")
+        #expect(detailed[1].calendarName == "工作")
+        #expect(detailed[1].notes == "带财务数据")
+    }
 }

@@ -374,6 +374,20 @@ public actor RunCoordinator {
                 isAllDay: (dict["is_all_day"] as? Bool) ?? false
             )?.summary ?? "日程时间无效，请检查起止时间。"
         }
+        if call.name == "list_calendar_events" {
+            let start = (dict["start_date"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let end = (dict["end_date"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let days = dict["days"] as? Int
+            if let start, let end { return "\(start) 至 \(end)" }
+            if let start { return "\(start) 起 \(days ?? 7) 天" }
+            if let days { return "未来 \(days) 天日程" }
+            return "近期日程"
+        }
+        if call.name == "find_free_slots" {
+            let date = (dict["date"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "今天"
+            let days = dict["days"] as? Int ?? 1
+            return days == 1 ? "\(date) 空闲时段" : "\(date) 起 \(days) 天空闲时段"
+        }
         if call.name == "complete_system_reminder" {
             let title = (dict["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? (dict["reminder_id"] as? String) ?? ""

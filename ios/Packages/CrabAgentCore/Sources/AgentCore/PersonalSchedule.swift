@@ -181,6 +181,40 @@ public struct CalendarEventDraft: Equatable, Sendable {
     }
 }
 
+public struct CalendarEventItem: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String?
+    public let start: Date
+    public let end: Date
+    public let isAllDay: Bool
+    public let location: String?
+    public let calendarName: String?
+    public let notes: String?
+    public let isBusyOnly: Bool
+
+    public init(
+        id: String,
+        title: String? = nil,
+        start: Date,
+        end: Date,
+        isAllDay: Bool = false,
+        location: String? = nil,
+        calendarName: String? = nil,
+        notes: String? = nil,
+        isBusyOnly: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.start = start
+        self.end = end
+        self.isAllDay = isAllDay
+        self.location = location
+        self.calendarName = calendarName
+        self.notes = notes
+        self.isBusyOnly = isBusyOnly
+    }
+}
+
 public struct SystemReminderItem: Equatable, Sendable, Identifiable {
     public let id: String
     public let title: String
@@ -214,6 +248,15 @@ public protocol CalendarWriting: Sendable {
 @MainActor
 public protocol ScheduleFreeSlotProviding: Sendable {
     func busyBlocks(from start: Date, to end: Date) throws -> [BusyBlock]
+}
+
+/// Reader for iOS Calendar events. Respects the user's calendar privacy mode
+/// (off → throws not connected; basic → busy-only items without titles;
+/// detailed → full event details). Never triggers system permission prompts
+/// from the model path.
+@MainActor
+public protocol CalendarReading: Sendable {
+    func fetchEvents(from start: Date, to end: Date) throws -> [CalendarEventItem]
 }
 
 /// Opt-in reader/completer for iOS Reminders. Never prompts from the model path.
@@ -285,6 +328,181 @@ extension ToolRegistry {
             do {
                 try await writer.saveAuthorizedEvent(draft)
                 return ToolReceipt(ok: true, output: "已添加到 iPhone 日历。\n\(draft.summary)")
+            } catch {
+                return ToolReceipt(ok: false, output: "", error: error.localizedDescription)
+            }
+        }
+    }
+
+    /// Lists calendar events in a date range, respecting the user's calendar
+    /// privacy mode (detailed vs busy-only).
+    public static func listCalendarEventsTool(
+        reader: any CalendarReading,
+        calendar: Calendar = .autoupdatingCurrent,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) -> Definition {
+        Definition(
+            name: "list_calendar_events",
+            description: "查询 iPhone 系统日历在指定日期或未来一段时间（默认从今天起 7 天，最多 31 天）内的日程安排（含全天日程）。用户问今天、明天、本周或近期有什么日程/会议时优先调用。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "start_date": .object(["type": .string("string"), "description": .string("起始日期 YYYY-MM-DD（本机时区），默认今天")]),
+                    "end_date": .object(["type": .string("string"), "description": .string("结束日期 YYYY-MM-DD（含当天，可选；传了则覆盖 days，跨度最多 31 天）")]),
+                    "days": .object(["type": .string("integer"), "description": .string("查询天数 1–31，默认 7（未传 end_date 时生效）")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("最多返回日程条数 1–100，默认 50")]),
+                ]),
+                "additionalProperties": .bool(false),
+            ]),
+            requiresApproval: false
+        ) { arguments in
+            let currentDate = now()
+            let anchorDay: Date
+            if let rawStart = arguments["start_date"]?.anyValue as? String, !rawStart.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let parsed = ScheduleISO8601.parseDay(rawStart, calendar: calendar) else {
+                    return ToolReceipt(ok: false, output: "", error: "start_date 必须为 YYYY-MM-DD 格式。")
+                }
+                anchorDay = parsed
+            } else {
+                anchorDay = calendar.startOfDay(for: currentDate)
+            }
+
+            let days: Int
+            if let rawEnd = arguments["end_date"]?.anyValue as? String, !rawEnd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let parsedEnd = ScheduleISO8601.parseDay(rawEnd, calendar: calendar) else {
+                    return ToolReceipt(ok: false, output: "", error: "end_date 必须为 YYYY-MM-DD 格式。")
+                }
+                let span = (calendar.dateComponents([.day], from: anchorDay, to: parsedEnd).day ?? -1) + 1
+                guard span >= 1 else {
+                    return ToolReceipt(ok: false, output: "", error: "end_date 不能早于 start_date。")
+                }
+                days = min(31, span)
+            } else {
+                days = min(31, max(1, (arguments["days"]?.anyValue as? Int) ?? 7))
+            }
+
+            let limit = min(100, max(1, (arguments["limit"]?.anyValue as? Int) ?? 50))
+            guard let rangeEnd = calendar.date(byAdding: .day, value: days, to: anchorDay),
+                  let lastDay = calendar.date(byAdding: .day, value: days - 1, to: anchorDay) else {
+                return ToolReceipt(ok: false, output: "", error: "日期范围计算失败。")
+            }
+
+            do {
+                let fetched = try await reader.fetchEvents(from: anchorDay, to: rangeEnd)
+                let isoDayFormatter = DateFormatter()
+                isoDayFormatter.calendar = calendar
+                isoDayFormatter.timeZone = calendar.timeZone
+                isoDayFormatter.locale = Locale(identifier: "en_US_POSIX")
+                isoDayFormatter.dateFormat = "yyyy-MM-dd"
+
+                let startLabel = isoDayFormatter.string(from: anchorDay)
+                let endLabel = isoDayFormatter.string(from: lastDay)
+
+                if fetched.isEmpty {
+                    let spanText = days == 1 ? startLabel : "\(startLabel) 至 \(endLabel)（共 \(days) 天）"
+                    return ToolReceipt(ok: true, output: "\(spanText) 系统日历中没有日程。")
+                }
+
+                let hasBusyOnly = fetched.contains(where: \.isBusyOnly)
+                let ordered = fetched.sorted { lhs, rhs in
+                    let lBucket = max(calendar.startOfDay(for: lhs.start), anchorDay)
+                    let rBucket = max(calendar.startOfDay(for: rhs.start), anchorDay)
+                    if lBucket != rBucket { return lBucket < rBucket }
+                    if lhs.isAllDay != rhs.isAllDay { return lhs.isAllDay }
+                    if lhs.start != rhs.start { return lhs.start < rhs.start }
+                    return (lhs.title ?? "") < (rhs.title ?? "")
+                }
+
+                let displayed = Array(ordered.prefix(limit))
+
+                let headerFormatter = DateFormatter()
+                headerFormatter.calendar = calendar
+                headerFormatter.timeZone = calendar.timeZone
+                headerFormatter.locale = Locale(identifier: "zh_CN")
+                headerFormatter.dateFormat = "yyyy-MM-dd (EEE)"
+
+                let timeFormatter = DateFormatter()
+                timeFormatter.calendar = calendar
+                timeFormatter.timeZone = calendar.timeZone
+                timeFormatter.locale = Locale(identifier: "zh_CN")
+                timeFormatter.dateFormat = "HH:mm"
+
+                let shortDateFormatter = DateFormatter()
+                shortDateFormatter.calendar = calendar
+                shortDateFormatter.timeZone = calendar.timeZone
+                shortDateFormatter.locale = Locale(identifier: "zh_CN")
+                shortDateFormatter.dateFormat = "MM-dd"
+
+                let shortDateTimeFormatter = DateFormatter()
+                shortDateTimeFormatter.calendar = calendar
+                shortDateTimeFormatter.timeZone = calendar.timeZone
+                shortDateTimeFormatter.locale = Locale(identifier: "zh_CN")
+                shortDateTimeFormatter.dateFormat = "MM-dd HH:mm"
+
+                var lines: [String] = []
+                let spanText = days == 1 ? startLabel : "\(startLabel) 至 \(endLabel)"
+                lines.append("系统日历（\(spanText)，共 \(fetched.count) 条）：")
+
+                var currentBucketDay: Date?
+                for event in displayed {
+                    let bucketDay = max(calendar.startOfDay(for: event.start), anchorDay)
+                    if currentBucketDay != bucketDay {
+                        currentBucketDay = bucketDay
+                        lines.append("\n\(headerFormatter.string(from: bucketDay))")
+                    }
+
+                    let timeLabel: String
+                    if event.isAllDay {
+                        let startDay = calendar.startOfDay(for: event.start)
+                        // EventKit all-day events end at 23:59:59 of the last day;
+                        // some synthetic/test sources use midnight of the next day.
+                        let adjustedEnd = event.end > event.start
+                            ? event.end.addingTimeInterval(-1)
+                            : event.start
+                        let endDay = calendar.startOfDay(for: adjustedEnd)
+                        if calendar.isDate(startDay, inSameDayAs: endDay) {
+                            timeLabel = "全天"
+                        } else {
+                            timeLabel = "全天（\(shortDateFormatter.string(from: startDay)) 至 \(shortDateFormatter.string(from: endDay))）"
+                        }
+                    } else if calendar.isDate(event.start, inSameDayAs: event.end) {
+                        timeLabel = "\(timeFormatter.string(from: event.start))–\(timeFormatter.string(from: event.end))"
+                    } else {
+                        timeLabel = "\(shortDateTimeFormatter.string(from: event.start))–\(shortDateTimeFormatter.string(from: event.end))"
+                    }
+
+                    if event.isBusyOnly {
+                        lines.append("- \(timeLabel) | 忙碌时段")
+                    } else {
+                        let title = event.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        var row = "- \(timeLabel) | \((title?.isEmpty == false) ? title! : "未命名日程")"
+                        if let loc = event.location?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
+                            row += " @ \(loc)"
+                        }
+                        if let cal = event.calendarName?.trimmingCharacters(in: .whitespacesAndNewlines), !cal.isEmpty {
+                            row += " [\(cal)]"
+                        }
+                        if let rawNotes = event.notes {
+                            let singleLine = rawNotes
+                                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !singleLine.isEmpty {
+                                let preview = singleLine.count > 80 ? String(singleLine.prefix(80)) + "…" : singleLine
+                                row += " | 备注：\(preview)"
+                            }
+                        }
+                        lines.append(row)
+                    }
+                }
+
+                if fetched.count > displayed.count {
+                    lines.append("\n（共 \(fetched.count) 条，已显示前 \(displayed.count) 条；可缩小日期范围查看更多）")
+                }
+                if hasBusyOnly {
+                    lines.append("\n注：当前日历设为「仅忙碌时段」，已隐藏日程标题与地点；如需查看具体内容，可在「设置 → 日程与提醒」改为「显示详情」。")
+                }
+
+                return ToolReceipt(ok: true, output: lines.joined(separator: "\n"))
             } catch {
                 return ToolReceipt(ok: false, output: "", error: error.localizedDescription)
             }

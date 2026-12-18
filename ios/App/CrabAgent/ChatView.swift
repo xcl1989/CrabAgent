@@ -972,6 +972,7 @@ private struct TranscriptRow: View {
         case "run_skill_script": return "运行技能脚本"
         case "create_reminder": return "添加提醒"
         case "create_calendar_event": return "新建日程"
+        case "list_calendar_events": return "查看日程"
         case "find_free_slots": return "查询空闲时段"
         case "list_system_reminders": return "查看系统提醒"
         case "complete_system_reminder": return "完成系统提醒"

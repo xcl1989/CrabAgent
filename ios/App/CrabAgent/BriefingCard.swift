@@ -84,7 +84,7 @@ struct BriefingCard: View {
                 HStack(spacing: 10) { ProgressView(); Text("正在结合你的跟进和记忆…").font(.subheadline).foregroundStyle(.secondary) }
             case .noProvider:
                 if isBasicCalendarOnly {
-                    Text("当前日历为「仅忙碌时段」模式，开启「本机显示详情」后助手才能结合日程标题给出准备建议。")
+                    Text("当前日历为「仅忙碌时段」模式，开启「显示详情」后助手才能结合日程标题给出准备建议。")
                         .font(.subheadline).foregroundStyle(.secondary)
                 } else {
                     Text("连接模型后，助手会基于这件事和它记住的事给出建议。")

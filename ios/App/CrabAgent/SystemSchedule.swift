@@ -5,7 +5,7 @@ import SwiftUI
 
 @MainActor
 @Observable
-final class SystemSchedule: ReminderWriting, CalendarWriting, ScheduleFreeSlotProviding, ReminderReading {
+final class SystemSchedule: ReminderWriting, CalendarWriting, CalendarReading, ScheduleFreeSlotProviding, ReminderReading {
     enum Mode: String, CaseIterable, Identifiable {
         case off, basic, detailed
         var id: Self { self }
@@ -13,7 +13,7 @@ final class SystemSchedule: ReminderWriting, CalendarWriting, ScheduleFreeSlotPr
             switch self {
             case .off: "关闭"
             case .basic: "仅忙碌时段"
-            case .detailed: "本机显示详情"
+            case .detailed: "显示详情"
             }
         }
     }
@@ -88,6 +88,31 @@ final class SystemSchedule: ReminderWriting, CalendarWriting, ScheduleFreeSlotPr
         let attendees: [String]
         let notes: String?
         let isFree: Bool
+        let calendarName: String?
+
+        init(
+            id: String,
+            start: Date,
+            end: Date,
+            isAllDay: Bool,
+            title: String,
+            location: String?,
+            attendees: [String],
+            notes: String?,
+            isFree: Bool,
+            calendarName: String? = nil
+        ) {
+            self.id = id
+            self.start = start
+            self.end = end
+            self.isAllDay = isAllDay
+            self.title = title
+            self.location = location
+            self.attendees = attendees
+            self.notes = notes
+            self.isFree = isFree
+            self.calendarName = calendarName
+        }
     }
 
     enum Failure: LocalizedError {
@@ -394,6 +419,69 @@ final class SystemSchedule: ReminderWriting, CalendarWriting, ScheduleFreeSlotPr
             .filter { $0.status != .canceled && $0.availability != .free && !$0.isAllDay }
             .compactMap { BusyBlock(start: $0.startDate, end: $0.endDate) }
         return BusyBlock.merged(blocks, within: DateInterval(start: start, end: end))
+    }
+
+    func fetchEvents(from start: Date, to end: Date) throws -> [CalendarEventItem] {
+        guard mode != .off else { throw Failure.calendarNotConnected }
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if status == .notDetermined { throw Failure.calendarNotConnected }
+        guard status == .fullAccess else { throw Failure.calendarPermission }
+        guard end > start else { return [] }
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        let rawEvents = store.events(matching: predicate)
+            .filter { $0.status != .canceled && $0.startDate < end && ($0.endDate > start || ($0.endDate == $0.startDate && $0.startDate >= start)) }
+            .map { event in
+                RawEvent(
+                    id: "\(event.calendarItemIdentifier):\(event.startDate.timeIntervalSinceReferenceDate)",
+                    start: event.startDate,
+                    end: event.endDate,
+                    isAllDay: event.isAllDay,
+                    title: event.title ?? "未命名日程",
+                    location: event.location,
+                    attendees: event.attendees?.compactMap(\.name) ?? [],
+                    notes: event.notes,
+                    isFree: event.availability == .free,
+                    calendarName: event.calendar?.title
+                )
+            }
+        return Self.projectEvents(rawEvents: rawEvents, mode: mode)
+    }
+
+    nonisolated static func projectEvents(rawEvents: [RawEvent], mode: Mode) -> [CalendarEventItem] {
+        switch mode {
+        case .off:
+            return []
+        case .basic:
+            return rawEvents
+                .filter { !$0.isFree }
+                .map { event in
+                    CalendarEventItem(
+                        id: event.id,
+                        title: nil,
+                        start: event.start,
+                        end: event.end,
+                        isAllDay: event.isAllDay,
+                        location: nil,
+                        calendarName: nil,
+                        notes: nil,
+                        isBusyOnly: true
+                    )
+                }
+        case .detailed:
+            return rawEvents.map { event in
+                CalendarEventItem(
+                    id: event.id,
+                    title: event.title,
+                    start: event.start,
+                    end: event.end,
+                    isAllDay: event.isAllDay,
+                    location: event.location,
+                    calendarName: event.calendarName,
+                    notes: event.notes,
+                    isBusyOnly: false
+                )
+            }
+        }
     }
 
     // MARK: - Opt-in System Reminder Reading & Completion

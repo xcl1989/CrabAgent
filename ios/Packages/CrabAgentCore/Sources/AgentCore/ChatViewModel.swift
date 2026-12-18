@@ -122,6 +122,7 @@ public final class ChatViewModel {
             documentNames: model.documents.map(\.displayName),
             canCreateReminder: model.reminderWriter != nil,
             canCreateCalendarEvent: model.calendarWriter != nil,
+            canReadCalendar: model.calendarReader != nil,
             canFindFreeSlots: model.freeSlotProvider != nil,
             canReadSystemReminders: canReadReminders,
             canSearchContacts: canSearchContacts,
@@ -227,6 +228,9 @@ public final class ChatViewModel {
         }
         if let calWriter = model.calendarWriter {
             tools.register(ToolRegistry.createCalendarEventTool(writer: calWriter))
+        }
+        if let calReader = model.calendarReader {
+            tools.register(ToolRegistry.listCalendarEventsTool(reader: calReader))
         }
         if let slotProvider = model.freeSlotProvider {
             tools.register(ToolRegistry.findFreeSlotsTool(provider: slotProvider))
@@ -639,6 +643,7 @@ public final class ChatViewModel {
         documentNames: [String],
         canCreateReminder: Bool,
         canCreateCalendarEvent: Bool = false,
+        canReadCalendar: Bool = false,
         canFindFreeSlots: Bool = false,
         canReadSystemReminders: Bool = false,
         canSearchContacts: Bool = false,
@@ -673,7 +678,7 @@ public final class ChatViewModel {
             )
         }
         lines.append("当用户希望把一套工作流、写作模板或处理规则沉淀为可复用技能时，调用 create_skill 保存（需用户确认）。")
-        if canCreateReminder || canCreateCalendarEvent || canFindFreeSlots {
+        if canCreateReminder || canCreateCalendarEvent || canReadCalendar || canFindFreeSlots {
             let now = Date.now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .colon).timeSeparator(.colon).dateSeparator(.dash))
             var parts = ["当前时间：\(now)；用户本机时区：\(TimeZone.current.identifier)。"]
             if canCreateReminder {
@@ -682,9 +687,12 @@ public final class ChatViewModel {
             if canCreateCalendarEvent {
                 parts.append("创建会议或日程用 create_calendar_event（需确认）。")
             }
+            if canReadCalendar {
+                parts.append("用户询问今天、明天、本周或近期日程/会议安排时，调用 list_calendar_events 读取 iPhone 系统日历。")
+            }
             if canFindFreeSlots {
-                parts.append("需要找空档或检查冲突时用 find_free_slots（只看空闲时间段，不能读取日程标题或详情）。")
-            } else {
+                parts.append("需要找空闲时间段或检查时间冲突时，可调用 find_free_slots。")
+            } else if !canReadCalendar {
                 parts.append("不能读取用户的日历。")
             }
             if canReadSystemReminders {
