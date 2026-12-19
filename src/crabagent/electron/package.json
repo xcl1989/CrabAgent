@@ -1,6 +1,6 @@
 {
   "name": "crabagent-desktop",
-  "version": "0.21.3",
+  "version": "0.21.4",
   "description": "CrabAgent Desktop - AI Agent Platform",
   "main": "main.js",
   "author": "Xie Congling",
@@ -30,6 +30,10 @@
     "files": [
       "main.js",
       "voice-bridge.js",
+      "voice-asr.js",
+      "voice-install.js",
+      "voice-models.json",
+      "voice_asr.py",
       "voice-hud*",
       "backend-lifecycle.js",
       "computer-url-policy.js",
@@ -105,6 +109,7 @@
       "language": "2052"
     },
     "asarUnpack": [
+      "voice_asr.py",
       "helper/**"
     ]
   }

@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     computerFeedback: frame => ipcRenderer.send('computer-feedback', frame),
     voiceFeedback: frame => ipcRenderer.send('voice-feedback', frame),
     toggleVoice: (enabled, startup) => ipcRenderer.invoke('voice-toggle', enabled, startup),
+    voiceModels: (action, key) => ipcRenderer.invoke('voice-models', action, key),
     voiceStartup: enabled => ipcRenderer.invoke('voice-startup', enabled),
     voiceOffline: () => ipcRenderer.send('voice-offline'),
     onVoiceState: (callback) => {

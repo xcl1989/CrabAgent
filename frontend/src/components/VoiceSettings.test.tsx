@@ -5,11 +5,25 @@ import {it,expect,vi} from 'vitest';
 import VoiceSettings from './VoiceSettings';
 import {voicePreferences, preferenceKey} from '../lib/voiceQuestion';
 vi.mock('../api/sessions',()=>({listWorkspaces:async()=>[]}));
-vi.mock('../api/agents',()=>({listAgentProfiles:async()=>[
-  {name:'coder',enabled:true,runtime:'llm'}, {name:'external',enabled:true,runtime:'acp'}, {name:'disabled',enabled:false},
-]}));
+const mockGetAcpModelCatalogue = vi.fn(async(_agent?: string)=>({
+  available: true,
+  models: [{id: 'gemini-helium', name: 'Gemini Helium'}],
+  thinking_levels: ['low', 'medium', 'high'],
+  default_model: 'gemini-helium',
+  default_thinking_level: 'medium',
+  usage: null,
+}));
+vi.mock('../api/agents',()=>({
+  listAgentProfiles:async()=>[
+    {name:'coder',enabled:true,runtime:'llm'},
+    {name:'external',enabled:true,runtime:'acp'},
+    {name:'antigravity',display_name:'Antigravity',enabled:true,runtime:'acp',availability:'ready'},
+    {name:'disabled',enabled:false},
+  ],
+  getAcpModelCatalogue: (agent?: string) => mockGetAcpModelCatalogue(agent),
+}));
 vi.mock('react-i18next',()=>({useTranslation:()=>({t:(key:string)=>key})}));
-it('shows only enabled internal agents, honors explicit empty levels and resets model overrides',async()=>{
+it('shows enabled internal and ready ACP agents, honors explicit empty levels and resets model overrides',async()=>{
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
   vi.stubGlobal('electronAPI',{toggleVoice:vi.fn()});
   const store = new Map<string,string>();
@@ -21,10 +35,27 @@ it('shows only enabled internal agents, honors explicit empty levels and resets 
     {id:'fast',owned_by:'p',reasoning_efforts:[]},{id:'deep',owned_by:'p',reasoning_efforts:['high']},
   ]}]}/>));
   const [levels,agents]=host.querySelectorAll('select');
-  expect(levels.disabled).toBe(true);expect([...agents.options].map(o=>o.value)).toEqual(['default','coder']);
+  expect(levels.disabled).toBe(true);expect([...agents.options].map(o=>o.value)).toEqual(['default','coder','antigravity']);
   await act(async()=>host.querySelector<HTMLButtonElement>('button')!.click());
   expect(voicePreferences().model).toBe('');expect(levels.disabled).toBe(false);
   expect([...levels.options].map(o=>o.value)).toEqual(['','high']);
+  await act(async()=>root.unmount());localStorage.removeItem(preferenceKey);vi.unstubAllGlobals();
+});
+
+it('loads ACP model catalogue and thinking levels when selecting a ready ACP agent',async()=>{
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
+  vi.stubGlobal('electronAPI',{toggleVoice:vi.fn()});
+  const store = new Map<string,string>();
+  vi.stubGlobal('localStorage',{getItem:store.get.bind(store),setItem:store.set.bind(store),removeItem:store.delete.bind(store)});
+  localStorage.setItem(preferenceKey,JSON.stringify({agent:'antigravity',model:'gemini-helium',provider:'',effort:'low'}));
+  const host=document.createElement('div'); const root=createRoot(host);
+  await act(async()=>root.render(<VoiceSettings loading={false} providerModels={[]}/>));
+  expect(mockGetAcpModelCatalogue).toHaveBeenCalledWith('antigravity');
+  const [levels,agents]=host.querySelectorAll('select');
+  expect(agents.value).toBe('antigravity');
+  expect([...levels.options].map(o=>o.value)).toEqual(['','low','medium','high']);
+  expect(levels.value).toBe('low');
+  expect(host.textContent).toContain('Gemini Helium');
   await act(async()=>root.unmount());localStorage.removeItem(preferenceKey);vi.unstubAllGlobals();
 });
 

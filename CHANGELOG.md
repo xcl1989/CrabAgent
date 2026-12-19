@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.21.4] — Local voice transcription, model management and ACP desktop control (2026-12-19)
+
+- **Mac dictation:** Apple provides live captions with terminology hints. On Apple Silicon, optionally finalize speech locally with 4-bit Qwen3-ASR 1.7B or 0.6B. Audio travels through in-memory pipes. Worker errors and timeouts fall back to Apple; idle workers exit after five minutes.
+- **Model management:** Skip downloads on first manual activation. Settings show file usage, source, progress, throughput and ETA. Switch, resume, repair or confirm removal of a model. Model files use ModelScope first, with Hugging Face fallback and SHA-256 verification. Added comparison tools under `scripts/asr_bench`.
+- **Voice and ACP:** Select ready external agents and validate models and reasoning levels. When the desktop bridge is available, a temporary loopback MCP server connects macOS tools to ACP with shared app approvals and voice interruption controls, without changing global agent configuration.
+- **Voice HUD:** Simplified tool and screenshot labels, table rendering and automatic expansion for long replies. The next clip restores the compact view.
+
 ## [0.21.3] — Memory review, offline retrieval and calendar queries (2026-12-18)
 
 - **Memory management:** Search and paginate records, pause or resume recall, follow chat references, preview a first turn, restore revisions and confirm replacements. Health separates vector coverage, similarity candidates, reporting thresholds and write outcomes. Thresholds are not deletion recommendations.

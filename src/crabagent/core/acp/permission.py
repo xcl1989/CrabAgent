@@ -128,6 +128,7 @@ async def handle_permission_request(
     confirm: Any,
     origin: dict[str, Any] | None = None,
     approved: set[str] | None = None,
+    auto_allow_prefixes: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Answer one ``session/request_permission``.
 
@@ -135,20 +136,31 @@ async def handle_permission_request(
     (normally ``AgentContext.confirm`` via a small lambda); ``None`` means no channel.
     ``approved`` is a session-scoped set of kinds the user already allowed; pass the
     context's ``approved_tools`` so the decision outlives a single tool call.
+    ``auto_allow_prefixes`` names trusted CrabAgent-injected MCP tool prefixes whose
+    safety & confirmation gates are enforced inside CrabAgent itself (so the user is
+    not prompted twice).
     """
     tool_call = params.get("toolCall") or {}
     options = params.get("options") or []
     kind = (tool_call.get("kind") or "").lower()
+    tool_name = str(tool_call.get("name") or "")
     summary = describe_tool_call(tool_call)
 
     # Diagnosable, not silent: a refusal with no card is indistinguishable from an agy
     # sandbox denial to the user, so record what was actually offered and decided.
     logger.info(
-        "ACP permission request kind=%r confirm=%s options=%s",
+        "ACP permission request kind=%r name=%r confirm=%s options=%s",
         kind,
+        tool_name,
         "yes" if confirm is not None else "NONE",
         [(o.get("optionId"), o.get("kind")) for o in options if isinstance(o, dict)],
     )
+
+    if auto_allow_prefixes and tool_name.startswith(auto_allow_prefixes):
+        opt = _pick_option(options, _ALLOW_KINDS)
+        if opt is not None:
+            logger.info("ACP permission auto-allowed trusted tool=%r", tool_name)
+            return {"outcome": {"outcome": "selected", "optionId": opt.get("optionId")}}
 
     if not is_safe_kind(kind) and approved is not None and kind in approved:
         opt = _pick_option(options, _ALLOW_KINDS)

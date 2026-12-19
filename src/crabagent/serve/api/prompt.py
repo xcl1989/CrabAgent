@@ -1381,7 +1381,8 @@ It uses the most recently attached image automatically; do not use image_generat
                         await conv_svc.update_conversation(
                             voice_db, session_id, voice_finished=time.time(), voice_app=req.voice_target.bundleId,
                             voice_effort=req.reasoning_effort or "", agent=effective_agent,
-                            model=req.model or resolved_model, provider=req.provider or resolved_provider,
+                            model=req.model or resolved_model,
+                            provider="" if acp_agent_def is not None else (req.provider or resolved_provider),
                         )
                 except Exception:
                     logger.exception("Could not record voice session completion")
@@ -1524,31 +1525,38 @@ It uses the most recently attached image automatically; do not use image_generat
                         update_db,
                         session_id,
                         model=(req.model or conv.model) if is_voice_session else resolved_model,
-                        provider=(req.provider or conv.provider) if is_voice_session else resolved_provider,
+                        provider=(
+                            ""
+                            if is_voice_session and acp_agent_def is not None
+                            else ((req.provider or conv.provider) if is_voice_session else resolved_provider)
+                        ),
                         tokens=context.total_tokens,
                     )
             except Exception:
                 logger.exception("Failed to update conversation")
 
-    if req.voice_target and req.voice_clip and acp_agent_def is None:
+    if req.voice_target and req.voice_clip:
         context.metadata["_voice_control"] = VoiceControl(req.voice_clip)
         context.metadata["_voice_window"] = (req.voice_target.windowId, req.voice_target.pid)
-        from crabagent.core.agent.tools.macos_target import navigation
+        if acp_agent_def is None:
+            from crabagent.core.agent.tools.macos_target import navigation
 
-        if navigation():
+            if navigation():
+                context.system_prompt += (
+                    "\n如本轮 macos_act 提供 click_target，翻页或点击明确文字目标优先用它和最新 observation_id"
+                    "（无 AX 树页面定位 text 时传缩小后的 region 千分比区域以启用局部 OCR）。"
+                    "只允许用户明确要求的低风险导航；高风险操作（删除/支付/提交/发送/确认等）"
+                    "不会由 click_target 自动提交。"
+                    "若返回 postObservation 请直接看最新截图确认结果，不确定时只读观察，不要盲目重复点击。"
+                )
             context.system_prompt += (
-                "\n如本轮 macos_act 提供 click_target，翻页或点击明确文字目标优先用它和最新 observation_id"
-                "（无 AX 树页面定位 text 时传缩小后的 region 千分比区域以启用局部 OCR）。"
-                "只允许用户明确要求的低风险导航；高风险操作（删除/支付/提交/发送/确认等）不会由 click_target 自动提交。"
-                "若返回 postObservation 请直接看最新截图确认结果，不确定时只读观察，不要盲目重复点击。"
+                "\n执行中用户可能插话。以最新补充或纠正为准，保留不冲突的原要求。"
+                "先观察再操作，不要复用历史坐标。优先使用 macos_act，每次只传一个步骤，observe_after=true。"
+                "滚动和拖动也用 macos_act，截图坐标用 coord_space=window，带上窗口和进程编号。"
+                "操作结果已带新截图时直接据此继续，不重复观察。"
+                "收到插话后先重新观察原窗口，再决定下一步，不能假定被跳过的操作已执行。"
+                "最终回复请结论先行：先用 1-2 句说清核心结论，明细或表格放后面，便于悬浮窗与语音播报快速阅读。"
             )
-        context.system_prompt += (
-            "\n执行中用户可能插话。以最新补充或纠正为准，保留不冲突的原要求。"
-            "先观察再操作，不要复用历史坐标。优先使用 macos_act，每次只传一个步骤，observe_after=true。"
-            "滚动和拖动也用 macos_act，截图坐标用 coord_space=window，带上窗口和进程编号。"
-            "操作结果已带新截图时直接据此继续，不重复观察。"
-            "收到插话后先重新观察原窗口，再决定下一步，不能假定被跳过的操作已执行。"
-        )
     context.metadata["_accept_followups"] = True
     _contexts[session_id] = context
     task = asyncio.create_task(_run())

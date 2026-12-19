@@ -119,3 +119,68 @@ async def test_disabled_provider_does_not_try_global(db, monkeypatch):
     with pytest.raises(HTTPException):
         await route_voice(db, 1, VoiceRoute(execution=VoiceExecution(model="fast", provider="gone")))
     disabled.assert_awaited_once_with("gone")
+
+
+async def test_voice_ready_acp_agent_creates_and_resumes(db, monkeypatch):
+    from crabagent.core.acp import manager as acp_manager
+    from crabagent.core.acp import setup as acp_setup
+    from crabagent.core.agent import agents
+    from crabagent.serve.api.session import voice_route
+    from crabagent.serve.services.conversation import update_conversation
+
+    monkeypatch.setattr(
+        agents,
+        "get_agent",
+        AsyncMock(
+            return_value={
+                "name": "antigravity",
+                "runtime": "acp",
+                "enabled": True,
+                "model": "gemini-helium",
+                "runtime_config": {"command": "agy", "default_model": "gemini-helium"},
+            }
+        ),
+    )
+    monkeypatch.setattr(acp_setup, "gate", lambda _profile: None)
+    monkeypatch.setattr(
+        acp_manager,
+        "list_available_models",
+        AsyncMock(
+            return_value={
+                "models": [{"id": "gemini-helium", "name": "Gemini Helium"}],
+                "thinking_levels": ["low", "medium", "high"],
+            }
+        ),
+    )
+
+    user = SimpleNamespace(id=1)
+    choice = VoiceExecution(model="gemini-helium", provider="", agent="antigravity", effort="low")
+    first = await voice_route(VoiceRoute(app="com.apple.Safari", execution=choice), user, db)
+    assert first["created"] is True
+    assert first["execution"] == choice
+
+    sid = first["session"].session_id
+    await update_conversation(db, sid, voice_finished=time.time())
+    resumed = await voice_route(VoiceRoute(strategy="recent"), user, db)
+    assert resumed["created"] is False
+    assert resumed["execution"] == choice
+
+    # Unknown ACP model or unsupported thinking level still raises 409
+    with pytest.raises(HTTPException) as bad_model:
+        await voice_route(
+            VoiceRoute(app="com.apple.Notes", execution=VoiceExecution(model="unknown", agent="antigravity")),
+            user,
+            db,
+        )
+    assert bad_model.value.status_code == 409
+
+    with pytest.raises(HTTPException) as bad_effort:
+        await voice_route(
+            VoiceRoute(
+                app="com.apple.Notes",
+                execution=VoiceExecution(model="gemini-helium", agent="antigravity", effort="max"),
+            ),
+            user,
+            db,
+        )
+    assert bad_effort.value.status_code == 409

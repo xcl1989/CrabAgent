@@ -1,0 +1,88 @@
+{
+  "precise": {
+    "name": "Qwen3-ASR-1.7B-4bit",
+    "rev": "78a389c776a5483b2d0d4ea5494e11012e0d6159",
+    "files": {
+      "chat_template.json": [
+        1161,
+        "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"
+      ],
+      "config.json": [
+        7188,
+        "539c6c9d482349066e2e740241e39896f3bf4de0866c245f6539c85dbb19d93c"
+      ],
+      "generation_config.json": [
+        142,
+        "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c"
+      ],
+      "merges.txt": [
+        1671853,
+        "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+      ],
+      "model.safetensors": [
+        1603081617,
+        "9848eaf7a5c1589c671b35035ac27b72e248dd0c604eacae547e7e403d29db45"
+      ],
+      "model.safetensors.index.json": [
+        78968,
+        "2612ab715223843b3dec0742737bc85f50914ca1484ade45955f99b4e012f2bb"
+      ],
+      "preprocessor_config.json": [
+        330,
+        "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"
+      ],
+      "tokenizer_config.json": [
+        12487,
+        "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"
+      ],
+      "vocab.json": [
+        2776833,
+        "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      ]
+    },
+    "msRev": "8b78681d8e7ca07a7ef7c87e053dfa2476d37b6b"
+  },
+  "light": {
+    "name": "Qwen3-ASR-0.6B-4bit",
+    "rev": "313d850181767edf09f00a9c289becca70e58cd0",
+    "files": {
+      "chat_template.json": [
+        1161,
+        "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"
+      ],
+      "config.json": [
+        7187,
+        "923618cf5ca452fda0253a6be5c1a17f94a2e4851d3b98beb45848565587bd72"
+      ],
+      "generation_config.json": [
+        142,
+        "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c"
+      ],
+      "merges.txt": [
+        1671853,
+        "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+      ],
+      "model.safetensors": [
+        708236945,
+        "70c7e67e588062adce4f10796e47ad42ead51c6671eda61a0987eae38ca95ddf"
+      ],
+      "model.safetensors.index.json": [
+        71814,
+        "e3bb80ef0fd42a5be07b04e90c97d60460bbde8af3531e0bfe9100a61404d81a"
+      ],
+      "preprocessor_config.json": [
+        330,
+        "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"
+      ],
+      "tokenizer_config.json": [
+        12487,
+        "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"
+      ],
+      "vocab.json": [
+        2776833,
+        "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      ]
+    },
+    "msRev": "70ccd0ba0c24b0c78efc313ce81c1c78c64a3dd7"
+  }
+}

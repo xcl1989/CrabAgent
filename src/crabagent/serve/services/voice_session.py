@@ -65,7 +65,32 @@ async def resolve_execution(config: VoiceExecution) -> VoiceExecution:
 
     if config.agent != "default":
         profile = await get_agent(config.agent)
-        if not profile or profile.get("runtime", "llm") != "llm" or config.agent == "__default__":
+        if not profile or config.agent == "__default__":
+            raise HTTPException(409, "语音 Agent 不可用，请在设置 → 语音助手重新选择 Agent")
+        runtime = profile.get("runtime", "llm")
+        if runtime == "acp":
+            from crabagent.core.acp.manager import list_available_models, runtime_config_of
+            from crabagent.core.acp.setup import gate as acp_gate
+
+            check_profile = profile if "name" in profile else {**profile, "name": config.agent}
+            blocked = acp_gate(check_profile)
+            if blocked:
+                raise HTTPException(409, f"语音 Agent {config.agent} 不可用：{blocked}")
+            cfg = runtime_config_of(profile)
+            command = str(cfg.get("command") or "agy")
+            catalogue = await list_available_models(command)
+            if catalogue is None:
+                raise HTTPException(409, f"无法获取 {config.agent} 的模型列表，请检查外部 Agent 登录状态")
+            acp_models = catalogue.get("models") or []
+            acp_levels = catalogue.get("thinking_levels") or []
+            chosen_model = config.model or str(cfg.get("default_model") or profile.get("model") or "")
+            if chosen_model and acp_models and not any(m.get("id") == chosen_model for m in acp_models):
+                raise HTTPException(409, f"{config.agent} 中找不到 {chosen_model}，请在语音助手中重选或说“新任务”")
+            chosen_effort = config.effort or ""
+            if chosen_effort and acp_levels and chosen_effort not in acp_levels:
+                raise HTTPException(409, f"{chosen_model or config.agent} 不支持推理强度 {chosen_effort}，请重新选择")
+            return VoiceExecution(model=chosen_model, provider="", effort=chosen_effort, agent=config.agent)
+        if runtime != "llm":
             raise HTTPException(409, "语音 Agent 不可用，请在设置 → 语音助手重新选择内置 Agent")
     model, name = config.model, config.provider
     if not model and not name:

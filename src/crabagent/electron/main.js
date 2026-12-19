@@ -1726,7 +1726,11 @@ async function runMacosHelper(request, onSpawn = null) {
     secret: daemon.secret,
   }) + '\n';
   return new Promise((resolve) => {
-    const timeoutMs = request.previewQuery ? 2500 : request.command === 'act' || request.command === 'activate' ? 25000 : 15000;
+    const timeoutMs = request.previewQuery
+      ? 2500
+      : request.command === 'act' || request.command === 'activate' || request.command === 'overlay_annotate'
+        ? 25000
+        : 15000;
     const timer = setTimeout(() => {
       if (daemon.pending.delete(id)) {
         if (request.previewQuery || request.command === 'nav_commit') cancelNavigation(request.navOwner);
@@ -2078,6 +2082,10 @@ function installVoiceStartup() {
   const enabled = () => {
     try { return JSON.parse(fs.readFileSync(file,'utf8')).enabled === true; } catch { return false; }
   };
+  ipcMain.handle('voice-models', (event, action, key) => {
+    if (!voiceSender(event)) throw Error('Unauthorized voice request');
+    return require('./voice-asr').manage(action,key);
+  });
   ipcMain.handle('voice-startup', async (event, value) => {
     if (!voiceSender(event)) throw Error('Unauthorized voice request');
     if (typeof value === 'boolean') {
@@ -2137,6 +2145,7 @@ function createTray() {
           if (voiceOnline && win && !win.isDestroyed() && win.webContents.getURL().startsWith(BACKEND_URL + '/'))
             win.webContents.send('voice-state', {event:'tray-toggle'});
         } },
+      { id:'asr-menu', label:'语音识别模式', submenu: require('./voice-asr').menu() },
       { label:'语音助手设置…', click: () => {
         showWindow();
         if (win?.webContents.getURL().startsWith(BACKEND_URL + '/'))
@@ -2192,6 +2201,7 @@ function createTray() {
     },
   ]);
 
+  if (isMac) require('./voice-asr').attach(contextMenu);
   voiceTrayItem = contextMenu.getMenuItemById('voice-toggle');
   refreshVoiceMenu();
   tray.setContextMenu(contextMenu);
@@ -2821,15 +2831,16 @@ app.whenReady().then(async () => {
         if (!await require('electron').systemPreferences.askForMediaAccess('microphone')) {
           throw Error('请在系统设置 → 隐私与安全性 → 麦克风中允许 CrabAgent');
         }
+        if (!automatic) require('./voice-asr').firstUse();
         return true;
       },
       launch: () => {
         if (!macosHelperAvailable()) throw Error('未找到 Mac 语音组件');
-        return spawn(MACOS_HELPER_PATH, ['--voice'], { stdio: ['pipe','pipe','ignore'] });
+        return spawn(MACOS_HELPER_PATH, ['--voice','--local-refine'], { stdio: ['pipe','pipe','ignore'] });
       },
     });
     installVoiceStartup();
-    app.on('before-quit', () => stopVoice());
+    app.on('before-quit', () => { require('./voice-asr').cancel(); stopVoice(); });
   }
   rotateLogIfNeeded();
   if (!DIAG) killExistingBackend();

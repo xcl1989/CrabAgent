@@ -1,12 +1,21 @@
 const path = require('node:path');
 
 const COMPACT_SIZE = { width: 380, height: 216 };
-const EXPANDED_SIZE = { width: 480, height: 420 };
+const EXPANDED_SIZE = { width: 520, height: 420 };
+
+function isLongReply(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.length >= 140) return true;
+  if (/\n\s*\|?[\s:]*-{2,}[\s:]*\|/.test(trimmed)) return true;
+  return trimmed.split(/\r?\n/).filter(l => l.trim()).length >= 5;
+}
 
 // Separate, sandboxed panel: no app preload, auth token or server access.
 exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) => {
   let panel, position, ready = false, latest, dismissed, expire, flush, pointers = 0, expanded = false;
-  let speech, restoreSize;
+  let speech, restoreSize, autoExpanded = false, manualSize = false;
   function silence() {
     speech?.kill(); speech = undefined;
   }
@@ -69,6 +78,8 @@ exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) =>
       panel.destroy(); panel = null;
     }
     expanded = false;
+    autoExpanded = false;
+    manualSize = false;
   }
   function paint() {
     flush = null;
@@ -90,7 +101,7 @@ exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) =>
     }
     if (action === 'silence' || action === 'stop') silence();
     if (['pause','resume','stop'].includes(action) && !latest.done) control?.(action, latest.id);
-    if (action === 'expand') { clearTimeout(expire); resizePanel(!expanded); }
+    if (action === 'expand') { clearTimeout(expire); manualSize = true; autoExpanded = false; resizePanel(!expanded); }
     if (action === 'close') { dismissed = latest.id; close(); }
     if (action === 'open') showWindow(latest.sessionId);
     if (action === 'enter') clearTimeout(expire);
@@ -112,7 +123,10 @@ exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) =>
     latest = { id: frame.id, chat: !!frame.chat, hideAfter: [0, 5, 10, 18, 30, 60].includes(frame.prefs?.hideAfter) ? frame.prefs.hideAfter : 18,
       question:q, sessionId:clean(frame.sessionId,32), routeLabel:clean(frame.routeLabel,180), phase: clean(frame.phase, 24), text: clean(frame.text, 6000),
       tool: clean(frame.tool, 80), done: !!frame.done, paused: !!frame.paused, busy: !!frame.busy, expanded };
-    if (fresh) { clearTimeout(expire); dismissed = null; }
+    if (fresh) {
+      clearTimeout(expire); dismissed = null; manualSize = false;
+      if (autoExpanded && expanded) { autoExpanded = false; resizePanel(false); }
+    }
     if (!panel) {
       const { workArea: a } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
       const { width, height } = COMPACT_SIZE;
@@ -144,6 +158,10 @@ exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) =>
       }
     } else if (!q && restoreSize !== undefined) {
       resizePanel(restoreSize); restoreSize = undefined;
+    }
+    if (frame.done && frame.phase === '本轮结束' && !q && !manualSize && !expanded && isLongReply(latest.text)) {
+      autoExpanded = true;
+      resizePanel(true);
     }
     if (latest.done) scheduleClose();
   }

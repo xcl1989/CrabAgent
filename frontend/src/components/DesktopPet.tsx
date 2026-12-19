@@ -34,6 +34,7 @@ declare global {
       computerFeedback?: (frame: import("../lib/computerFeedback").ComputerFrame) => void;
       voiceFeedback?: (frame: import("../lib/voiceFeedback").Feedback) => void;
       toggleVoice?: (enabled: boolean, startup?: boolean) => Promise<void>;
+      voiceModels?: import('./VoiceModels').VoiceModelBridge;
       voiceStartup?: (enabled?: boolean) => Promise<{enabled:boolean; start:boolean}>;
       voiceOffline?: () => void;
       onVoiceState?: (callback: (data: { event: string; text?: string; id?: string; interrupt?: string; target?: import("../api/sessions").VoiceTarget }) => void) => () => void;

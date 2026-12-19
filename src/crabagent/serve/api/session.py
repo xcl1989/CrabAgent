@@ -590,8 +590,15 @@ async def voice_route(req: VoiceRoute, user: User = Depends(get_current_user), d
     if not created:
         if req.strategy == "current":
             choice = req.execution
-        elif not choice.model or not choice.provider:
-            raise HTTPException(409, "原会话的模型配置缺失，请说“新任务”重新开始")
+        else:
+            is_acp = False
+            if choice.agent and choice.agent != "default":
+                from crabagent.core.agent.agents import get_agent
+
+                profile = await get_agent(choice.agent)
+                is_acp = bool(profile and profile.get("runtime", "llm") == "acp")
+            if not is_acp and (not choice.model or not choice.provider):
+                raise HTTPException(409, "原会话的模型配置缺失，请说“新任务”重新开始")
         choice = await resolve_execution(choice)
     return {
         "execution": choice,

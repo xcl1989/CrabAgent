@@ -2952,7 +2952,10 @@ func ocrLinesForWindow(windowId: Int) async -> (frame: CGRect, lines: [OcrLine])
         config.capturesAudio = false
         config.showsCursor = false
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        var lines = try recognizeLines(image, frame: frame, languageCorrection: true)
+        // languageCorrection: true triggers heavy CJK beam-search over numeric tables & watermarks
+        // (~19s on a 1920x1170 spreadsheet, blowing past the 15s daemon timeout); false runs in ~0.5s
+        // with identical .accurate recognition accuracy (matching recognizeRegion).
+        var lines = try recognizeLines(image, frame: frame, languageCorrection: false)
         // Sort in reading order: top-to-bottom, left-to-right within the same visual line.
         lines.sort { a, b in
             if abs(a.rect.minY - b.rect.minY) > 10 { return a.rect.minY < b.rect.minY }
@@ -3569,6 +3572,41 @@ func runDaemon(secret: String) {
 import Speech
 import AVFoundation
 
+// One converter per clip. Only the tap produces PCM; release takes a locked snapshot.
+final class LocalVoicePCM: @unchecked Sendable {
+    private let lock = NSLock()
+    private let format: AVAudioFormat
+    private let converter: AVAudioConverter
+    private var bytes: Data? = Data()
+
+    init?(_ source: AVAudioFormat) {
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: source, to: format) else { return nil }
+        self.format = format
+        self.converter = converter
+    }
+    func append(_ input: AVAudioPCMBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        guard bytes != nil else { return }
+        let size = AVAudioFrameCount(ceil(Double(input.frameLength) * 16000 / input.format.sampleRate)) + 64
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: size) else { bytes = nil; return }
+        var supplied = false
+        let status = converter.convert(to: output, error: nil) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true; state.pointee = .haveData; return input
+        }
+        let count = Int(output.frameLength) * 2
+        guard status != .error, let samples = output.int16ChannelData, (bytes?.count ?? 0) + count <= 992000 else {
+            bytes = nil; return
+        }
+        bytes?.append(UnsafeRawPointer(samples[0]).assumingMemoryBound(to: UInt8.self), count: count)
+    }
+    func take() -> Data? {
+        lock.lock(); defer { bytes = nil; lock.unlock() }
+        return bytes
+    }
+}
+
 @available(macOS 26, *)
 final class VoiceClip {
     let id: String
@@ -3579,6 +3617,8 @@ final class VoiceClip {
     let audio = AsyncThrowingStream<AnalyzerInput, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
     var recording = false
     var released = false
+    var pcm: LocalVoicePCM?
+    var refined: String?
     var task: Task<Void, Never>?
 
     func stop() {
@@ -3596,7 +3636,10 @@ final class VoiceClip {
         guard source.sampleRate > 0, source.channelCount > 0,
               let converter = AVAudioConverter(from: source, to: format) else { throw HelperError.badRequest("麦克风格式不可用") }
         let stream = audio.continuation
+        let local = CommandLine.arguments.contains("--local-refine") ? LocalVoicePCM(source) : nil
+        pcm = local
         node.installTap(onBus: 0, bufferSize: 1024, format: source) { buffer, _ in
+            local?.append(buffer)
             let size = AVAudioFrameCount(ceil(Double(buffer.frameLength) * format.sampleRate / source.sampleRate)) + 32
             guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: size) else { stream.finish(throwing: HelperError.badRequest("audio buffer")); return }
             var supplied = false
@@ -3677,6 +3720,12 @@ final class VoiceClip {
             if pending != nil { cancel(); return }
             guard let c = clip, c.recording else { cancel(); return }
             c.released = true; c.stop(); show("正在定稿…")
+            if let bytes = c.pcm?.take(), !bytes.isEmpty {
+                respond(["event":"refine", "id":c.id, "pcm":bytes.base64EncodedString()])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.7) { [weak c] in
+                    if let c, c.refined == nil { c.refined = "" }
+                }
+            } else { c.refined = "" }
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { if self.clip === c { self.cancel() } }
             return
         }
@@ -3738,9 +3787,22 @@ final class VoiceClip {
                     return committed.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
                 defer { reading.cancel() }
+                // Bias local dictation without rewriting the user's final transcript.
+                let context = AnalysisContext()
+                context.contextualStrings[.general] = [
+                    "CrabAgent", "MCP", "FastAPI", "GitHub", "CRM", "HECOM",
+                    "Python", "SQLAlchemy", "异步", "待办", "回款"
+                ]
+                // Capture is already buffering. Unsupported hints must not block dictation.
+                try? await c.analyzer.setContext(context)
+                guard self.clip === c, !Task.isCancelled else { throw CancellationError() }
                 guard let end = try await c.analyzer.analyzeSequence(c.audio.stream), c.released else { throw CancellationError() }
                 try await c.analyzer.finalizeAndFinish(through: end)
-                let text = try await reading.value
+                let apple = try await reading.value
+                guard !apple.isEmpty else { throw CancellationError() }
+                while c.refined == nil { try await Task.sleep(nanoseconds: 20_000_000) }
+                let refined = c.refined?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let text = refined.isEmpty ? apple : refined
                 guard self.clip === c, !text.isEmpty, sessionUnlocked(), !IsSecureEventInputEnabled() else { throw CancellationError() }
                 self.clip = nil; panel.orderOut(nil)
                 var result: [String: Any] = ["event":"final", "id":c.id, "text":text]
@@ -3760,7 +3822,16 @@ if arguments.contains("--voice") {
     if #available(macOS 26, *) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        Thread.detachNewThread { while readLine() != nil {} ; exit(0) }
+        Thread.detachNewThread {
+            while let line = readLine() {
+                guard let row = try? JSONDecoder().decode([String:String].self, from: Data(line.utf8)),
+                      let id = row["id"], let text = row["text"] else { continue }
+                DispatchQueue.main.async {
+                    if let c = VoiceListener.shared.clip, c.id == id, c.released, c.refined == nil { c.refined = text }
+                }
+            }
+            exit(0)
+        }
         Task { @MainActor in await VoiceListener.shared.enable() }
         app.run()
     } else { respond(["event":"error", "text":"需要 macOS 26 或更高版本"]) }

@@ -99,6 +99,10 @@ The **collaboration browser** shares its embedded browser login state with you. 
 
 On supported macOS desktop builds, enable voice from the navigation bar or tray. Hold **right Option** to speak and release to submit. Startup activation is opt-in. Voice tasks can run without replacing the chat you are viewing.
 
+On Apple Silicon Macs running macOS 26 or newer, choose Apple dictation, Qwen3-ASR Precise (1.7B, about 1.61 GB) or Light (0.6B, about 713 MB) in **Settings → Voice Assistant → Local speech recognition** or the tray menu. Skip Qwen on first manual activation to use Apple alone. Allow 4 GB of free space for installation. Runtime setup needs access to sources including PyPI and GitHub. Model files use ModelScope with automatic Hugging Face fallback. Weights are not bundled with the Python package.
+
+Apple provides live captions. On release, optional local Qwen transcription falls back to Apple on timeout or failure. Recognition runs locally; submitted text still goes to the selected agent. Settings allow cancellation, resumption, repair and removal. Removing a model keeps the shared runtime under `~/.crabagent/asr/`. Ready ACP agents are also available for voice tasks.
+
 - By default, commands resume a conversation for the same app within 15 minutes of task completion. Prefix a command with `新任务` (new task), `接着刚才的` (resume recent), or `接着当前对话` (use the visible chat) to override routing.
 - New tasks use `~/Documents/CrabAgent/个人助手` by default, with separate directories for additional users. You can follow the main window or choose a workspace. Select a model, reasoning effort and agent under **Settings → 语音助手**. Resumed tasks retain their configuration.
 - Answer questions in the floating panel or say `第二个` (second choice), `按推荐的来` (recommended), or `全选` (all choices for multi-select). Speech, playback speed and panel timeout are configurable.

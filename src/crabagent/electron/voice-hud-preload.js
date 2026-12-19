@@ -22,6 +22,54 @@ function appendInline(parent, text) {
   if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
 }
 
+function splitTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map(cell => cell.trim());
+}
+
+function isTableSeparator(line) {
+  if (!line.includes('|')) return false;
+  const cells = splitTableRow(line);
+  return cells.length >= 2 && cells.every(c => /^:?-{2,}:?$/.test(c));
+}
+
+function renderTable(headerLine, sepLine, bodyLines) {
+  const wrap = document.createElement('div');
+  wrap.className = 'tbl-wrap';
+  const table = document.createElement('table');
+  const aligns = splitTableRow(sepLine).map(c => (
+    c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'
+  ));
+  const thead = document.createElement('thead');
+  const htr = document.createElement('tr');
+  splitTableRow(headerLine).forEach((cell, idx) => {
+    const th = document.createElement('th');
+    if (aligns[idx]) th.style.textAlign = aligns[idx];
+    appendInline(th, cell);
+    htr.appendChild(th);
+  });
+  thead.appendChild(htr);
+  table.appendChild(thead);
+  if (bodyLines.length) {
+    const tbody = document.createElement('tbody');
+    for (const rowLine of bodyLines) {
+      const tr = document.createElement('tr');
+      splitTableRow(rowLine).forEach((cell, idx) => {
+        const td = document.createElement('td');
+        if (aligns[idx]) td.style.textAlign = aligns[idx];
+        appendInline(td, cell);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+  }
+  wrap.appendChild(table);
+  return wrap;
+}
+
 function renderFormatted(container, raw) {
   const frag = document.createDocumentFragment();
   const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
@@ -40,9 +88,24 @@ function renderFormatted(container, raw) {
   const flushList = () => {
     if (list) { frag.appendChild(list); list = null; }
   };
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     if (!line) { flushPara(); flushList(); continue; }
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1].trim())) {
+      flushPara(); flushList();
+      const sepLine = lines[i + 1].trim();
+      const bodyLines = [];
+      let j = i + 2;
+      while (j < lines.length) {
+        const nextLine = lines[j].trim();
+        if (!nextLine || !nextLine.includes('|')) break;
+        bodyLines.push(nextLine);
+        j++;
+      }
+      frag.appendChild(renderTable(line, sepLine, bodyLines));
+      i = j - 1;
+      continue;
+    }
     const heading = line.match(/^#{1,4}\s+(.+)$/);
     if (heading) {
       flushPara(); flushList();
@@ -76,7 +139,7 @@ window.addEventListener('DOMContentLoaded', () => {
   document.onmouseleave = () => action('leave');
   const body = $('section');
   const wrap = $('.body-wrap');
-  let id, start, timer, lastPhase, lastText = '', stopTimer;
+  let id, start, timer, lastPhase, lastText = '', wasDone = false, stopTimer;
 
   function updateFades() {
     const overflow = body.scrollHeight > body.clientHeight + 2;
@@ -142,7 +205,7 @@ window.addEventListener('DOMContentLoaded', () => {
       clearTimeout(stopTimer); $('#stop').disabled = false;
     } else if ($('#stop').disabled && f.phase !== '终止请求已接收') return;
     if (id !== f.id) {
-      id = f.id; start = Date.now(); lastPhase = null; lastText = '';
+      id = f.id; start = Date.now(); lastPhase = null; lastText = ''; wasDone = false;
       clearInterval(timer); timer = setInterval(tick, 1000); tick();
     }
     $('#route').hidden = !f.routeLabel;
@@ -168,6 +231,8 @@ window.addEventListener('DOMContentLoaded', () => {
     const changed = questionKey !== f.question?.key;
     questionKey = f.question?.key;
     if (changed) selected.clear();
+    const justFinished = Boolean(f.done) && !wasDone;
+    wasDone = Boolean(f.done);
     if (f.question) {
       lastText = f.text;
       const scroll = body.scrollTop;
@@ -182,11 +247,15 @@ window.addEventListener('DOMContentLoaded', () => {
       } else if (follow) {
         body.scrollTop = body.scrollHeight;
       }
+    } else if (justFinished && body.scrollHeight > body.clientHeight + 2) {
+      // agent_end often arrives with the exact same text as the preceding text_done;
+      // still reset scroll to top so long replies read from the beginning instead of the bottom line.
+      body.scrollTop = 0;
     }
     updateFades();
     const hasMore = body.scrollHeight > body.clientHeight + 2;
     $('span').textContent = f.tool || (f.done
-      ? (hasMore && !f.expanded ? '移入停留 · 点 ⤢ 展开全文' : '本轮反馈 · 移入停留')
+      ? (hasMore ? (f.expanded ? '滚轮阅读 · 点 ↗ 打开全文' : '滚轮阅读 · 点 ⤢ 展开') : '本轮反馈 · 移入停留')
       : f.chat ? '对话指令 · 实时反馈' : '语音指令 · 实时反馈');
     lastPhase = f.phase;
     if (f.done) { clearInterval(timer); tick(); if (document.body.matches(':hover')) action('enter'); }

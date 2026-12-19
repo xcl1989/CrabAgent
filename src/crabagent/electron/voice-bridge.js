@@ -34,6 +34,7 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
     if (!chat) hud?.close();
     invalidate?.();
     if (old.live && !old.wc.isDestroyed()) old.wc.setBackgroundThrottling(true);
+    old.refiner?.close();
     old.child?.kill();
     if (trusted(old.wc)) old.wc.send('voice-state', { event: 'off', text: reason });
   }
@@ -51,6 +52,13 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
       if (!allowed || !trusted(wc)) return stop();
       const child = owner.child = launch();
       const failed = () => { if (current === owner) stop('语音进程已退出，请重新开启'); };
+      if (child.stdin) {
+        child.stdin.on('error', failed);
+        owner.refiner = require('./voice-asr').createRefiner((id, text) => {
+          if (owner === current && trusted(wc) && child.stdin.writable)
+            child.stdin.write(JSON.stringify({id, text}) + '\n');
+        });
+      }
       child.once('error', failed);
       child.once('close', failed);
       createInterface({ input: child.stdout }).on('line', line => {
@@ -58,6 +66,10 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
         if (!trusted(wc)) return stop();
         let msg;
         try { msg = JSON.parse(line); } catch { return stop('语音进程输出异常'); }
+        // Audio is private to the native helper and offline worker, never IPC to the page.
+        if (msg?.event === 'refine') { owner.refiner?.refine(msg); return; }
+        if (msg?.event === 'start') owner.refiner?.start(msg.id);
+        if (msg?.event === 'cancel' || msg?.event === 'final') owner.refiner?.end(msg.id);
         if (msg?.event === 'error') return stop(msg.text);
         if (!['installing','ready','hold','start','cancel','final'].includes(msg?.event)) return;
         if (['ready','installing','start','final','cancel'].includes(msg.event)) status?.(msg.event);

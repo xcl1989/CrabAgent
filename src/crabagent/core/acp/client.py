@@ -212,7 +212,14 @@ class ACPClient:
                 except json.JSONDecodeError:
                     logger.debug("ACP non-JSON stdout line: %s", text[:200])
                     continue
-                asyncio.create_task(self._dispatch(msg))
+                if "method" in msg and "id" in msg:
+                    # Reverse RPC requests may await user confirmation; run concurrently so
+                    # the reader loop keeps draining stdout without deadlocking.
+                    asyncio.create_task(self._dispatch(msg))
+                else:
+                    # Preserve strict FIFO order between session/update notifications and
+                    # responses so trailing text chunks never race past session/prompt.
+                    await self._dispatch(msg)
         except asyncio.CancelledError:
             raise
         except Exception:

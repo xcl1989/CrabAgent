@@ -1,7 +1,9 @@
+import VoiceModels from './VoiceModels';
 import { useVoiceAssistant } from './VoiceAssistant';
-import { listAgentProfiles, type AgentProfile } from '../api/agents';
+import { getAcpModelCatalogue, listAgentProfiles, type AcpModelCatalogue, type AgentProfile } from '../api/agents';
 import type { ProviderModels } from '../hooks/useModelSelector';
 import { reasoningOptions } from '../lib/reasoningEffort';
+import AcpModelPicker from './AcpModelPicker';
 import ModelSelector from './ModelSelector';
 import { listWorkspaces, type WorkspaceInfo } from '../api/sessions';
 import { useState, useEffect } from 'react';
@@ -14,11 +16,54 @@ export default function VoiceSettings({providerModels, loading, globalModel, glo
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [prefs, set] = useState(voicePreferences);
   const [spaces, setSpaces] = useState<WorkspaceInfo[]>([]);
+  const [acpCatalogue, setAcpCatalogue] = useState<AcpModelCatalogue | null>(null);
+  const [acpPickerOpen, setAcpPickerOpen] = useState(false);
   useEffect(() => {
     if (!window.electronAPI?.toggleVoice) return;
-    void listAgentProfiles().then(rows => setAgents(rows.filter(a => a.enabled && (!a.runtime || a.runtime === 'llm') && !['default','__default__'].includes(a.name)))).catch(() => {});
+    void listAgentProfiles()
+      .then(rows =>
+        setAgents(
+          rows.filter(
+            a =>
+              a.enabled &&
+              ((!a.runtime || a.runtime === 'llm') || a.availability === 'ready') &&
+              !['default', '__default__'].includes(a.name),
+          ),
+        ),
+      )
+      .catch(() => {});
     void listWorkspaces().then(setSpaces).catch(() => {});
   }, []);
+
+  const selectedAgent = agents.find(a => a.name === prefs.agent);
+  const isAcpAgent = selectedAgent?.runtime === 'acp';
+  const acpAgentName = isAcpAgent ? selectedAgent?.name : undefined;
+
+  useEffect(() => {
+    if (!acpAgentName) {
+      setAcpCatalogue(null);
+      setAcpPickerOpen(false);
+      return;
+    }
+    let cancelled = false;
+    setAcpCatalogue(null);
+    void getAcpModelCatalogue(acpAgentName)
+      .then(cat => { if (!cancelled) setAcpCatalogue(cat); })
+      .catch(() => {
+        if (!cancelled) {
+          setAcpCatalogue({
+            available: false,
+            models: [],
+            thinking_levels: [],
+            default_model: '',
+            default_thinking_level: '',
+            usage: null,
+          });
+        }
+      });
+    return () => { cancelled = true; };
+  }, [acpAgentName]);
+
   if (!window.electronAPI?.toggleVoice) return null;
   function change(patch: Partial<typeof prefs>) {
     const next = {...prefs, ...patch};
@@ -26,13 +71,27 @@ export default function VoiceSettings({providerModels, loading, globalModel, glo
     set(next);
     window.dispatchEvent(new Event('voice-settings-changed'));
   }
+  function handleAgentChange(nextAgent: string) {
+    const nextIsAcp = agents.find(a => a.name === nextAgent)?.runtime === 'acp';
+    if (nextIsAcp !== isAcpAgent) {
+      change({agent: nextAgent, model: '', provider: '', effort: ''});
+    } else {
+      change({agent: nextAgent});
+    }
+  }
   const available = providerModels.filter(p => p.provider.enabled && p.provider.type !== 'gemini-subscription');
-  const model = prefs.model || globalModel || '';
-  const provider = prefs.model ? prefs.provider : globalProvider || available.find(p => p.provider.is_default)?.provider.name;
+  const model = isAcpAgent ? prefs.model : (prefs.model || globalModel || '');
+  const provider = isAcpAgent
+    ? ''
+    : (prefs.model ? prefs.provider : globalProvider || available.find(p => p.provider.is_default)?.provider.name);
   const group = available.find(p => p.provider.name === provider);
-  const valid = group?.models.some(m => m.id === model);
-  const levels = valid ? reasoningOptions(available, available.map(p => p.provider), provider || null, model)
-    .filter(level => group?.provider.type !== 'zhipu' || level === 'high') : [];
+  const valid = isAcpAgent
+    ? (!prefs.model || Boolean(acpCatalogue?.models.some(m => m.id === prefs.model)))
+    : Boolean(group?.models.some(m => m.id === model));
+  const levels = isAcpAgent
+    ? (acpCatalogue?.available ? acpCatalogue.thinking_levels : [])
+    : (valid ? reasoningOptions(available, available.map(p => p.provider), provider || null, model)
+        .filter(level => group?.provider.type !== 'zhipu' || level === 'high') : []);
   const section = 'voice-section rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] text-sm';
   const hint = 'text-xs text-[var(--text-tertiary)]';
   return <div className="voice-options space-y-4">
@@ -43,21 +102,38 @@ export default function VoiceSettings({providerModels, loading, globalModel, glo
       <label className="voice-row">启动 CrabAgent 时自动开启<input type="checkbox" checked={assistant.auto} onChange={e=>assistant.setAuto(e.target.checked)}/></label>
       <p className={hint}>仅在按住右 Option 时录音。关闭语音助手不会修改下次启动的偏好。</p>
     </fieldset>}
+    <VoiceModels section={section} />
     <fieldset className={section}>
       <h3>模型与 Agent</h3>
       <div className="flex items-center justify-between gap-2"><span>新语音会话的默认模型</span>
-        {prefs.model && <button type="button" className="text-xs text-[var(--brand)]" onClick={()=>change({model:'',provider:'',effort:''})}>恢复系统默认</button>}
+        {prefs.model && <button type="button" className="text-xs text-[var(--brand)]" onClick={()=>change({model:'',provider:'',effort:''})}>{isAcpAgent ? '恢复 Agent 默认' : '恢复系统默认'}</button>}
       </div>
-      <ModelSelector className="settings-model" providerModels={available} disabled={loading} selectedModel={model} selectedProvider={provider}
-        dropdownUpward={false} onChange={(model,provider)=>change({model,provider,effort:''})}/>
-      <p className={hint}>{prefs.model ? '独立配置' : '使用系统全局默认'} · {provider || '默认供应商'} / {model || '服务端默认模型'}</p>
-      {!loading && model && !valid && <p className="text-xs text-amber-500">当前列表中未找到该模型，请检查供应商或重新选择。</p>}
+      {isAcpAgent ? (
+        <AcpModelPicker
+          catalogue={acpCatalogue}
+          value={prefs.model}
+          onChange={nextModel => change({model: nextModel, provider: '', effort: ''})}
+          label=""
+          open={acpPickerOpen}
+          onOpenChange={setAcpPickerOpen}
+        />
+      ) : (
+        <ModelSelector className="settings-model" providerModels={available} disabled={loading} selectedModel={model} selectedProvider={provider}
+          dropdownUpward={false} onChange={(model,provider)=>change({model,provider,effort:''})}/>
+      )}
+      <p className={hint}>
+        {isAcpAgent
+          ? `${prefs.model ? '独立配置' : '使用 Agent 默认'} · ${selectedAgent?.display_name || selectedAgent?.name} / ${prefs.model || acpCatalogue?.default_model || '默认模型'}`
+          : `${prefs.model ? '独立配置' : '使用系统全局默认'} · ${provider || '默认供应商'} / ${model || '服务端默认模型'}`}
+      </p>
+      {!isAcpAgent && !loading && model && !valid && <p className="text-xs text-amber-500">当前列表中未找到该模型，请检查供应商或重新选择。</p>}
+      {isAcpAgent && acpCatalogue?.available && prefs.model && !valid && <p className="text-xs text-amber-500">当前外部 Agent 列表中未找到该模型，请重新选择。</p>}
       <label className="voice-row">推理强度<select disabled={!levels.length && !prefs.effort} value={prefs.effort} onChange={e=>change({effort:e.target.value})}>
         <option value="">模型默认</option>
         {prefs.effort && !levels.includes(prefs.effort) && <option disabled value={prefs.effort}>{prefs.effort}（不可用）</option>}
         {levels.map(level=><option key={level} value={level}>{level}</option>)}
       </select></label>
-      <label className="voice-row">默认 Agent<select value={prefs.agent} onChange={e=>change({agent:e.target.value})}>
+      <label className="voice-row">默认 Agent<select value={prefs.agent} onChange={e=>handleAgentChange(e.target.value)}>
         <option value="default">默认助手</option>
         {prefs.agent !== 'default' && !agents.some(a=>a.name===prefs.agent) && <option disabled value={prefs.agent}>{prefs.agent}（不可用）</option>}
         {agents.map(a=><option key={a.name} value={a.name}>{a.display_name || a.name}</option>)}

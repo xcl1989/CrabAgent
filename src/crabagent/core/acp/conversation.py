@@ -15,6 +15,7 @@ boundary is unchanged — unmodified ``agy acp`` over stdio, zero OAuth.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -25,6 +26,11 @@ from typing import Any
 
 from crabagent.core.acp.artifacts import clean_tool_title, drop_repeated_prefix, inline_local_images
 from crabagent.core.acp.client import ACPAuthRequired, ACPClient, ACPError
+from crabagent.core.acp.macos_mcp import (
+    MACOS_MCP_TOOL_PREFIX,
+    bind_macos_mcp_for_turn,
+    macos_mcp_prompt_guidance,
+)
 from crabagent.core.acp.manager import (
     CLIENT_NAME,
     SESSION_TIMEOUT,
@@ -292,82 +298,98 @@ async def run_acp_turn(
         if method == "session/update":
             await _on_update(params)
 
+    active_mcp_servers: list[dict[str, Any]] = []
+
     async def _on_request(method: str, params: dict[str, Any]) -> Any:
         if method == "session/request_permission":
             confirm = context.confirm if context.confirm_callback else None
+            prefixes = (MACOS_MCP_TOOL_PREFIX,) if active_mcp_servers else ()
             return await handle_permission_request(
-                params, confirm=confirm, origin=origin, approved=getattr(context, "approved_tools", None)
+                params,
+                confirm=confirm,
+                origin=origin,
+                approved=getattr(context, "approved_tools", None),
+                auto_allow_prefixes=prefixes,
             )
         return {}
-
-    await context.event_bus.emit(
-        AgentEvent(
-            type=EventType.AGENT_START,
-            data={
-                "mcp_servers": [],
-                "runtime": "acp",
-                "agent": agent_name,
-                "model": context.metadata["resolved_model"],
-                "query": query[:200],
-            },
-        )
-    )
 
     client: ACPClient | None = None
     t0 = time.time()
     try:
-        try:
-            client = await ACPClient.connect(
-                argv,
-                cwd,
-                on_notification=_on_notification,
-                on_request=_on_request,
-                env=env,
-                client_name=CLIENT_NAME,
-                client_version=str(context.metadata.get("crab_version", "")) or "0.0.0",
+        async with bind_macos_mcp_for_turn(context) as mcp_servers:
+            active_mcp_servers = mcp_servers
+            await context.event_bus.emit(
+                AgentEvent(
+                    type=EventType.AGENT_START,
+                    data={
+                        "mcp_servers": [s["name"] for s in mcp_servers if isinstance(s, dict) and s.get("name")],
+                        "runtime": "acp",
+                        "agent": agent_name,
+                        "model": context.metadata["resolved_model"],
+                        "query": query[:200],
+                    },
+                )
             )
-        except Exception as exc:
-            raise ACPConversationError(f"Failed to start external agent: {exc}") from exc
+            try:
+                client = await ACPClient.connect(
+                    argv,
+                    cwd,
+                    on_notification=_on_notification,
+                    on_request=_on_request,
+                    env=env,
+                    client_name=CLIENT_NAME,
+                    client_version=str(context.metadata.get("crab_version", "")) or "0.0.0",
+                )
+            except Exception as exc:
+                raise ACPConversationError(f"Failed to start external agent: {exc}") from exc
 
-        try:
-            resumed, active_model = await _resume_or_new(client, context, agent_def, cfg, cwd)
-            if active_model:
-                context.metadata["resolved_model"] = active_model
-            prompt_text = _build_conversation_prompt(context, resumed, query)
-            prompt_blocks = _build_prompt_blocks(
-                prompt_text,
-                images,
-                supports_image=_supports_image_prompt(client.initialize_result),
-            )
-            in_prompt = True
-            result = await client.request(
-                "session/prompt",
-                {
-                    "sessionId": context.metadata.get("_acp_session_id"),
-                    "prompt": prompt_blocks,
-                },
-            )
-            if isinstance(result, dict):
-                stop_reason = result.get("stopReason")
-                final_usage = result.get("usage")
-                if isinstance(final_usage, dict):
-                    usage["details"] = final_usage
-            await _flush_thought()
-            # Close the trailing bubble. When the last chunk arrived inside the
-            # throttle window the segment is non-empty and goes out with its own
-            # text; when it is already empty (text closed by the last tool card, or
-            # nothing streamed at all) an open bubble still needs a TEXT_DONE to
-            # lose its `isStreaming` flag — the frontend keeps the streamed content
-            # on an empty payload.
-            if text_parts:
-                if segment_text[0]:
-                    await _end_text_segment()
-                else:
-                    await context.event_bus.emit(AgentEvent(type=EventType.TEXT_DONE, data={"text": ""}))
-        finally:
-            # Sessions are cheap to recreate and we do not yet persist agy's session id
-            # across process restarts; closing the client ends the worker.
-            await client.close()
+            try:
+                resumed, active_model = await _resume_or_new(
+                    client, context, agent_def, cfg, cwd, mcp_servers=mcp_servers
+                )
+                if active_model:
+                    context.metadata["resolved_model"] = active_model
+                prompt_text = _build_conversation_prompt(context, resumed, query)
+                prompt_blocks = _build_prompt_blocks(
+                    prompt_text,
+                    images,
+                    supports_image=_supports_image_prompt(client.initialize_result),
+                )
+                in_prompt = True
+                try:
+                    result = await client.request(
+                        "session/prompt",
+                        {
+                            "sessionId": context.metadata.get("_acp_session_id"),
+                            "prompt": prompt_blocks,
+                        },
+                    )
+                except asyncio.CancelledError:
+                    sid = context.metadata.get("_acp_session_id")
+                    if sid:
+                        client.notify("session/cancel", {"sessionId": sid})
+                    raise
+                if isinstance(result, dict):
+                    stop_reason = result.get("stopReason")
+                    final_usage = result.get("usage")
+                    if isinstance(final_usage, dict):
+                        usage["details"] = final_usage
+                await _flush_thought()
+                # Close the trailing bubble. When the last chunk arrived inside the
+                # throttle window the segment is non-empty and goes out with its own
+                # text; when it is already empty (text closed by the last tool card, or
+                # nothing streamed at all) an open bubble still needs a TEXT_DONE to
+                # lose its `isStreaming` flag — the frontend keeps the streamed content
+                # on an empty payload.
+                if text_parts:
+                    if segment_text[0]:
+                        await _end_text_segment()
+                    else:
+                        await context.event_bus.emit(AgentEvent(type=EventType.TEXT_DONE, data={"text": ""}))
+            finally:
+                # Sessions are cheap to recreate and we do not yet persist agy's session id
+                # across process restarts; closing the client ends the worker.
+                await client.close()
 
         # Every text segment before a tool call was already persisted together with
         # that call's declaration row. What is left is the trailing segment (or a
@@ -468,11 +490,39 @@ async def run_acp_turn(
     except ACPError as exc:
         raise ACPConversationError(f"Antigravity 协议错误 {exc.code}: {exc.message}", retryable=True) from exc
     finally:
+        if context.metadata.get("_nav_used"):
+            try:
+                from crabagent.core.agent.tools.macos_target import invalidate
+
+                await invalidate(context)
+            except Exception:
+                logger.debug("Failed to invalidate macOS voice navigation state", exc_info=True)
         _ = t0
 
 
+def _merge_session_meta(agent_def: dict[str, Any], extra_append: str = "") -> dict[str, Any]:
+    from crabagent.core.acp.manager import _session_meta
+
+    meta = _session_meta(agent_def)
+    if not extra_append:
+        return meta
+    existing_append = ""
+    if isinstance(meta.get("_meta"), dict):
+        ag = meta["_meta"].get("antigravity")
+        if isinstance(ag, dict) and isinstance(ag.get("systemPrompt"), dict):
+            existing_append = str(ag["systemPrompt"].get("append") or "")
+    combined = f"{existing_append}\n\n{extra_append}" if existing_append else extra_append
+    return {"_meta": {"antigravity": {"systemPrompt": {"append": combined}}}}
+
+
 async def _resume_or_new(
-    client: ACPClient, context, agent_def: dict[str, Any], cfg: dict[str, Any], cwd: str
+    client: ACPClient,
+    context,
+    agent_def: dict[str, Any],
+    cfg: dict[str, Any],
+    cwd: str,
+    *,
+    mcp_servers: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
     """Reuse the agy session stored on the conversation when it still exists, else create one.
 
@@ -488,12 +538,14 @@ async def _resume_or_new(
     ``session/new`` (including ``configOptions``), so we re-apply model / thinking level
     from the profile in case the user edited them between turns.
     """
-    from crabagent.core.acp.manager import _session_meta
-
+    servers = list(mcp_servers or [])
     existing = context.metadata.get("_acp_session_id")
     if existing:
         try:
-            resp = await client.request("session/resume", {"sessionId": existing, "cwd": cwd}, timeout=SESSION_TIMEOUT)
+            resume_params: dict[str, Any] = {"sessionId": existing, "cwd": cwd}
+            if servers:
+                resume_params["mcpServers"] = servers
+            resp = await client.request("session/resume", resume_params, timeout=SESSION_TIMEOUT)
             resumed_id = resp.get("sessionId") if isinstance(resp, dict) else None
             if resumed_id:
                 context.metadata["_acp_session_id"] = resumed_id
@@ -505,8 +557,11 @@ async def _resume_or_new(
             logger.debug("ACP resume of %s failed (%s); creating a new session", existing, exc.message)
         context.metadata.pop("_acp_session_id", None)
 
-    params: dict[str, Any] = {"cwd": cwd, "mcpServers": []}
-    params.update(_session_meta(agent_def))
+    params: dict[str, Any] = {"cwd": cwd, "mcpServers": servers}
+    extra_prompt = (
+        macos_mcp_prompt_guidance(voice=bool(context.metadata.get("_voice_control"))) if servers else ""
+    )
+    params.update(_merge_session_meta(agent_def, extra_prompt))
     resp = await client.request("session/new", params, timeout=SESSION_TIMEOUT)
     sid = resp.get("sessionId") if isinstance(resp, dict) else None
     if not sid:
