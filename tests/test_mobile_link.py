@@ -642,3 +642,24 @@ async def test_mobile_web_fetch_scrapes_public_url_and_blocks_private_hosts(db, 
                 user=user,
             )
         assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_files_upload_handles_duplicate_names_without_conflict(db, tmp_path, monkeypatch):
+    import io
+    from pathlib import Path
+
+    from starlette.datastructures import UploadFile
+
+    from crabagent.serve.api import files as files_api
+
+    user = await _user(db)
+    monkeypatch.setattr(files_api, "_get_uploads_dir", lambda _uid: tmp_path)
+
+    r1 = await files_api.upload_file(file=UploadFile(filename="notes.pdf", file=io.BytesIO(b"v1")), user=user)
+    r2 = await files_api.upload_file(file=UploadFile(filename="notes.pdf", file=io.BytesIO(b"v2")), user=user)
+    r3 = await files_api.upload_file(file=UploadFile(filename="notes.pdf", file=io.BytesIO(b"v3")), user=user)
+
+    paths = [Path(r["path"]) for r in (r1, r2, r3)]
+    assert len(set(paths)) == 3
+    assert [p.read_bytes() for p in paths] == [b"v1", b"v2", b"v3"]

@@ -162,13 +162,7 @@ final class BackgroundRunManager {
         continuedTask.progress.totalUnitCount = 100
         continuedTask.progress.completedUnitCount = 10
 
-        continuedTask.expirationHandler = { @Sendable [weak self] in
-            _Concurrency.Task { @MainActor [weak self] in
-                guard let self, let expired = self.active[tokenID] else { return }
-                expired.onExpire?()
-                self.end(tokenID, success: false)
-            }
-        }
+        continuedTask.expirationHandler = Self.makeExpirationHandler(manager: self, tokenID: tokenID)
 
         token.finishContinued = { success in
             continuedTask.progress.completedUnitCount = 100
@@ -190,9 +184,26 @@ final class BackgroundRunManager {
         active[tokenID] = token
     }
 
+    /// Build the non-Sendable ObjC expiration callback outside `@MainActor`
+    /// isolation so BGTaskScheduler can invoke it on any queue without tripping
+    /// Swift 6's main-actor executor assertion.
+    private nonisolated static func makeExpirationHandler(
+        manager: BackgroundRunManager,
+        tokenID: UUID
+    ) -> () -> Void {
+        { [weak manager] in
+            _Concurrency.Task { @MainActor [weak manager] in
+                guard let manager, let expired = manager.active[tokenID] else { return }
+                expired.onExpire?()
+                manager.end(tokenID, success: false)
+            }
+        }
+    }
+
     private func postBackgroundDoneNotification(title: String, body: String) {
-        let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings { settings in
+        _Concurrency.Task {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
             guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else {
                 return
             }
@@ -205,7 +216,7 @@ final class BackgroundRunManager {
                 content: content,
                 trigger: nil
             )
-            center.add(req)
+            try? await center.add(req)
         }
     }
 }

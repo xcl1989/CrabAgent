@@ -134,7 +134,7 @@ private struct ShareSheet: View {
         return openAfterShare ? "保存并打开" : "保存"
     }
 
-    private static let kindPriority: [ShareInbox.Kind] = [.pdf, .docx, .xlsx, .pptx, .eml, .image, .url, .text]
+    private nonisolated static let kindPriority: [ShareInbox.Kind] = [.pdf, .docx, .xlsx, .pptx, .eml, .image, .url, .text]
 
     private func loadPreview() async {
         let items = context?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
@@ -154,24 +154,15 @@ private struct ShareSheet: View {
             previewKindLabel = Self.label(for: kind)
             previewTitle = provider.suggestedName ?? "分享的\(Self.label(for: kind))"
             if kind == .url, provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-                if let url = await Self.loadURL(from: provider) {
+                if let url = await Self.loadURL(from: ItemProviderBox(provider)) {
                     previewTitle = items.first?.attributedTitle?.string ?? url.host ?? "网页链接"
                     previewTextSnippet = url.absoluteString
                 }
             } else if kind == .text, provider.canLoadObject(ofClass: NSString.self) {
-                let snippet: String? = await withCheckedContinuation { continuation in
-                    _ = provider.loadObject(ofClass: NSString.self) { object, _ in
-                        continuation.resume(returning: object as? String)
-                    }
-                }
+                let snippet = await Self.loadPreviewString(from: ItemProviderBox(provider))
                 if let snippet { previewTextSnippet = String(snippet.prefix(160)) }
             } else if kind == .image, provider.canLoadObject(ofClass: UIImage.self) {
-                let image: UIImage? = await withCheckedContinuation { continuation in
-                    _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
-                        continuation.resume(returning: object as? UIImage)
-                    }
-                }
-                previewImage = image
+                previewImage = await Self.loadPreviewImage(from: ItemProviderBox(provider))
             }
             return
         }
@@ -192,7 +183,10 @@ private struct ShareSheet: View {
 
     private static func finish(_ context: NSExtensionContext?) {
         if ShareOpenPreference.enabled, let url = URL(string: ShareOpenPreference.scheme) {
-            context?.open(url) { _ in context?.completeRequest(returningItems: nil) }
+            Task { @MainActor in
+                _ = await context?.open(url)
+                context?.completeRequest(returningItems: nil)
+            }
             return
         }
         context?.completeRequest(returningItems: nil)
@@ -212,7 +206,7 @@ private struct ShareSheet: View {
                 var payloads: [ShareInbox.BatchPayload] = []
                 let fallbackTitle = items.first?.attributedTitle?.string
                 for (index, provider) in capped.enumerated() {
-                    if let payload = try await Self.extractPayload(provider, index: index, fallbackTitle: fallbackTitle) {
+                    if let payload = try await Self.extractPayload(ItemProviderBox(provider), index: index, fallbackTitle: fallbackTitle) {
                         payloads.append(payload)
                     }
                 }
@@ -233,9 +227,30 @@ private struct ShareSheet: View {
         }
     }
 
-    private static func loadURL(from provider: NSItemProvider) async -> URL? {
+    private final class ItemProviderBox: @unchecked Sendable {
+        let provider: NSItemProvider
+        init(_ provider: NSItemProvider) { self.provider = provider }
+    }
+
+    private nonisolated static func loadPreviewString(from box: ItemProviderBox) async -> String? {
         await withCheckedContinuation { continuation in
-            _ = provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+            _ = box.provider.loadObject(ofClass: NSString.self) { object, _ in
+                continuation.resume(returning: object as? String)
+            }
+        }
+    }
+
+    private nonisolated static func loadPreviewImage(from box: ItemProviderBox) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            _ = box.provider.loadObject(ofClass: UIImage.self) { object, _ in
+                continuation.resume(returning: object as? UIImage)
+            }
+        }
+    }
+
+    private nonisolated static func loadURL(from box: ItemProviderBox) async -> URL? {
+        await withCheckedContinuation { continuation in
+            box.provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
                 if let url = item as? URL {
                     continuation.resume(returning: url)
                 } else if let str = item as? String, let url = URL(string: str) {
@@ -249,17 +264,18 @@ private struct ShareSheet: View {
         }
     }
 
-    private static func extractPayload(
-        _ provider: NSItemProvider,
+    private nonisolated static func extractPayload(
+        _ box: ItemProviderBox,
         index: Int,
         fallbackTitle: String?
     ) async throws -> ShareInbox.BatchPayload? {
+        let provider = box.provider
         let types = provider.registeredTypeIdentifiers.compactMap(UTType.init)
         for kind in Self.kindPriority {
             guard let type = types.first(where: { ShareInbox.Kind(type: $0) == kind }) else { continue }
             let name = provider.suggestedName
             if kind == .url {
-                guard let url = await loadURL(from: provider),
+                guard let url = await loadURL(from: box),
                       let scheme = url.scheme?.lowercased(),
                       scheme == "http" || scheme == "https" else { continue }
                 let title = name ?? fallbackTitle ?? url.host ?? "网页"

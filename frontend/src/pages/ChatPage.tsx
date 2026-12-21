@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useVoiceAssistant, useVoiceDestination } from "../components/VoiceAssistant";
 import ChatInput from "../components/ChatInput";
@@ -38,18 +38,11 @@ import {
 } from "../api/agents";
 import SessionList from "../components/SessionList";
 import ChatPanel from "../components/ChatPanel";
-import ProviderPanel from "../components/ProviderPanel";
-import McpServerPanel from "../components/McpServerPanel";
 import McpStatusBar from "../components/McpStatusBar";
 import BranchSelector from "../components/BranchSelector";
 import FileBrowser from "../components/FileBrowser";
-import TodoWidget from "../components/TodoWidget";
 import NotificationBell from "../components/NotificationBell";
 import FloatingMenu from "../components/ui/FloatingMenu";
-import { ScheduledTaskPanel } from "../components/ScheduledTaskPanel";
-import TaskPanel from "../components/TaskPanel";
-import EmailPanel from "../components/EmailPanel";
-import SkillsPanel from "../components/SkillsPanel";
 import { AgentRunBoard } from "../components/AgentRunBoard";
 import { SessionStatsBar } from "../components/SessionStatsBar";
 import { DelegateModal } from "../components/DelegateModal";
@@ -65,8 +58,7 @@ import { useModelSelector } from "../hooks/useModelSelector";
 import { cn } from "../lib/cn";
 import { sendWithLocale } from "../lib/localeSend";
 import { reasoningOptions, effectiveEffort } from "../lib/reasoningEffort";
-import { dbMessagesToChat } from "../lib/messageTransforms";
-import { DocumentPanel, DocState } from "../components/DocumentPanel";
+import type { DocState } from "../components/DocumentPanel";
 import { DocOpEvent } from "../components/DocumentTimeline";
 import { CodePanel } from "../components/CodePanel";
 import { PrototypePanel } from "../components/PrototypePanel";
@@ -75,6 +67,18 @@ import { MarkdownPanel } from "../components/MarkdownPanel";
 import BrowserPanel from "../components/BrowserPanel";
 import { SSEEvent } from "../api/events";
 import * as documentsApi from "../api/documents";
+
+const ProviderPanel = lazy(() => import("../components/ProviderPanel"));
+const McpServerPanel = lazy(() => import("../components/McpServerPanel"));
+const ScheduledTaskPanel = lazy(() => import("../components/ScheduledTaskPanel").then(m => ({ default: m.ScheduledTaskPanel })));
+const TaskPanel = lazy(() => import("../components/TaskPanel"));
+const EmailPanel = lazy(() => import("../components/EmailPanel"));
+const SkillsPanel = lazy(() => import("../components/SkillsPanel"));
+const LazyDocumentPanel = lazy(() => import("../components/DocumentPanel").then(m => ({ default: m.DocumentPanel })));
+function DocumentPanel(props: React.ComponentProps<typeof LazyDocumentPanel>) {
+  return <Suspense fallback={<Loader2 className="m-auto animate-spin" />}><LazyDocumentPanel {...props} /></Suspense>;
+}
+
 
 interface Props {
 }
@@ -102,7 +106,7 @@ const STARTER_PROMPTS = [
   { icon: <MessageSquare size={14} />, labelKey: "chat.writeDocLabel", promptKey: "chat.writeDocPrompt" },
 ];
 
-export default function ChatPage({ onActiveSessionChange, onCollaborationChange, onActiveBranchChange, enterBrowserSignal, onVerifyAntigravity }: { onActiveSessionChange?: (sessionId: string | null) => void; onCollaborationChange?: (enabled: boolean) => void; onActiveBranchChange?: (branch: string) => void; enterBrowserSignal?: number; onVerifyAntigravity?: () => void }) {
+export default function ChatPage({ visible = true, onActiveSessionChange, onCollaborationChange, onActiveBranchChange, enterBrowserSignal, onVerifyAntigravity }: { visible?: boolean; onActiveSessionChange?: (sessionId: string | null) => void; onCollaborationChange?: (enabled: boolean) => void; onActiveBranchChange?: (branch: string) => void; enterBrowserSignal?: number; onVerifyAntigravity?: () => void }) {
   const { t, i18n } = useTranslation();
   const [workspace, setWorkspace] = useState<string>("");
   const [goal, setGoal] = useState<GoalData | null>(null);
@@ -416,12 +420,11 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     setMessages,
     sending,
     setSending,
-    loadingMessages,
+    loadingMessages, hasOlder, loadingOlder, loadOlder, compressActive,
     connected,
     activeBranch,
     replaying,
     replayProgress,
-    todoRefreshKey,
     activeMonitors,
     selectSession,
     newSession,
@@ -1444,9 +1447,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
     setCompressing(true);
     setCompressionError("");
     try {
-      await sessionsApi.compressSession(activeSession.session_id, compressionModel, compressionProvider);
-      const refreshed = await sessionsApi.getMessages(activeSession.session_id);
-      setMessages(dbMessagesToChat(refreshed));
+      if (!await compressActive(compressionModel, compressionProvider)) return;
       setShowCompression(false);
     } catch (err) {
       setCompressionError(err instanceof Error ? err.message : t("compression.failed"));
@@ -1548,7 +1549,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
                     onRetry={handleRetryLast}
                     onEditMessage={handleEditMessage}
                     replaying={replaying}
-                    loadingMessages={loadingMessages}
+                    loadingMessages={loadingMessages} hasOlder={hasOlder} loadingOlder={loadingOlder} loadOlder={loadOlder}
                     externalSubAgentId={viewingSubAgent}
                     onSubAgentModalClose={handleSubAgentModalClose}
                     getSubAgentContent={getSubAgentContent}
@@ -2091,7 +2092,7 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
               onRetry={handleRetryLast}
               onEditMessage={handleEditMessage}
               replaying={replaying}
-              loadingMessages={loadingMessages}
+              loadingMessages={loadingMessages} hasOlder={hasOlder} loadingOlder={loadingOlder} loadOlder={loadOlder}
               externalSubAgentId={viewingSubAgent}
               onSubAgentModalClose={handleSubAgentModalClose}
               getSubAgentContent={getSubAgentContent}
@@ -2482,13 +2483,8 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         onTaskClick={(t) => setViewingSubAgent(t.subId)}
       />
 
-      <TodoWidget
-        sessionId={activeSession?.session_id || null}
-        refreshKey={todoRefreshKey}
-      />
-
       {/* No provider onboarding modal (dismissible so users can still open Settings or ACP Agents) */}
-      {!providersLoading && providers.length === 0 && !showProviders && !noProviderDismissed && (
+      {visible && !providersLoading && providers.length === 0 && !showProviders && !noProviderDismissed && (
         <Modal
           open={true}
           onOpenChange={(open) => { if (!open) setNoProviderDismissed(true); }}
@@ -2515,50 +2511,52 @@ export default function ChatPage({ onActiveSessionChange, onCollaborationChange,
         </Modal>
       )}
 
-      {showProviders && (
-        <ProviderPanel
-          providers={providers}
-          catalog={catalog}
-          onClose={() => setShowProviders(false)}
-          onRefresh={() => {
-            refreshProviders();
-          }}
-        />
-      )}
+      <Suspense fallback={<Loader2 role="status" className="fixed inset-0 m-auto animate-spin" />}>
+        {showProviders && (
+          <ProviderPanel
+            providers={providers}
+            catalog={catalog}
+            onClose={() => setShowProviders(false)}
+            onRefresh={() => {
+              refreshProviders();
+            }}
+          />
+        )}
 
-      {showMcpServers && (
-        <McpServerPanel
-          servers={mcpServers}
-          status={mcpStatus}
-          onClose={() => setShowMcpServers(false)}
-          onRefresh={() => {
-            mcpServersApi.listMcpServers().then(setMcpServers);
-            mcpServersApi.getMcpStatus().then(setMcpStatus);
-          }}
-        />
-      )}
+        {showMcpServers && (
+          <McpServerPanel
+            servers={mcpServers}
+            status={mcpStatus}
+            onClose={() => setShowMcpServers(false)}
+            onRefresh={() => {
+              mcpServersApi.listMcpServers().then(setMcpServers);
+              mcpServersApi.getMcpStatus().then(setMcpStatus);
+            }}
+          />
+        )}
 
-      {showScheduledTasks && (
-        <ScheduledTaskPanel
-          onClose={() => setShowScheduledTasks(false)}
-          onSwitchSession={handleExternalOpenSession}
-        />
-      )}
+        {showScheduledTasks && (
+          <ScheduledTaskPanel
+            onClose={() => setShowScheduledTasks(false)}
+            onSwitchSession={handleExternalOpenSession}
+          />
+        )}
 
-      {showTasks && (
-        <TaskPanel
-          onClose={() => setShowTasks(false)}
-          onSwitchSession={handleExternalOpenSession}
-        />
-      )}
+        {showTasks && (
+          <TaskPanel
+            onClose={() => setShowTasks(false)}
+            onSwitchSession={handleExternalOpenSession}
+          />
+        )}
 
-      {showEmail && (
-        <EmailPanel
-          onClose={() => setShowEmail(false)}
-        />
-      )}
+        {showEmail && (
+          <EmailPanel
+            onClose={() => setShowEmail(false)}
+          />
+        )}
 
-      {showSkills && <SkillsPanel onClose={() => setShowSkills(false)} />}
+        {showSkills && <SkillsPanel onClose={() => setShowSkills(false)} />}
+      </Suspense>
 
       {activeSession && <GoalComposer open={goalComposerOpen} goal={goal} onOpenChange={setGoalComposerOpen} onSubmit={saveGoal} />}
       {activeSession && <GoalTimeline open={goalTimelineOpen} sessionId={activeSession.session_id} goal={goal} onOpenChange={setGoalTimelineOpen} />}

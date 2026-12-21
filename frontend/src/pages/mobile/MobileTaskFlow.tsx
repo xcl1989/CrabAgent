@@ -1,19 +1,17 @@
-/**
- * MobileTaskFlow — /m 首页任务流（屏 1）。
- *
- * 三个区块，全部复用现有 API，零后端改动：
- *  1. 等你处理 — GET /task-requests?status=pending（approval / choice / input / human_step / review）
- *     决策走 POST /task-requests/{key}/approve | /reject（answer 用于 choice/input 回答）
- *  2. 运行中  — GET /agents/monitor（含浏览器协作外的所有活跃 Agent 会话）
- *  3. 待办任务 — GET /tasks?status=pending
- *
- * 10s 轮询 + visibilitychange 刷新；收到深链 request_key 时高亮对应卡片。
- */
-import { useCallback, useEffect, useState } from "react";
+/** The visible task tab polls one snapshot; decisions still use the original endpoints. */
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { api } from "../../api/client";
-import { getAgentMonitor, AgentMonitorInfo } from "../../api/monitor";
-import { listTasks, Task } from "../../api/tasks";
+import { api, ApiError } from "../../api/client";
+import type { AgentMonitorInfo } from "../../api/monitor";
+import type { Task } from "../../api/tasks";
+import { dashboardDelay, useVisiblePoll } from "./useVisiblePoll";
+
+interface Dashboard {
+  requests?: TaskRequestItem[];
+  running?: AgentMonitorInfo[];
+  tasks?: Task[];
+  errors: string[];
+}
 
 export interface TaskRequestItem {
   request_key: string;
@@ -31,6 +29,8 @@ export interface TaskRequestItem {
 }
 
 interface Props {
+  active: boolean;
+  onHealth: (ok: boolean) => void;
   /** 深链带来的 request_key（#/m/approve/<key>），用于置顶高亮 */
   focusKey?: string;
   onOpenSession: (sessionId: string) => void;
@@ -66,7 +66,7 @@ function waitedLabel(iso: string | null): string {
   return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}`;
 }
 
-export function MobileTaskFlow({ focusKey, onOpenSession }: Props) {
+export function MobileTaskFlow({ active, onHealth, focusKey, onOpenSession }: Props) {
   const { t } = useTranslation();
   const [requests, setRequests] = useState<TaskRequestItem[]>([]);
   const [running, setRunning] = useState<AgentMonitorInfo[]>([]);
@@ -75,28 +75,38 @@ export function MobileTaskFlow({ focusKey, onOpenSession }: Props) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  const fetchAll = useCallback(async () => {
-    const [reqRes, runRes, taskRes] = await Promise.allSettled([
-      api.get<{ requests: TaskRequestItem[] }>("/task-requests", { status: "pending" }),
-      getAgentMonitor(),
-      listTasks("pending"),
-    ]);
-    if (reqRes.status === "fulfilled") setRequests(reqRes.value.requests ?? []);
-    if (runRes.status === "fulfilled") setRunning(runRes.value ?? []);
-    if (taskRes.status === "fulfilled") setTasks(taskRes.value ?? []);
+  const [incomplete, setIncomplete] = useState(false);
+  const idle = useRef(0);
+  const poll = useCallback(async (signal: AbortSignal) => {
+    let data: Dashboard;
+    try {
+      data = await api.get<Dashboard>("/mobile/dashboard", undefined,
+        AbortSignal.any([signal, AbortSignal.timeout(15000)]));
+    } catch (error) {
+      if (!signal.aborted) {
+        onHealth(error instanceof ApiError);
+        setIncomplete(true);
+      }
+      throw error;
+    }
+    if (signal.aborted) return 0;
+    onHealth(true);
+    if (data.requests) setRequests(data.requests);
+    if (data.running) setRunning(data.running);
+    if (data.tasks) setTasks(data.tasks);
+    setIncomplete(data.errors.length > 0);
     setLoaded(true);
-  }, []);
-
+    if (data.errors.length) throw new Error("Incomplete dashboard");
+    const busy = Boolean(data.running?.length || data.requests?.length || data.tasks?.some(t => t.status === "in_progress"));
+    idle.current = busy ? 0 : idle.current + 1;
+    return dashboardDelay(busy, idle.current);
+  }, [onHealth]);
+  const fetchAll = useVisiblePoll(active, poll);
+  const lastFocus = useRef({ active, focusKey });
   useEffect(() => {
-    void fetchAll();
-    const timer = setInterval(() => void fetchAll(), 10000);
-    const onVisible = () => document.visibilityState === "visible" && void fetchAll();
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [fetchAll]);
+    if (active && lastFocus.current.active && focusKey && lastFocus.current.focusKey !== focusKey) fetchAll();
+    lastFocus.current = { active, focusKey };
+  }, [focusKey, active, fetchAll]);
 
   const decide = useCallback(
     async (key: string, decision: "approve" | "reject", answer?: string) => {
@@ -106,8 +116,8 @@ export function MobileTaskFlow({ focusKey, onOpenSession }: Props) {
         setRequests((prev) => prev.filter((r) => r.request_key !== key));
       } catch {
         // 决策失败（409 资源变更 / 已过期）— 刷新拿最新状态
-        void fetchAll();
       } finally {
+        fetchAll();
         setBusyKey(null);
       }
     },
@@ -116,12 +126,13 @@ export function MobileTaskFlow({ focusKey, onOpenSession }: Props) {
 
   return (
     <div className="flex flex-col gap-5 px-4 pt-3 pb-24">
+      {incomplete && <button className="text-sm text-amber-400" onClick={fetchAll}>{t("mobile.retryDashboard")}</button>}
       {/* ── 等你处理 ── */}
       <section>
         <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 mb-2">
           {t("mobile.awaiting", { count: requests.length })}
         </h2>
-        {loaded && requests.length === 0 && (
+        {loaded && !incomplete && requests.length === 0 && (
           <p className="text-[13px] text-zinc-600 px-1">{t("mobile.noPending")}</p>
         )}
         {requests.map((r) => {
@@ -232,7 +243,7 @@ export function MobileTaskFlow({ focusKey, onOpenSession }: Props) {
             <p className="text-[12px] text-zinc-500 mt-1">{a.model}</p>
           </button>
         ))}
-        {loaded && running.length === 0 && (
+        {loaded && !incomplete && running.length === 0 && (
           <p className="text-[13px] text-zinc-600 px-1">{t("mobile.noRunning")}</p>
         )}
       </section>

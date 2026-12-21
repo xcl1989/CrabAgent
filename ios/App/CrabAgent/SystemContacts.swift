@@ -64,14 +64,20 @@ final class SystemContacts: ContactSearching {
     }
 
     func requestAccess() async -> Bool {
+        let granted = await Self.requestContactsAccessOffMain()
+        refreshAuthorization()
+        return granted || isAuthorizedForContacts
+    }
+
+    /// `nonisolated` on purpose: TCC invokes `CNContactStore.requestAccess`'s
+    /// completion handler on a background queue.
+    private nonisolated static func requestContactsAccessOffMain() async -> Bool {
         let store = CNContactStore()
-        let granted: Bool = await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             store.requestAccess(for: .contacts) { ok, _ in
                 continuation.resume(returning: ok)
             }
         }
-        refreshAuthorization()
-        return granted || isAuthorizedForContacts
     }
 
     func searchContacts(query: String, limit: Int) async throws -> [ContactMatch] {

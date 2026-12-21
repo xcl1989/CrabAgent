@@ -799,17 +799,17 @@ async def upload_file(
 
     uploads_dir = _get_uploads_dir(user.id)
 
-    # Sanitize filename — prevent path traversal
-    safe_name = Path(file.filename).name
+    # Sanitize filename — prevent path traversal or empty/dot names
+    safe_name = Path(file.filename).name.strip()
+    if not safe_name or safe_name in {".", ".."}:
+        safe_name = "upload"
     dest = uploads_dir / safe_name
 
-    # Avoid overwriting: append timestamp suffix if file exists
+    # Avoid overwriting: append timestamp + random suffix if file exists
     if dest.exists():
         stem = dest.stem
         suffix = dest.suffix
-        import time as _time
-
-        dest = uploads_dir / f"{stem}_{int(_time.time())}{suffix}"
+        dest = uploads_dir / f"{stem}_{int(_time.time())}_{secrets.token_hex(3)}{suffix}"
 
     def _write_upload_bytes(target: Path, data: bytes) -> None:
         with target.open("xb") as stream:

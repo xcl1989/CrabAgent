@@ -131,12 +131,18 @@ public final class AppModel {
         }
     }
 
+    public static let transcriptPageSize = 100
+
     /// Persisted transcript of the active conversation (user/assistant
     /// text only; tool traffic is collapsed) followed by live items.
     public var transcript: [TranscriptItem] {
         _ = transcriptRevision
         return storedTranscript + liveItems
     }
+    /// Whether older messages exist before the currently loaded page.
+    public private(set) var hasOlderTranscript = false
+    public private(set) var isLoadingOlderTranscript = false
+    private var oldestLoadedSeq: UInt64?
     private var storedTranscript: [TranscriptItem] = []
 
     public var activeConversation: Conversation? {
@@ -237,28 +243,80 @@ public final class AppModel {
         await loadActive(conversationID)
     }
 
-    /// Re-read the active conversation's transcript and documents from the
-    /// store without clearing live items (used after a document is
-    /// unbound, where the transcript did not change).
+    /// Re-read the active conversation's loaded transcript window and documents
+    /// from the store without clearing live items or discarding previously
+    /// loaded older pages.
     public func reloadActive() async {
         guard let id = activeConversationID else { return }
-        let state = try? await work.read { state in
-            (transcript: state.transcript(conversationID: id), documents: state.documents(conversationID: id))
+        let oldest = oldestLoadedSeq
+        let pageSize = Self.transcriptPageSize
+        let state = try? await work.read { state -> (messages: [ConversationMessage], hasMore: Bool, documents: [ImportedDocument]) in
+            let docs = state.documents(conversationID: id)
+            if let oldest {
+                let all = state.transcript(conversationID: id)
+                let slice = all.filter { $0.seq >= oldest }
+                let hasMore = all.first.map { $0.seq < oldest } ?? false
+                return (slice, hasMore, docs)
+            }
+            let page = state.transcriptPage(conversationID: id, limit: pageSize)
+            return (page.messages, page.hasMore, docs)
         }
         guard id == activeConversationID else { return }
-        storedTranscript = Self.project(state?.transcript ?? [])
+        let msgs = state?.messages ?? []
+        oldestLoadedSeq = msgs.first?.seq
+        hasOlderTranscript = state?.hasMore ?? false
+        storedTranscript = Self.project(msgs)
         documents = state?.documents ?? []
         transcriptRevision &+= 1
+    }
+
+    /// Prepend one older page of persisted messages for the active conversation.
+    /// Returns `true` if older items were loaded.
+    @discardableResult
+    public func loadOlderTranscript() async -> Bool {
+        guard let id = activeConversationID,
+              hasOlderTranscript,
+              !isLoadingOlderTranscript,
+              let cursor = oldestLoadedSeq else { return false }
+        isLoadingOlderTranscript = true
+        defer { isLoadingOlderTranscript = false }
+        let pageSize = Self.transcriptPageSize
+        let page = try? await work.read { state in
+            state.transcriptPage(conversationID: id, beforeSeq: cursor, limit: pageSize)
+        }
+        guard id == activeConversationID, let page else { return false }
+        if let firstSeq = page.messages.first?.seq {
+            oldestLoadedSeq = firstSeq
+        }
+        hasOlderTranscript = page.hasMore
+        let olderItems = Self.project(page.messages)
+        guard !olderItems.isEmpty else {
+            transcriptRevision &+= 1
+            return false
+        }
+        let existingIDs = Set(storedTranscript.map(\.id))
+        let fresh = olderItems.filter { !existingIDs.contains($0.id) }
+        storedTranscript = fresh + storedTranscript
+        transcriptRevision &+= 1
+        return !fresh.isEmpty
     }
 
     private func loadActive(_ conversationID: String) async {
         activationRevision &+= 1
         let revision = activationRevision
+        let pageSize = Self.transcriptPageSize
         let state = try? await work.read { state in
-            (transcript: state.transcript(conversationID: conversationID), documents: state.documents(conversationID: conversationID))
+            (
+                page: state.transcriptPage(conversationID: conversationID, limit: pageSize),
+                documents: state.documents(conversationID: conversationID)
+            )
         }
         guard revision == activationRevision, !isRunning else { return }
-        storedTranscript = Self.project(state?.transcript ?? [])
+        let msgs = state?.page.messages ?? []
+        oldestLoadedSeq = msgs.first?.seq
+        hasOlderTranscript = state?.page.hasMore ?? false
+        isLoadingOlderTranscript = false
+        storedTranscript = Self.project(msgs)
         documents = state?.documents ?? []
         liveItems = []
         if let current = activeConversationID { drafts[current] = draft }

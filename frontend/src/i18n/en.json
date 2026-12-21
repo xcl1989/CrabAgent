@@ -17,6 +17,8 @@
     "logout": "Logout"
   },
   "common": {
+    "resetView": "Reset filters",
+    "clearQuery": "Clear search",
     "delete": "Delete",
     "save": "Save",
     "edit": "Edit",
@@ -128,6 +130,9 @@
     "loading": "Loading…"
   },
   "memory": {
+    "unfold": "Expand visible",
+    "fold": "Collapse visible",
+    "matches": "{{count}} memories",
     "title": "Memory",
     "teamKnowledge": "Team Knowledge",
     "lessons": "Lessons Learned",
@@ -399,6 +404,7 @@
     "noTask": "Working…"
   },
   "chatPanel": {
+    "older": "Load earlier messages",
     "toolRequiresPermission": "{{tool}} requires permission",
     "typeAnswer": "Type your answer…",
     "orCustomAnswer": "None of these fit? Type your own answer",
@@ -580,6 +586,11 @@
     "quotaAutoRefresh": "Refreshes every minute and when the window regains focus."
   },
   "agentsPage": {
+    "find": "Search name, ID or model",
+    "none": "No matching agents",
+    "allStatus": "All",
+    "enabledOnly": "Enabled",
+    "disabledOnly": "Disabled",
     "title": "Agent Team",
     "activeCount": "{{active}}/{{total}} active",
     "newAgent": "New Agent",
@@ -774,6 +785,13 @@
     "sectionPets": "Pets"
   },
   "usage": {
+    "summaryNav": "Overview",
+    "distributionNav": "Breakdown",
+    "lessRanks": "Show less",
+    "allRanks": "Show all ({{count}})",
+    "matches": "Loaded {{loaded}} of {{total}} sessions · {{matches}} matches",
+    "sessionSort": "Session order",
+    "detailError": "Could not load details. Retry",
     "heatmapTitle": "Yearly Usage Heatmap",
     "heatmapDaily": "Daily",
     "heatmapWeekly": "Weekly",
@@ -942,6 +960,7 @@
     "expandStarted": "Adding the missing actions. Keep the app open."
   },
   "mobile": {
+    "retryDashboard": "Some data may be outdated. Tap to refresh.",
     "awaiting": "Waiting for you ({{count}})",
     "noPending": "Nothing waiting on you 🎉",
     "running": "Running ({{count}})",

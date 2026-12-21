@@ -87,6 +87,9 @@ interface Props {
   onEditMessage?: (content: string) => void;
   replaying?: boolean;
   loadingMessages?: boolean;
+  hasOlder?: boolean;
+  loadingOlder?: boolean;
+  loadOlder?: (beforeCommit: () => void) => Promise<void>;
   externalSubAgentId?: string | null;
   onSubAgentModalClose?: () => void;
   getSubAgentContent?: (subId: string) => string;
@@ -138,7 +141,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       onRetry,
       onEditMessage,
       replaying,
-      loadingMessages,
+      loadingMessages, hasOlder, loadingOlder, loadOlder,
       externalSubAgentId,
       onSubAgentModalClose,
       getSubAgentContent,
@@ -249,6 +252,15 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       });
     }, [scrollToBottom]);
 
+    const prepend = useRef<{ height: number; top: number } | null>(null);
+    const fetchOlder = useCallback(() => {
+      if (!hasOlder || loadingOlder || replaying) return;
+      void loadOlder?.(() => {
+        const el = scrollRef.current;
+        if (el) prepend.current = { height: el.scrollHeight, top: el.scrollTop };
+      });
+    }, [hasOlder, loadingOlder, replaying, loadOlder]);
+
     /** onScroll: update pinning state. Ignores programmatic scrolls.
      *  During streaming, detects explicit upward scroll (scrollbar drag, keyboard,
      *  wheel) via scrollTop delta ONLY when the viewport actually moved away from
@@ -261,6 +273,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       const curTop = el.scrollTop;
       const prevTop = lastScrollTopRef.current;
       lastScrollTopRef.current = curTop;
+      if (curTop < prevTop && curTop < 240) fetchOlder();
       const dist = getDistanceFromBottom();
 
       if (programmaticScrollRef.current) {
@@ -294,7 +307,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       isPinnedRef.current = pinned;
       setShowJumpBtn(!pinned);
       if (pinned) setNewMsgHint(0);
-    }, [getDistanceFromBottom, clearProgrammaticScrollGuard]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, fetchOlder]);
 
     /** Wheel handler: detect explicit upward scroll intent.
      *  Ignores horizontal swipes, nested scrollable descendants (thinking/code/bash
@@ -368,6 +381,15 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     useLayoutEffect(() => {
       const delta = messages.length - prevMsgCountRef.current;
       prevMsgCountRef.current = messages.length;
+      const snapshot = prepend.current;
+      prepend.current = null;
+      const el = scrollRef.current;
+      if (snapshot && el) {
+        el.scrollTop = snapshot.top + el.scrollHeight - snapshot.height;
+        lastScrollTopRef.current = el.scrollTop;
+        isPinnedRef.current = getDistanceFromBottom() <= BOTTOM_THRESHOLD;
+        return;
+      }
       const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
       // When the user sends a new message in this session, re-pin to the bottom
       // so the new turn follows automatically even if they were reading history.
@@ -609,6 +631,13 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
         className="chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3 sm:px-6 py-3 sm:py-4 relative"
       >
         <div ref={contentRef}>
+        {hasOlder && !replaying && (
+          <button type="button" disabled={loadingOlder} onClick={fetchOlder}
+            className="mx-auto flex h-8 items-center gap-2 px-3 text-xs text-[var(--text-secondary)] hover:text-[var(--brand)]">
+            {loadingOlder && <Loader2 size={12} className="animate-spin" />}
+            {t("chatPanel.older")}
+          </button>
+        )}
         {!connected && messages.length > 0 && (
           <div className="flex items-center justify-center gap-2 mb-3 text-xs text-[var(--warning)] bg-[var(--warning-bg)] border border-[var(--warning-border)] rounded-lg px-3 py-1.5">
             <Loader2 size={12} className="animate-spin" />

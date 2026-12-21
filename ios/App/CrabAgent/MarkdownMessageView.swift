@@ -2,28 +2,99 @@ import AgentCore
 import SwiftUI
 import UIKit
 
+/// Bounded in-memory caches for block-level Markdown ASTs and inline
+/// `AttributedString` runs. Eliminates redundant main-thread parsing when
+/// SwiftUI re-evaluates message rows during scrolling, typing, or streaming.
+@MainActor
+private final class MarkdownRenderCache {
+    static let shared = MarkdownRenderCache()
+
+    private final class BlockBox {
+        let blocks: [MarkdownBlockParser.Block]
+        init(_ blocks: [MarkdownBlockParser.Block]) { self.blocks = blocks }
+    }
+
+    private final class AttrBox {
+        let attributed: AttributedString
+        init(_ attributed: AttributedString) { self.attributed = attributed }
+    }
+
+    private let blockCache: NSCache<NSString, BlockBox> = {
+        let c = NSCache<NSString, BlockBox>()
+        c.countLimit = 256
+        c.totalCostLimit = 2 * 1024 * 1024
+        return c
+    }()
+
+    private let inlineCache: NSCache<NSString, AttrBox> = {
+        let c = NSCache<NSString, AttrBox>()
+        c.countLimit = 512
+        c.totalCostLimit = 2 * 1024 * 1024
+        return c
+    }()
+
+    func blocks(for text: String) -> [MarkdownBlockParser.Block] {
+        let key = text as NSString
+        if let hit = blockCache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = MarkdownBlockParser.parse(text)
+        blockCache.setObject(BlockBox(parsed), forKey: key, cost: text.utf8.count)
+        return parsed
+    }
+
+    func inlineText(for raw: String) -> Text {
+        // Fast path: plain text without any inline Markdown markers skips
+        // Foundation's Markdown parser completely.
+        let hasMarkup = raw.utf8.contains { byte in
+            switch byte {
+            case 0x2A, 0x60, 0x5F, 0x7E, 0x5B, 0x5C, 0x3C, 0x26:
+                return true
+            default:
+                return false
+            }
+        }
+        guard hasMarkup else { return Text(raw) }
+
+        let key = raw as NSString
+        if let hit = inlineCache.object(forKey: key) {
+            return Text(hit.attributed)
+        }
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible
+        )
+        if let attr = try? AttributedString(markdown: raw, options: options) {
+            inlineCache.setObject(AttrBox(attr), forKey: key, cost: raw.utf8.count)
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+}
+
 /// Native block-level Markdown renderer backed by `MarkdownBlockParser`
 /// (upgrade design Phase 1.2). Zero external dependencies; renders headings,
 /// paragraphs with inline Markdown, lists, blockquotes, copyable code blocks,
 /// and horizontally scrollable GFM tables.
-struct MarkdownMessageView: View {
+struct MarkdownMessageView: View, Equatable {
     let text: String
 
-    private var blocks: [MarkdownBlockParser.Block] {
-        MarkdownBlockParser.parse(text)
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text
     }
 
     var body: some View {
+        let parsedBlocks = MarkdownRenderCache.shared.blocks(for: text)
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+            ForEach(Array(parsedBlocks.enumerated()), id: \.offset) { index, block in
                 render(block)
-                    .padding(.top, topSpacing(for: block, at: index))
+                    .padding(.top, topSpacing(for: block, at: index, in: parsedBlocks))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func topSpacing(for block: MarkdownBlockParser.Block, at index: Int) -> CGFloat {
+    private func topSpacing(for block: MarkdownBlockParser.Block, at index: Int, in blocks: [MarkdownBlockParser.Block]) -> CGFloat {
         guard index > 0 else { return 0 }
         let prev = blocks[index - 1]
         switch block {
@@ -131,15 +202,9 @@ struct MarkdownMessageView: View {
         }
     }
 
+    @MainActor
     static func inlineText(_ raw: String) -> Text {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace,
-            failurePolicy: .returnPartiallyParsedIfPossible
-        )
-        if let attr = try? AttributedString(markdown: raw, options: options) {
-            return Text(attr)
-        }
-        return Text(raw)
+        MarkdownRenderCache.shared.inlineText(for: raw)
     }
 }
 
@@ -283,11 +348,12 @@ private struct TableCard: View {
             .replacingOccurrences(of: "*", with: "")
     }
 
+    private static let numericAllowedChars = CharacterSet.decimalDigits.union(
+        CharacterSet(charactersIn: ".,+-±%‰¥$€£￥ /()（）元万亿千百个次条人天小时分秒月年件单笔倍")
+    )
+
     private static func looksNumericValue(_ text: String) -> Bool {
         guard text.count <= 28, text.contains(where: \.isNumber) else { return false }
-        let allowed = CharacterSet.decimalDigits.union(
-            CharacterSet(charactersIn: ".,+-±%‰¥$€£￥ /()（）元万亿千百个次条人天小时分秒月年件单笔倍")
-        )
-        return text.unicodeScalars.allSatisfy { allowed.contains($0) }
+        return text.unicodeScalars.allSatisfy { numericAllowedChars.contains($0) }
     }
 }

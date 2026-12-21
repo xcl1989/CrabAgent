@@ -147,9 +147,8 @@ struct DesktopView: View {
                     await decide(target.request, desktopID: target.desktopID, decision: decision, answer: answer)
                 }
             }
-            .task(id: "\(activeDesktopID?.uuidString ?? "legacy")-\(sseGeneration)") {
-                guard isPaired, link.config != nil else { return }
-                await link.probe()
+            .task(id: "\(activeDesktopID?.uuidString ?? "legacy")-\(sseGeneration)-\(scenePhase == .active)") {
+                guard scenePhase == .active, isPaired, link.config != nil else { return }
                 await link.refresh()
                 syncDesktopWidgetSnapshot()
                 await handlePendingNavigationIfNeeded()
@@ -158,16 +157,13 @@ struct DesktopView: View {
             .task(id: pendingNavigation?.token) {
                 await handlePendingNavigationIfNeeded()
             }
-            .onChange(of: scenePhase) { _, phase in
-                guard phase == .active, isPaired, link.config != nil else { return }
-                sseGeneration &+= 1
-            }
             .refreshable {
                 if link.config != nil {
-                    await link.probe()
-                    await link.refresh()
+                    await link.refresh(force: true)
                     syncDesktopWidgetSnapshot()
-                    sseGeneration &+= 1
+                    if link.reachability != .reachable {
+                        sseGeneration &+= 1
+                    }
                 }
             }
         }
@@ -478,13 +474,21 @@ struct DesktopView: View {
 
     private func subscribeGlobalSSE() async {
         var attempt = 0
+        var lastTaskRefresh = Date.distantPast
         while !_Concurrency.Task.isCancelled {
-            guard link.config != nil, let stream = link.eventStream(sessionID: nil) else { return }
+            guard scenePhase == .active, link.config != nil, let stream = link.eventStream(sessionID: nil) else { return }
             do {
                 for try await event in stream {
                     attempt = 0
                     switch event {
-                    case .taskUpdated, .confirmRequest, .inputRequest, .requestResolved:
+                    case .confirmRequest, .inputRequest, .requestResolved:
+                        lastTaskRefresh = Date()
+                        await link.refresh()
+                        syncDesktopWidgetSnapshot()
+                    case .taskUpdated:
+                        let now = Date()
+                        guard now.timeIntervalSince(lastTaskRefresh) >= 1.5 else { continue }
+                        lastTaskRefresh = now
                         await link.refresh()
                         syncDesktopWidgetSnapshot()
                     default:
@@ -501,15 +505,26 @@ struct DesktopView: View {
     }
 
     private func syncDesktopWidgetSnapshot() {
-        var snap = WidgetSnapshotStore.load()
-        snap.desktopName = isPaired ? (activeDesktop?.name ?? link.config?.serverURL.host ?? "Mac") : nil
+        let existing = WidgetSnapshotStore.load()
+        let nextDesktopName = isPaired ? (activeDesktop?.name ?? link.config?.serverURL.host ?? "Mac") : nil
+        let nextOnline: Bool
         if case .reachable = link.reachability, link.config != nil {
-            snap.desktopOnline = true
+            nextOnline = true
         } else {
-            snap.desktopOnline = false
+            nextOnline = false
         }
-        snap.openDesktopTasks = runningTasks.count
-        snap.pendingApprovals = link.requests.count
+        let nextOpen = runningTasks.count
+        let nextApprovals = link.requests.count
+        guard existing.desktopName != nextDesktopName
+            || existing.desktopOnline != nextOnline
+            || existing.openDesktopTasks != nextOpen
+            || existing.pendingApprovals != nextApprovals
+        else { return }
+        var snap = existing
+        snap.desktopName = nextDesktopName
+        snap.desktopOnline = nextOnline
+        snap.openDesktopTasks = nextOpen
+        snap.pendingApprovals = nextApprovals
         snap.updatedAt = .now
         WidgetSnapshotStore.save(snap)
         WidgetCenter.shared.reloadTimelines(ofKind: "com.crabagent.ios.desktop")

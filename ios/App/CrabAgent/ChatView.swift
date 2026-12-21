@@ -41,6 +41,10 @@ struct ChatView: View {
     @State private var captureNotice: String?
     @State private var captureDismissTask: _Concurrency.Task<Void, Never>?
     @State private var isNearBottom = true
+    @State private var needsInitialScroll = true
+    @State private var isPerformingInitialScroll = false
+    @State private var prependingOlder = false
+    @State private var initialScrollTask: _Concurrency.Task<Void, Never>?
     @FocusState private var composerFocused: Bool
 
     private var streamingAssistantID: UUID? {
@@ -65,6 +69,33 @@ struct ChatView: View {
                                         model.draft = text
                                         composerFocused = true
                                     }
+                                }
+                            }
+                            if model.hasOlderTranscript {
+                                Group {
+                                    if model.isLoadingOlderTranscript {
+                                        HStack(spacing: 8) {
+                                            ProgressView().controlSize(.small)
+                                            Text("正在加载更早消息…")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else {
+                                        Button {
+                                            _Concurrency.Task { await loadOlderTranscript(proxy: proxy) }
+                                        } label: {
+                                            Label("加载更早消息", systemImage: "arrow.up.circle")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .onAppear {
+                                    guard !needsInitialScroll && !isPerformingInitialScroll && !model.isLoadingOlderTranscript && !isNearBottom else { return }
+                                    _Concurrency.Task { await loadOlderTranscript(proxy: proxy) }
                                 }
                             }
                             ForEach(model.transcript) { item in
@@ -98,11 +129,15 @@ struct ChatView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("chat-bottom")
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
                         .padding(.bottom, 16)
                     }
+                    .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .simultaneousGesture(
                         TapGesture().onEnded {
                             if composerFocused { composerFocused = false }
@@ -113,22 +148,43 @@ struct ChatView: View {
                         let maxOffset = max(0, geo.contentSize.height - geo.containerSize.height)
                         return (maxOffset - geo.contentOffset.y) <= 120
                     } action: { _, near in
+                        guard !needsInitialScroll && !isPerformingInitialScroll else { return }
                         isNearBottom = near
                     }
+                    .onAppear {
+                        if needsInitialScroll && !model.transcript.isEmpty {
+                            performInitialScrollToBottom(proxy)
+                        }
+                    }
+                    .onChange(of: model.activeConversationID) { _, _ in
+                        needsInitialScroll = true
+                        isNearBottom = true
+                        if !model.transcript.isEmpty {
+                            performInitialScrollToBottom(proxy)
+                        }
+                    }
                     .onChange(of: model.transcriptRevision) { _, _ in
-                        guard isNearBottom, let last = model.transcript.last else { return }
+                        guard !prependingOlder else { return }
+                        if needsInitialScroll {
+                            guard !model.transcript.isEmpty else { return }
+                            performInitialScrollToBottom(proxy)
+                            return
+                        }
+                        guard isNearBottom, !model.transcript.isEmpty else { return }
                         if model.isRunning {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                            proxy.scrollTo("chat-bottom", anchor: .bottom)
                         } else {
-                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last.id, anchor: .bottom) }
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo("chat-bottom", anchor: .bottom)
+                            }
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        if !isNearBottom, let lastID = model.transcript.last?.id {
+                        if !needsInitialScroll && !isPerformingInitialScroll && !isNearBottom && !model.transcript.isEmpty {
                             Button {
                                 isNearBottom = true
                                 withAnimation(.easeOut(duration: 0.25)) {
-                                    proxy.scrollTo(lastID, anchor: .bottom)
+                                    proxy.scrollTo("chat-bottom", anchor: .bottom)
                                 }
                             } label: {
                                 Image(systemName: "chevron.down")
@@ -257,7 +313,10 @@ struct ChatView: View {
             .onChange(of: recorder.error) { _, err in
                 if let err, !err.isEmpty { importError = err }
             }
-            .onDisappear { if recorder.isRecording { recorder.cancel() } }
+            .onDisappear {
+                initialScrollTask?.cancel()
+                if recorder.isRecording { recorder.cancel() }
+            }
             .onChange(of: model.activeConversationID) { _, _ in captureNotice = nil }
             .task(id: autoSend?.id) {
                 guard let request = autoSend else { return }
@@ -668,6 +727,37 @@ struct ChatView: View {
 
     // MARK: - Actions
 
+    private func performInitialScrollToBottom(_ proxy: ScrollViewProxy) {
+        needsInitialScroll = false
+        isPerformingInitialScroll = true
+        isNearBottom = true
+        initialScrollTask?.cancel()
+        proxy.scrollTo("chat-bottom", anchor: .bottom)
+        initialScrollTask = _Concurrency.Task { @MainActor in
+            defer { isPerformingInitialScroll = false }
+            try? await _Concurrency.Task.sleep(for: .milliseconds(80))
+            guard !_Concurrency.Task.isCancelled else { return }
+            proxy.scrollTo("chat-bottom", anchor: .bottom)
+            try? await _Concurrency.Task.sleep(for: .milliseconds(80))
+            guard !_Concurrency.Task.isCancelled else { return }
+            proxy.scrollTo("chat-bottom", anchor: .bottom)
+            isNearBottom = true
+        }
+    }
+
+    private func loadOlderTranscript(proxy: ScrollViewProxy) async {
+        guard model.hasOlderTranscript, !model.isLoadingOlderTranscript else { return }
+        let anchorID = model.transcript.first?.id
+        prependingOlder = true
+        defer { prependingOlder = false }
+        let loaded = await model.loadOlderTranscript()
+        if loaded, let anchorID {
+            proxy.scrollTo(anchorID, anchor: .top)
+            try? await _Concurrency.Task.sleep(for: .milliseconds(40))
+            proxy.scrollTo(anchorID, anchor: .top)
+        }
+    }
+
     private func handleFileImport(_ result: Result<[URL], any Error>) {
         switch result {
         case .success(let urls):
@@ -906,6 +996,7 @@ private struct TranscriptRow: View {
                     }
                 } else {
                     MarkdownMessageView(text: text)
+                        .equatable()
                         .contextMenu {
                             Button { UIPasteboard.general.string = text } label: { Label("复制全文", systemImage: "doc.on.doc") }
                             if let onRegenerate {

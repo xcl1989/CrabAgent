@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import AgentsPage from "./AgentsPage";
-import CalendarPage, { MobileAgenda } from "./CalendarPage";
+import CalendarPage, { MobileAgenda, shiftDate } from "./CalendarPage";
 import type { CalendarEvent } from "../api/calendar";
 
 vi.mock("../api/client", () => ({ api: {} }));
@@ -34,4 +34,10 @@ describe("mobile page layouts", () => {
     expect(renderToStaticMarkup(<MobileAgenda {...props} events={[]} loading={false} />)).toContain("此时段没有事件");
     expect(renderToStaticMarkup(<MobileAgenda {...props} events={[]} loading />)).toContain("加载中...");
   });
+});
+
+it("clamps month-end navigation without skipping February", () => {
+  expect(shiftDate(new Date(2024, 0, 31), "month", 1)).toEqual(new Date(2024, 1, 29));
+  expect(shiftDate(new Date(2025, 2, 31), "month", -1)).toEqual(new Date(2025, 1, 28));
+  expect(shiftDate(new Date(2025, 11, 31), "day", 1)).toEqual(new Date(2026, 0, 1));
 });

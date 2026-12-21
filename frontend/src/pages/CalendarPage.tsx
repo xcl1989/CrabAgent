@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useRef, useState, useEffect, useMemo, useCallback } from "react";
 import {
   Calendar as CalendarIcon,
   ChevronLeft,
@@ -64,6 +64,16 @@ function isSameDay(a: Date, b: Date): boolean {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
 
+export function shiftDate(current: Date, view: ViewMode, dir: -1 | 1) {
+  const date = new Date(current);
+  if (view === "month") {
+    date.setMonth(date.getMonth() + dir, 1);
+    const last = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+    date.setDate(Math.min(current.getDate(), last));
+  } else date.setDate(date.getDate() + dir * (view === "week" ? 7 : 1));
+  return date;
+}
+
 function getMonthMatrix(year: number, month: number): Date[][] {
   const first = new Date(year, month, 1);
   const startDay = first.getDay();
@@ -118,6 +128,8 @@ export default function CalendarPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showMobileOverview, setShowMobileOverview] = useState(false);
+  const requestId = useRef(0);
+  const [loadError, setLoadError] = useState(false);
   const [loading, setLoading] = useState(false);
   const [icalSources, setIcalSources] = useState<IcalSource[]>([]);
 
@@ -135,6 +147,8 @@ export default function CalendarPage() {
   }, [view, cursor]);
 
   const fetchEvents = useCallback(async () => {
+    const request = ++requestId.current;
+    setLoadError(false);
     setLoading(true);
     try {
       const [evts, today, sources] = await Promise.all([
@@ -142,18 +156,21 @@ export default function CalendarPage() {
         calendarApi.getToday(),
         calendarApi.listIcalSources(),
       ]);
+      if (request !== requestId.current) return;
       setEvents(evts);
       setOverview(today);
       setIcalSources(sources);
     } catch (_e: unknown) {
-      console.error("Failed to load calendar:", _e);
+      if (request === requestId.current) setLoadError(true);
     } finally {
-      setLoading(false);
+      if (request === requestId.current) setLoading(false);
     }
   }, [rangeStart, rangeEnd]);
 
   useEffect(() => {
-    fetchEvents();
+    setEvents([]);
+    void fetchEvents();
+    return () => { ++requestId.current; };
   }, [fetchEvents]);
 
   const eventsByDay = useMemo(() => {
@@ -167,13 +184,8 @@ export default function CalendarPage() {
     return map;
   }, [events]);
 
-  const navigate = (dir: -1 | 1) => {
-    const d = new Date(cursor);
-    if (view === "month") d.setMonth(d.getMonth() + dir);
-    else if (view === "week") d.setDate(d.getDate() + dir * 7);
-    else d.setDate(d.getDate() + dir);
-    setCursor(d);
-  };
+  const navigate = (dir: -1 | 1) => setCursor(current => shiftDate(current, view, dir));
+  const openDay = (day: Date) => { setCursor(day); setView("day"); };
 
   const goToday = () => setCursor(new Date());
 
@@ -208,7 +220,13 @@ export default function CalendarPage() {
               <ChevronRight size={18} />
             </button>
           </div>
-          <h2 className="text-base font-semibold text-[var(--text-primary)] sm:min-w-[140px]">{titleStr}</h2>
+          <h2 aria-live="polite" className="text-base font-semibold text-[var(--text-primary)]">{titleStr}</h2>
+          <label title="跳转日期" className="relative rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] focus-within:ring-2 focus-within:ring-[var(--brand)]">
+            <CalendarIcon size={17} />
+            <input type="date" aria-label="跳转日期" value={toDateStr(cursor)} className="absolute inset-0 w-full opacity-0 cursor-pointer"
+              onClick={e => e.currentTarget.showPicker?.()}
+              onChange={e => { if (e.target.value) openDay(parseDate(e.target.value)); }} />
+          </label>
           <Button size="sm" variant="ghost" onClick={goToday}>
             今天
           </Button>
@@ -218,6 +236,7 @@ export default function CalendarPage() {
               {(["month", "week", "day"] as ViewMode[]).map((v) => (
                 <button
                   key={v}
+                  aria-pressed={view === v}
                   onClick={() => setView(v)}
                   className={cn(
                     "px-3 py-1 text-xs font-medium transition-colors",
@@ -244,6 +263,8 @@ export default function CalendarPage() {
           </div>
         </div>
 
+        {loadError && <div role="alert" className="px-4 py-2 text-sm text-[var(--danger)]">日历未能更新 <button onClick={fetchEvents} className="underline">重试</button></div>}
+        {loading && <div role="status" aria-label="正在加载日历" className="h-0.5 shrink-0 animate-pulse bg-[var(--brand)]" />}
         {/* Calendar body */}
         <div className="flex-1 overflow-y-auto p-3 sm:p-6">
           <div className="md:hidden">
@@ -251,7 +272,7 @@ export default function CalendarPage() {
           </div>
           <div className="hidden md:block h-full">
           {view === "month" && (
-            <MonthView matrix={getMonthMatrix(cursor.getFullYear(), cursor.getMonth())} eventsByDay={eventsByDay} onEventClick={setSelectedEvent} cursor={cursor} />
+            <MonthView onDay={openDay} matrix={getMonthMatrix(cursor.getFullYear(), cursor.getMonth())} eventsByDay={eventsByDay} onEventClick={setSelectedEvent} cursor={cursor} />
           )}
           {view === "week" && <WeekView days={getWeekDays(cursor)} events={events} onEventClick={setSelectedEvent} />}
           {view === "day" && <DayView day={cursor} events={events.filter((e) => e.start_time && isSameDay(parseDate(e.start_time), cursor))} onEventClick={setSelectedEvent} />}
@@ -383,7 +404,8 @@ export function MobileAgenda({ events, rangeStart, rangeEnd, loading, onEventCli
 // Month View
 // ---------------------------------------------------------------------------
 
-function MonthView({ matrix, eventsByDay, onEventClick, cursor }: {
+function MonthView({ onDay, matrix, eventsByDay, onEventClick, cursor }: {
+  onDay: (day: Date) => void;
   matrix: Date[][];
   eventsByDay: Record<string, CalendarEvent[]>;
   onEventClick: (e: CalendarEvent) => void;
@@ -411,13 +433,15 @@ function MonthView({ matrix, eventsByDay, onEventClick, cursor }: {
             <div
               key={i}
               className={cn(
-                "min-h-[88px] rounded-lg border p-1.5 transition-colors",
+                "relative min-h-[88px] rounded-lg border p-1.5 transition-colors hover:bg-[var(--bg-secondary)]",
+                isSameDay(day, cursor) && "ring-1 ring-[var(--brand)]",
                 isCurrentMonth ? "border-[var(--border)] bg-[var(--bg-primary)]" : "border-transparent bg-[var(--bg-tertiary)] opacity-50",
                 "hover:border-[var(--border-strong)]",
               )}
             >
+              <button aria-label={`查看 ${dayStr} 的日程`} onClick={() => onDay(day)} className="absolute inset-0 rounded-lg focus-visible:ring-2 focus-visible:ring-[var(--brand)]" />
               <div className={cn(
-                "text-xs font-medium mb-1 flex items-center justify-center w-6 h-6 rounded-full",
+                "pointer-events-none text-xs font-medium mb-1 flex items-center justify-center w-6 h-6 rounded-full",
                 isToday ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)]",
               )}>
                 {day.getDate()}
@@ -426,17 +450,17 @@ function MonthView({ matrix, eventsByDay, onEventClick, cursor }: {
                 {dayEvents.slice(0, 3).map((e) => {
                   const colors = TYPE_COLORS[e.type] || TYPE_COLORS.manual;
                   return (
-                    <div
+                    <button
                       key={e.id}
                       onClick={() => onEventClick(e)}
-                      className={cn("text-[10px] px-1.5 py-0.5 rounded truncate cursor-pointer transition-colors", colors.bg, colors.text)}
+                      className={cn("relative block w-full text-left text-[10px] px-1.5 py-0.5 rounded truncate cursor-pointer transition-colors", colors.bg, colors.text)}
                     >
                       {e.all_day ? "" : e.start_time ? formatTime(e.start_time) + " " : ""}{e.title}
-                    </div>
+                    </button>
                   );
                 })}
                 {dayEvents.length > 3 && (
-                  <div className="text-[10px] text-[var(--text-tertiary)] px-1.5">+{dayEvents.length - 3} 更多</div>
+                  <button onClick={() => onDay(day)} className="relative px-1.5 text-xs text-[var(--brand)] hover:underline">+{dayEvents.length - 3} 更多</button>
                 )}
               </div>
             </div>

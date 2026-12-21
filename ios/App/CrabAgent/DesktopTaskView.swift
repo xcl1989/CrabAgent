@@ -387,7 +387,7 @@ struct DesktopTaskView: View {
                     desktopID: desktopID
                 )
             } label: {
-                Label("进入完整会话（可切换模型 / Agent）", systemImage: "bubble.left.and.bubble.right")
+                Label("进入完整会话（可发附件 / 切换模型与 Agent）", systemImage: "bubble.left.and.bubble.right")
                     .foregroundStyle(.teal)
             }
 

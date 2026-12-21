@@ -216,3 +216,25 @@ func conversationWithoutFollowUpDecodes() throws {
     #expect(decoded.followUp == nil)
     #expect(decoded.followUp != true)
 }
+
+@Test("transcriptPage slices newest page first and paginates backward by beforeSeq")
+func transcriptPagePagination() async throws {
+    let store = InMemoryWorkStore()
+    let conv = try await store.commit(ConversationMutations.create(title: "分页测试", now: fixedDate()))
+    let msgs = (1...5).map { i in
+        ConversationMessage(conversationID: conv.id, seq: 0, role: i % 2 == 1 ? .user : .assistant, content: "m\(i)", createdAt: fixedDate())
+    }
+    _ = try await store.commit(ConversationMutations.append(conversationID: conv.id, messages: msgs, now: fixedDate()))
+
+    let page1 = try await store.read { $0.transcriptPage(conversationID: conv.id, limit: 2) }
+    #expect(page1.messages.map(\.content) == ["m4", "m5"])
+    #expect(page1.hasMore == true)
+
+    let page2 = try await store.read { $0.transcriptPage(conversationID: conv.id, beforeSeq: page1.messages.first?.seq, limit: 2) }
+    #expect(page2.messages.map(\.content) == ["m2", "m3"])
+    #expect(page2.hasMore == true)
+
+    let page3 = try await store.read { $0.transcriptPage(conversationID: conv.id, beforeSeq: page2.messages.first?.seq, limit: 2) }
+    #expect(page3.messages.map(\.content) == ["m1"])
+    #expect(page3.hasMore == false)
+}

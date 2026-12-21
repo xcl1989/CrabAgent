@@ -9,9 +9,10 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +22,35 @@ from crabagent.serve.api.pairing import resolve_mobile_workspaces
 from crabagent.serve.deps import get_current_user
 
 router = APIRouter(prefix="/mobile", tags=["mobile"])
+
+
+@router.get("/dashboard")
+async def mobile_dashboard(
+    request: Request, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+):
+    """A missing section is stale, not empty. Never share an AsyncSession concurrently."""
+    from crabagent.core.task.request_service import list_pending_requests
+    from crabagent.core.task.store import list_tasks
+    from crabagent.serve.api.agent import monitor_agents
+
+    user_id = user.id
+    errors: list[str] = []
+    result: dict = {"errors": errors}
+    for key, load in (
+        ("requests", lambda: list_pending_requests(db, user_id)),
+        ("running", lambda: monitor_agents(request, user, db)),
+        ("tasks", lambda: list_tasks(db, user_id, "pending")),
+    ):
+        try:
+            async with db.begin_nested():
+                rows = await load()
+            result[key] = rows
+        except HTTPException:
+            raise
+        except Exception:
+            logging.getLogger(__name__).exception("Mobile dashboard section failed: %s", key)
+            errors.append(key)
+    return result
 
 
 class MobileAgentCapability(BaseModel):

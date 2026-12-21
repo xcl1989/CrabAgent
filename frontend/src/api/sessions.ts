@@ -330,3 +330,13 @@ export function searchSessions(q: string, workspace?: string): Promise<SearchRes
   if (workspace) params.workspace = workspace;
   return api.get(`/sessions/search`, params);
 }
+
+export interface MessagePage {
+  messages: Message[];
+  has_more: boolean;
+  branch: string;
+}
+
+export function getMessagePage(sessionId: string, params: Record<string, string>, signal?: AbortSignal) {
+  return api.get<MessagePage>(`/sessions/${encodeURIComponent(sessionId)}/message-page`, { limit: '100', ...params }, signal);
+}

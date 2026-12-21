@@ -491,8 +491,34 @@ final class SystemSchedule: ReminderWriting, CalendarWriting, CalendarReading, S
         let status = EKEventStore.authorizationStatus(for: .reminder)
         if status == .notDetermined { throw Failure.reminderNotConnected }
         guard status == .fullAccess else { throw Failure.reminderPermission }
+        let fetched = await Self.fetchIncompleteRemindersOffMain(storeBox: EventStoreBox(store))
+        let sorted = fetched.sorted { lhs, rhs in
+            switch (lhs.dueAt, rhs.dueAt) {
+            case let (a?, b?): return a < b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return lhs.title < rhs.title
+            }
+        }
+        return Array(sorted.prefix(max(1, limit)))
+    }
+
+    private final class EventStoreBox: @unchecked Sendable {
+        let store: EKEventStore
+        init(_ store: EKEventStore) { self.store = store }
+    }
+
+    /// `nonisolated` on purpose: EventKit invokes `fetchReminders`'s completion
+    /// handler on `com.apple.eventkit.reminders.search`. Inside a `@MainActor`
+    /// method both the completion closure and nested `.map` closures inherit
+    /// main-actor isolation and crash in Swift 6's runtime executor check
+    /// (`_dispatch_assert_queue_fail`).
+    private nonisolated static func fetchIncompleteRemindersOffMain(
+        storeBox: EventStoreBox
+    ) async -> [SystemReminderItem] {
+        let store = storeBox.store
         let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
-        let fetched: [SystemReminderItem] = await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             store.fetchReminders(matching: predicate) { reminders in
                 let items = (reminders ?? []).map { r -> SystemReminderItem in
                     let due: Date? = r.dueDateComponents.flatMap { Calendar.current.date(from: $0) }
@@ -507,15 +533,6 @@ final class SystemSchedule: ReminderWriting, CalendarWriting, CalendarReading, S
                 continuation.resume(returning: items)
             }
         }
-        let sorted = fetched.sorted { lhs, rhs in
-            switch (lhs.dueAt, rhs.dueAt) {
-            case let (a?, b?): return a < b
-            case (_?, nil): return true
-            case (nil, _?): return false
-            case (nil, nil): return lhs.title < rhs.title
-            }
-        }
-        return Array(sorted.prefix(max(1, limit)))
     }
 
     func completeAuthorizedReminder(id: String) async throws {

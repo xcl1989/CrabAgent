@@ -34,19 +34,22 @@ def run(output):
     if not (path / "model.safetensors").is_file():
         return
     model = load(str(path))
+    print(json.dumps({"ready": True}), file=output, flush=True)
     for line in sys.stdin:
         request = json.loads(line)
         text = ""
+        reason = "invalid_audio"
         try:
             pcm = base64.b64decode(request.pop("pcm"), validate=True)
             if 3200 <= len(pcm) <= 992000:
                 audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
                 text = clean(model.generate(audio, max_tokens=256).text)
+                reason = "" if text else "empty"
                 del audio
             del pcm
         except Exception:
-            pass
-        print(json.dumps({"id": request["id"], "text": text}), file=output, flush=True)
+            reason = "inference_error"
+        print(json.dumps({"id": request["id"], "text": text, "reason": reason}), file=output, flush=True)
         del line, request, text
 
 

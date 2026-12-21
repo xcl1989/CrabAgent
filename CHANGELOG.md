@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.21.5] — Paginated history, mobile dashboard, voice ASR diagnostics and iOS desktop attachments (2026-12-21)
+
+- **Chat history & streaming:** Added cursor-paginated history (`GET /api/sessions/{id}/message-page`) backed by a composite `messages(conversation_id, branch_id, sequence, id)` index. Web chat loads the latest page first, prepends older pages on demand, and catches up the tail incrementally without duplicating live items. Dropped stale SSE `text_delta` frames overtaken by `text_done` so finalized bubbles never get duplicated tails.
+- **Web performance & search UX:** Code-split `DesktopApp`, `MobileConsole`, `DesktopPet`, and Recharts chart components (`ChartCanvas`, `AgentGrowthChart`) for faster initial load, and removed unused `TodoWidget`. Added unified search/filter/reset controls (`ListSearch`) and load-error recovery across Agents, Memory, Collaboration, Usage, and Calendar pages, plus expandable model/agent rankings in Usage.
+- **Mobile console & uploads:** Added `GET /api/mobile/dashboard` aggregating pending requests, running agents, and tasks with per-section partial-error reporting. Switched `MobileTaskFlow` to visibility-aware polling (`useVisiblePoll`) with idle backoff and retry banner, and paused inactive `MobileTimeline` background polling. Hardened `/api/files/upload` against empty/dot filenames and same-second upload collisions.
+- **Mac voice ASR diagnostics & packaging:** Fixed packaged Electron `app.asar.unpacked` resolution for `voice_asr.py`. Reported actual transcription engine (`Qwen 1.7B` / `Qwen 0.6B` / `Apple`), cold-start/fallback reasons, and latency in the voice HUD header and structured `[voice-asr]` logs without recording transcript text.
+- **iOS source:** Desktop sessions now support staging and uploading photo, camera, document-scan, and file attachments (`/api/files/upload`), lazy-loaded cached thumbnails, and cursor-paginated history with fallback for older servers. Paginated on-device chat history (100 messages/page), added bounded Markdown AST/inline caches (`MarkdownRenderCache`), coalesced `DesktopLink` refreshes with TTL metadata caches, and moved ObjC/EventKit/Contacts/BGTaskScheduler/Share callbacks off `@MainActor` to prevent Swift 6 executor assertions. Updating the Python package does not update the iOS app.
+
 ## [0.21.4] — Local voice transcription, model management and ACP desktop control (2026-12-19)
 
 - **Mac dictation:** Apple provides live captions with terminology hints. On Apple Silicon, optionally finalize speech locally with 4-bit Qwen3-ASR 1.7B or 0.6B. Audio travels through in-memory pipes. Worker errors and timeouts fall back to Apple; idle workers exit after five minutes.

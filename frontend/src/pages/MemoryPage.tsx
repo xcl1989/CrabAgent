@@ -1,3 +1,4 @@
+import { ListSearch } from "./ListSearch";
 import MemoryHealth from "../components/MemoryHealth";
 import MemoryHistory from "../components/MemoryHistory";
 import { ApiError } from "../api/client";
@@ -6,14 +7,13 @@ import { memoryGroup } from "../lib/memoryKind";
 import { useTranslation } from "react-i18next";
 import { useState, useEffect, useCallback, useRef } from "react";
 import {
+  Library, ShieldCheck,
   FolderOpen,
   Lightbulb,
   User,
-  Search,
   Plus,
   Trash2,
   Pencil,
-  X,
   Check,
   Brain,
   Loader2,
@@ -47,6 +47,8 @@ import { cn } from "../lib/cn";
 import FloatingMenu from "../components/ui/FloatingMenu";
 
 type MemoryTab = "all" | "project" | "agent_lesson" | "user_preference" | "review";
+
+const TAB_ICONS = { all: Library, project: FolderOpen, agent_lesson: Lightbulb, user_preference: User, review: ShieldCheck };
 
 const TAB_KEYS: Record<MemoryTab, string> = {
   all: "全部记忆",
@@ -371,6 +373,13 @@ export default function MemoryPage() {
   });
   useEffect(() => setPageSize(60), [pausedOnly, query, tab, scopeFilter, selectedWorkspace, sortBy, agentFilter]);
 
+  const shown = visibleEntries.slice(0, pageSize);
+  const unfolded = shown.every(entry => expanded.has(entry.id));
+  const filteredView = query || scopeFilter || pausedOnly || (tab === "agent_lesson" && agentFilter);
+  const resetView = () => {
+    setSearch(""); setAgentFilter(""); setPausedOnly(false); setScopeFilter(""); setSortBy("updated");
+  };
+
   async function toggleRecall(entry: MemoryEntry) {
     const enable = entry.recall_policy === "manual";
     setChanging(entry.id);
@@ -383,13 +392,11 @@ export default function MemoryPage() {
   }
 
   return (
-    <div className="h-full flex flex-col overflow-hidden bg-[var(--bg-primary)]">
+    <div className="h-full flex flex-col overflow-auto bg-[var(--bg-primary)] text-[var(--text-primary)]">
       {/* Header */}
-      <div className="flex flex-wrap items-center gap-2 px-4 py-2 min-h-12 border-b border-[var(--border)] bg-[var(--bg-secondary)]">
-        <Brain size={15} className="text-[var(--text-tertiary)]" />
-        <span className="text-sm font-semibold tracking-wide text-[var(--text-primary)] font-mono">
-          {t("memory.title").toUpperCase()}
-        </span>
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3 shrink-0 border-b border-[var(--border)] bg-[var(--bg-secondary)]">
+        <Brain size={19} className="text-[var(--brand)]" />
+        <h1 className="text-base font-semibold">{t("memory.title")}</h1>
         <div className="flex-1" />
         <span className="text-xs text-[var(--text-tertiary)]" role="status">
           {statusError ? "无法获取整理状态，将自动重试" : consolidation?.status === "running" ?
@@ -411,9 +418,6 @@ export default function MemoryPage() {
           try { setArchives(await listMemoryArchives()); setArchiveName(""); setArchiveEntries([]); setShowArchives(true); }
           catch { toast.error("无法加载记忆归档"); }
         }}>归档与恢复</Button>
-        <span className="text-xs text-[var(--text-tertiary)]">
-          {tab !== "review" && `当前 ${visibleEntries.length} / 全库 ${entries.length}`}
-        </span>
       </div>
 
       {historyEntry && <MemoryHistory entry={historyEntry} entries={entries} close={() => setHistoryEntry(null)} refresh={() => void fetchEntries()} />}
@@ -427,30 +431,21 @@ export default function MemoryPage() {
           setSearch(item.key);
         }} />}
 
-      {/* Tabs */}
-      <div className="px-5 pt-5">
-        <div className="flex items-center gap-1 mb-4 overflow-x-auto border-b border-[var(--border)] pb-2">
-          {(Object.keys(TAB_KEYS) as MemoryTab[]).map((tabId) => (
-            <button
-              key={tabId}
-              aria-pressed={tab === tabId}
-              onClick={() => setTab(tabId)}
-              className={cn(
-                "shrink-0 px-3 py-1.5 rounded-lg text-sm font-medium transition-all relative",
-                tab === tabId
-                  ? "text-[var(--text-primary)] bg-[var(--bg-tertiary)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/60",
-              )}
-            >
-              {tabId === "all" ? "全部记忆" : t(TAB_KEYS[tabId])}{tabId !== "review" && ` (${lists[tabId].length})`}
-              {tab === tabId && (
-                <span className="absolute -bottom-[10px] left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[var(--brand)]" />
-              )}
-            </button>
-          ))}
-        </div>
-      </div>
-
+      <div className="flex flex-1 flex-col lg:min-h-0 lg:flex-row">
+        <nav aria-label="记忆分类" className="flex shrink-0 gap-1 overflow-x-auto border-[var(--border)] bg-[var(--bg-secondary)] p-3 lg:w-56 lg:flex-col lg:border-r lg:pt-5">
+          {(Object.keys(TAB_KEYS) as MemoryTab[]).map(tabId => {
+            const Icon = TAB_ICONS[tabId];
+            return <button key={tabId} aria-pressed={tab === tabId} onClick={() => setTab(tabId)}
+              className="flex shrink-0 items-center gap-2 rounded-lg px-3 py-2.5 text-left text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] aria-pressed:bg-[var(--brand-bg)] aria-pressed:font-semibold aria-pressed:text-[var(--brand)]">
+              <Icon size={16} className="shrink-0" />{tabId === "all" ? "全部记忆" : t(TAB_KEYS[tabId])}
+              {tabId !== "review" && <span className="ml-auto text-xs tabular-nums">{lists[tabId].length}</span>}
+            </button>;
+          })}
+          <div className="mt-auto hidden border-t border-[var(--border)] px-3 py-4 text-xs text-[var(--text-secondary)] lg:block">
+            全库 {entries.length} 条 · 暂停 {entries.filter(e => e.recall_policy === "manual").length} 条
+          </div>
+        </nav>
+        <main className="flex min-w-0 flex-1 flex-col pt-4 lg:overflow-auto">
       {/* Project Memory Tab: Workspace selector + tech stack (fixed) */}
       {tab === "project" && (
         <div className="px-5 pb-3">
@@ -527,24 +522,8 @@ export default function MemoryPage() {
       {tab !== "review" && <>
       {/* Search + Filter bar (fixed) */}
       <div className="flex flex-wrap items-center gap-2 px-5 pb-3">
-        <div className="relative flex-1 min-w-[12rem] max-w-xl">
-          <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)]" />
-          <input
-            aria-label="搜索记忆内容、键、分类或 Agent"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t("memory.searchPlaceholder")}
-            className="w-full h-8 pl-8 pr-3 rounded-lg text-xs border border-[var(--border)] bg-[var(--bg-tertiary)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none focus:border-[var(--brand)] transition-colors"
-          />
-          {search && (
-            <button
-              aria-label="清除搜索"
-              onClick={() => setSearch("")}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
-            >
-              <X size={12} />
-            </button>
-          )}
+        <div className="flex-1 min-w-[12rem] max-w-xl">
+          <ListSearch label="搜索记忆内容、键、分类或 Agent" placeholder={t("memory.searchPlaceholder")} value={search} onChange={setSearch} />
         </div>
 
         {tab === "agent_lesson" && displayAgentNames.length > 0 && (
@@ -574,10 +553,19 @@ export default function MemoryPage() {
         </Button>
       </div>
 
+      {!loading && !loadError && <div className="flex flex-wrap items-center gap-3 px-5 pb-2 text-xs text-[var(--text-secondary)]">
+        <span role="status" className="tabular-nums">{t("memory.matches", { count: visibleEntries.length })}</span>
+        {(filteredView || sortBy !== "updated") && <button className="text-[var(--brand)] hover:underline" onClick={resetView}>{t("common.resetView")}</button>}
+        {shown.length > 0 && <button className="ml-auto hover:text-[var(--brand)]" onClick={() => setExpanded(old => {
+          const next = new Set(old);
+          for (const item of shown) { if (unfolded) next.delete(item.id); else next.add(item.id); }
+          return next;
+        })}>{t(unfolded ? "memory.fold" : "memory.unfold")}</button>}
+      </div>}
       </>}
 
       {/* Memory list (scrollable) */}
-      {tab !== "review" && <div key={[tab, search, scopeFilter, selectedWorkspace, sortBy, agentFilter].join(":")} className="flex-1 overflow-y-auto px-3 sm:px-5 pb-5">
+      {tab !== "review" && <div key={[tab, search, pausedOnly, scopeFilter, selectedWorkspace, sortBy, agentFilter].join(":")} className="flex-1 min-h-52 overflow-y-auto px-3 sm:px-5 pb-5">
 
         {/* Memory list */}
         {loading ? (
@@ -589,9 +577,9 @@ export default function MemoryPage() {
         ) : visibleEntries.length === 0 ? (
           <EmptyState
             icon={<Brain size={28} className="text-[var(--text-tertiary)]" />}
-            title={search ? t("memory.noMatching") : t("memory.noMemoriesYet")}
+            title={filteredView ? t("memory.noMatching") : t("memory.noMemoriesYet")}
             description={
-              search
+              filteredView
                 ? t("memory.tryDifferent")
                 : tab === "project"
                   ? t("memory.startWorking")
@@ -602,13 +590,13 @@ export default function MemoryPage() {
           />
         ) : (
           <div className="mx-auto max-w-6xl divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)]">
-            {visibleEntries.slice(0, pageSize).map((entry) => {
+            {shown.map((entry) => {
               const open = expanded.has(entry.id);
               const paused = entry.recall_policy === "manual";
               const label = { user_preference: t("chat.memoryKind.preference"), agent_lesson: t("chat.memoryKind.lesson"), project: t("chat.memoryKind.knowledge") }[memoryGroup(entry)];
               const scope = scopeOf(entry);
               return (
-              <div key={entry.id} className="flex items-start gap-2 sm:gap-4 px-3 sm:px-5 py-3 hover:bg-[var(--bg-tertiary)]/40">
+              <div key={entry.id} className={cn("flex items-start gap-2 sm:gap-4 px-3 sm:px-5 py-4", open ? "bg-[var(--brand-bg)]" : "hover:bg-[var(--bg-tertiary)]/40")}>
                 <div className="flex-1 min-w-0">
                   <button type="button" aria-expanded={open} onClick={() => setExpanded(old => {
                     const next = new Set(old);
@@ -624,11 +612,15 @@ export default function MemoryPage() {
                     {entry.agent_name && <span>@{entry.agent_name}</span>}
                     <span>{formatDate(entry.updated_at)}</span>
                     <span>访问 {entry.access_count || 0} 次</span>
+                    {Number.isFinite(entry.importance) && <span className="inline-flex items-center gap-1.5 tabular-nums" title="记忆重要度">
+                      <span className="h-1 w-10 overflow-hidden rounded-full bg-[var(--border-strong)]"><span className="block h-full bg-[var(--brand)]" style={{width: `${Math.min(100, Math.max(0, entry.importance * 100))}%`}} /></span>
+                      重要度 {entry.importance.toFixed(2)}
+                    </span>}
                     {paused && <span className="text-amber-600">已暂停召回</span>}
                   </div>
-                  {open && <div className="ml-[22px] mt-3 border-l-2 border-[var(--brand)] pl-3 text-xs leading-relaxed text-[var(--text-secondary)] [overflow-wrap:anywhere]">
-                    <p className="whitespace-pre-wrap">{entry.content}</p>
-                    <p className="my-2 font-mono text-[11px] text-[var(--text-tertiary)]">{entry.key} · {entry.category} · {entry.memory_type} · {entry.workspace_path}</p>
+                  {open && <div className="ml-[22px] mt-3 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] p-3 text-xs leading-relaxed text-[var(--text-secondary)] [overflow-wrap:anywhere]">
+                    <p className="whitespace-pre-wrap text-sm leading-6 text-[var(--text-primary)]">{entry.content}</p>
+                    <p className="my-2 font-mono text-[11px] text-[var(--text-tertiary)]">{[entry.key, entry.category, entry.memory_type, entry.workspace_path].filter(Boolean).join(" · ")}</p>
                     {entry.memory_uid && <button className="mr-4 text-[var(--brand)] hover:underline" onClick={() => setHistoryEntry(entry)}>版本与冲突 · v{entry.revision}</button>}
                     <button disabled={changing !== null} onClick={() => toggleRecall(entry)} className="text-[var(--brand)] hover:underline disabled:opacity-50">
                       {paused ? "恢复自动召回" : "暂停自动召回"}
@@ -755,6 +747,9 @@ export default function MemoryPage() {
           )}
         </div>
       ) : <button className="m-5 text-sm" onClick={loadQuality}>重试加载质量报告</button>)}
+
+        </main>
+      </div>
 
       <Modal open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}
         title={t("memory.delete")} size="md" footer={<div className="flex gap-2">

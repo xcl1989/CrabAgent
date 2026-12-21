@@ -500,6 +500,7 @@ final class VoiceRecorder {
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
             throw VoiceError.localeUnsupported(locale.identifier)
         }
+        recognizer.queue = .main
         self.recognizer = recognizer
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true

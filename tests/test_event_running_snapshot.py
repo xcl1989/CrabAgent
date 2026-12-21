@@ -95,3 +95,37 @@ async def test_critical_and_stream_events_both_delivered_without_loss(monkeypatc
     assert second["type"] == EventType.TEXT_DELTA.value
     assert second["data"]["text"] == "hello"
     await iterator.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_text_done_supersedes_queued_and_deferred_deltas(monkeypatch, waiting):
+    monkeypatch.setattr(event_api, "_verify_sse_token", AsyncMock(return_value=SimpleNamespace(id=1)))
+    monkeypatch.setattr(prompt_api, "_tasks", {})
+    queues = {}
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(event_queues=queues)),
+        is_disconnected=AsyncMock(return_value=False),
+    )
+    response = await event_api.event_stream(request, session_id="session", token="test")
+    iterator = response.body_iterator
+    await anext(iterator)
+    _, critical, stream, _ = next(iter(queues.values()))
+    first = asyncio.create_task(anext(iterator))
+    try:
+        if waiting:
+            await asyncio.sleep(0.02)  # Both queue readers are waiting: one delta may be deferred.
+        tail = "-10-27 09:16）\n2. 第二个看板\n\n如需打开，告诉我即可。"
+        full = "1. 第一个看板（2026" + tail
+        stream.put_nowait(AgentEvent(type=EventType.TEXT_DELTA, data={"text": tail}, timestamp=10))
+        stream.put_nowait(AgentEvent(type=EventType.TEXT_DELTA, data={"text": "旧片段"}, timestamp=11))
+        critical.put_nowait(AgentEvent(type=EventType.TEXT_DONE, data={"text": full}, timestamp=12))
+        # Never deduplicate by string matching: identical text in a later segment is legitimate.
+        stream.put_nowait(AgentEvent(type=EventType.TEXT_DELTA, data={"text": tail}, timestamp=13))
+        done = json.loads((await asyncio.wait_for(first, 1)).removeprefix("data: "))
+        following = json.loads((await asyncio.wait_for(anext(iterator), 1)).removeprefix("data: "))
+        assert done["data"]["text"] == full
+        assert following["timestamp"] == 13
+        assert following["data"]["text"] == tail
+    finally:
+        await iterator.aclose()

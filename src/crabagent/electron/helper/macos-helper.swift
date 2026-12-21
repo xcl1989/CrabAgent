@@ -3619,6 +3619,8 @@ final class VoiceClip {
     var released = false
     var pcm: LocalVoicePCM?
     var refined: String?
+    var releaseTime: TimeInterval = 0
+    var refineState = "no_audio"
     var task: Task<Void, Never>?
 
     func stop() {
@@ -3719,11 +3721,12 @@ final class VoiceClip {
         if !flags.contains(.maskAlternate) {
             if pending != nil { cancel(); return }
             guard let c = clip, c.recording else { cancel(); return }
+            c.releaseTime = ProcessInfo.processInfo.systemUptime
             c.released = true; c.stop(); show("正在定稿…")
             if let bytes = c.pcm?.take(), !bytes.isEmpty {
                 respond(["event":"refine", "id":c.id, "pcm":bytes.base64EncodedString()])
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.7) { [weak c] in
-                    if let c, c.refined == nil { c.refined = "" }
+                    if let c, c.refined == nil { c.refineState = "native_timeout"; c.refined = "" }
                 }
             } else { c.refined = "" }
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { if self.clip === c { self.cancel() } }
@@ -3806,6 +3809,9 @@ final class VoiceClip {
                 guard self.clip === c, !text.isEmpty, sessionUnlocked(), !IsSecureEventInputEnabled() else { throw CancellationError() }
                 self.clip = nil; panel.orderOut(nil)
                 var result: [String: Any] = ["event":"final", "id":c.id, "text":text]
+                // Report the actual choice, not just the requested model or worker result.
+                result["asr"] = refined.isEmpty ? c.refineState : "qwen"
+                result["asrMs"] = Int((ProcessInfo.processInfo.systemUptime - c.releaseTime) * 1000)
                 if external { result["target"] = target }
                 respond(result)
             } catch {
@@ -3827,7 +3833,7 @@ if arguments.contains("--voice") {
                 guard let row = try? JSONDecoder().decode([String:String].self, from: Data(line.utf8)),
                       let id = row["id"], let text = row["text"] else { continue }
                 DispatchQueue.main.async {
-                    if let c = VoiceListener.shared.clip, c.id == id, c.released, c.refined == nil { c.refined = text }
+                    if let c = VoiceListener.shared.clip, c.id == id, c.released, c.refined == nil { c.refineState = "apple"; c.refined = text }
                 }
             }
             exit(0)

@@ -1395,6 +1395,8 @@ async def init_db() -> None:
 
         # ── Performance composite indexes (idempotent, post-migration) ──
         for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS ix_messages_conv_branch_seq_id "
+            "ON messages(conversation_id, branch_id, sequence, id)",
             "CREATE INDEX IF NOT EXISTS ix_messages_conv_branch_comp_seq "
             "ON messages(conversation_id, branch_id, compressed, sequence)",
             "CREATE INDEX IF NOT EXISTS ix_conversations_user_arch_pin_upd "

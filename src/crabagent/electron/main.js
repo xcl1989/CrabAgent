@@ -2816,7 +2816,7 @@ app.whenReady().then(async () => {
       hud: voiceHud, invalidate: () => cancelNavigation(),
       ipcMain, getWindow: () => win, origin: BACKEND_URL,
       powerMonitor: require('electron').powerMonitor,
-      status: refreshVoiceMenu,
+      status: refreshVoiceMenu, log,
       ask: async startup => {
         const automatic = startup && autoPermit && voiceOnline;
         autoPermit = false;

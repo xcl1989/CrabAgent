@@ -38,6 +38,7 @@ interface ModelOption {
 }
 
 interface Props {
+  active: boolean;
   sessionId: string | null;
   onSessionChange: (sessionId: string) => void;
 }
@@ -48,7 +49,7 @@ const nextLiveId = () => `live-${++liveSeq}`;
 const MAX_IMAGES = 5;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
-export function MobileTimeline({ sessionId, onSessionChange }: Props) {
+export function MobileTimeline({ active, sessionId, onSessionChange }: Props) {
   const { t } = useTranslation();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -322,7 +323,7 @@ export function MobileTimeline({ sessionId, onSessionChange }: Props) {
         </div>
       </div>
 
-      {sessionId && <BackgroundTasks key={sessionId} sessionId={sessionId} mobile />}
+      {active && sessionId && <BackgroundTasks key={sessionId} sessionId={sessionId} mobile />}
 
       {/* 时间线 */}
       <div className="flex-1 overflow-y-auto px-4 pt-3 pb-4">

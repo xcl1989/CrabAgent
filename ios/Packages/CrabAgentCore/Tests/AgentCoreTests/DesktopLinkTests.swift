@@ -546,3 +546,169 @@ private let tasksJSON = """
     #expect(acp.models.map(\.id) == ["gemini-4-neon"])
     #expect(acp.thinkingLevels == ["low", "high"])
 }
+
+@Test @MainActor func uploadFileAndSendPromptWithImagesAndFetchMessageImages() async throws {
+    let t = StubTransport()
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/files/upload", 200, #"{"status":"ok","file":"report.pdf","size":2048,"path":"/Users/me/.crabagent/uploads/1/report.pdf"}"#),
+        ("/api/sessions/s1/prompt", 202, #"{"status":"started"}"#),
+        ("/api/sessions/s1/messages/42/images", 200, #"{"images":["data:image/jpeg;base64,AAAA"]}"#),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+
+    let uploaded = try await link.uploadFile(
+        name: "report.pdf",
+        mimeType: "application/pdf",
+        data: Data("PDFDATA".utf8)
+    )
+    #expect(uploaded.file == "report.pdf")
+    #expect(uploaded.size == 2048)
+    #expect(uploaded.path == "/Users/me/.crabagent/uploads/1/report.pdf")
+    let uploadCall = try #require(t.calls.last { $0.path.hasSuffix("/api/files/upload") })
+    #expect(uploadCall.auth == "Bearer dev-token-123")
+    #expect(uploadCall.contentType?.hasPrefix("multipart/form-data; boundary=") == true)
+    let uploadBody = String(decoding: try #require(uploadCall.body), as: UTF8.self)
+    #expect(uploadBody.contains("name=\"file\"; filename=\"report.pdf\""))
+    #expect(uploadBody.contains("Content-Type: application/pdf"))
+    #expect(uploadBody.contains("PDFDATA"))
+
+    let promptText = DesktopLink.formatAttachedFilesPrompt(message: "帮我总结", files: [uploaded], imageCount: 1)
+    #expect(promptText.contains("帮我总结"))
+    #expect(promptText.contains("/Users/me/.crabagent/uploads/1/report.pdf (report.pdf, 2KB)"))
+
+    try await link.sendPrompt(
+        sessionID: "s1",
+        message: promptText,
+        images: ["data:image/jpeg;base64,AAAA"],
+        agentName: "antigravity"
+    )
+    let promptCall = try #require(t.calls.last { $0.path.hasSuffix("/api/sessions/s1/prompt") })
+    let promptBody = try #require(promptCall.body)
+    let sent = try #require(JSONSerialization.jsonObject(with: promptBody) as? [String: Any])
+    #expect(sent["agent"] as? String == "antigravity")
+    #expect(sent["images"] as? [String] == ["data:image/jpeg;base64,AAAA"])
+
+    let imgs = try await link.messageImages(sessionID: "s1", messageID: 42)
+    #expect(imgs == ["data:image/jpeg;base64,AAAA"])
+}
+
+@Test func formatAttachedFilesPromptAndMessageDisplayContent() {
+    #expect(DesktopLink.formatAttachedFilesPrompt(message: "  ", files: [], imageCount: 1) == "请分析这张图片")
+    #expect(DesktopLink.formatAttachedFilesPrompt(message: "", files: [], imageCount: 3) == "请分析这些图片")
+    let f = UploadedDesktopFile(file: "a.docx", size: 500, path: "/tmp/a.docx")
+    let filesOnly = DesktopLink.formatAttachedFilesPrompt(message: "", files: [f], imageCount: 0)
+    #expect(filesOnly.hasPrefix("📎 附件：\n- /tmp/a.docx (a.docx, 1KB)"))
+
+    let multimodal = DesktopMessage(
+        id: 10,
+        role: "user",
+        content: #"[{"type":"text","text":"看看这张图"},{"type":"image_url","image_url":{"url":""},"file_path":"/tmp/x.jpg"}]"#,
+        hasImages: true
+    )
+    #expect(multimodal.displayContent == "看看这张图")
+
+    let plainJSONTool = DesktopMessage(id: 11, role: "assistant", content: #"[{"id":1}]"#)
+    #expect(plainJSONTool.displayContent == #"[{"id":1}]"#)
+}
+
+@Test @MainActor func desktopMessageHistoryPaginatesAndCatchesUpWithoutDroppingOlderPages() async throws {
+    final class PagedTransport: DesktopTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var queries: [String] = []
+        var failPageWith404 = false
+
+        private func record(_ entry: String) {
+            lock.lock(); queries.append(entry); lock.unlock()
+        }
+
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            let path = request.url?.path ?? ""
+            let query = request.url?.query ?? ""
+            record("\(path)?\(query)")
+
+            if path.hasSuffix("/health") { return (Data("{}".utf8), 200) }
+            if path.hasSuffix("/api/pairing/redeem") { return (Data(redeemJSON.utf8), 200) }
+            if path.hasSuffix("/api/sessions/s1/messages") {
+                return (Data(#"[{"id":1,"sequence":1,"role":"user","content":"legacy"}]"#.utf8), 200)
+            }
+            if path.hasSuffix("/api/sessions/s1/message-page") {
+                if failPageWith404 { return (Data(#"{"detail":"Not Found"}"#.utf8), 404) }
+                if query.contains("before=3%3A30") || query.contains("before=3:30") {
+                    return (Data(#"{"messages":[{"id":10,"sequence":1,"role":"user","content":"m1"},{"id":20,"sequence":2,"role":"assistant","content":"m2"}],"has_more":false,"branch":"main"}"#.utf8), 200)
+                }
+                if query.contains("after=3%3A29") || query.contains("after=3:29") || query.contains("after=1%3A9") || query.contains("after=1:9") {
+                    return (Data(#"{"messages":[{"id":10,"sequence":1,"role":"user","content":"m1"},{"id":20,"sequence":2,"role":"assistant","content":"m2"},{"id":30,"sequence":3,"role":"user","content":"m3"},{"id":40,"sequence":4,"role":"assistant","content":"m4"},{"id":50,"sequence":5,"role":"user","content":"m5"}],"has_more":false,"branch":"main"}"#.utf8), 200)
+                }
+                return (Data(#"{"messages":[{"id":30,"sequence":3,"role":"user","content":"m3"},{"id":40,"sequence":4,"role":"assistant","content":"m4"}],"has_more":true,"branch":"main"}"#.utf8), 200)
+            }
+            return (Data("{}".utf8), 404)
+        }
+    }
+
+    let t = PagedTransport()
+    let link = DesktopLink(transport: t, store: MemoryStore(), deviceName: "测试 iPhone")
+    try await link.pair(code: "abc", servers: [server])
+
+    let history = DesktopMessageHistory()
+    try await history.syncLatest(using: link, sessionID: "s1", limit: 2)
+    #expect(history.rows.map(\.id) == [30, 40])
+    #expect(history.hasMore == true)
+    #expect(history.branch == "main")
+
+    let prepended = try await history.loadOlder(using: link, sessionID: "s1", limit: 2)
+    #expect(prepended)
+    #expect(history.rows.map(\.id) == [10, 20, 30, 40])
+    #expect(history.hasMore == false)
+
+    // Incremental catch-up via `after=` appends id=50 while keeping older rows [10, 20].
+    try await history.syncLatest(using: link, sessionID: "s1", limit: 2)
+    #expect(history.rows.map(\.id) == [10, 20, 30, 40, 50])
+
+    // Legacy desktop fallback when `/message-page` returns 404.
+    t.failPageWith404 = true
+    let legacyHistory = DesktopMessageHistory()
+    try await legacyHistory.syncLatest(using: link, sessionID: "s1")
+    #expect(legacyHistory.legacyFallback)
+    #expect(legacyHistory.rows.map(\.content) == ["legacy"])
+}
+
+@Test @MainActor func desktopLinkCachesMetadataWithinTTLAndForcesWhenRequested() async throws {
+    let t = StubTransport()
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/task-requests", 200, #"{"requests":[]}"#),
+        ("/api/tasks", 200, "[]"),
+        ("/api/sessions", 200, "[]"),
+        ("/api/mobile/capabilities", 200, #"{"default_workspace":"/tmp","recent_workspaces":["/tmp"],"agents":[],"features":{"searxng":false,"web_search":false,"officecli":false}}"#),
+        ("/api/providers", 200, #"[{"name":"deepseek","display_name":"DeepSeek","type":"deepseek","is_default":true,"enabled":true,"extra_models":[]}]"#),
+        ("/api/agents/acp/models", 200, #"{"available":true,"models":[{"id":"m1","name":"M1"}],"thinking_levels":["high"],"default_model":"m1","default_thinking_level":"high"}"#),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+
+    // First refresh fetches capabilities; second non-forced refresh reuses cached capabilities.
+    await link.refresh()
+    await link.refresh()
+    let capCallsAfterTwo = t.calls.filter { $0.path.hasSuffix("/api/mobile/capabilities") }.count
+    #expect(capCallsAfterTwo == 1)
+
+    // Forced refresh bypasses TTL.
+    await link.refresh(force: true)
+    let capCallsAfterForce = t.calls.filter { $0.path.hasSuffix("/api/mobile/capabilities") }.count
+    #expect(capCallsAfterForce == 2)
+
+    // Providers and ACP models also reuse in-memory TTL cache unless force == true.
+    _ = try await link.listProviders()
+    _ = try await link.listProviders()
+    #expect(t.calls.filter { $0.path.hasSuffix("/api/providers") }.count == 1)
+    _ = try await link.listProviders(force: true)
+    #expect(t.calls.filter { $0.path.hasSuffix("/api/providers") }.count == 2)
+
+    _ = try await link.fetchACPModels(agent: "antigravity")
+    _ = try await link.fetchACPModels(agent: "antigravity")
+    #expect(t.calls.filter { $0.path.hasSuffix("/api/agents/acp/models") }.count == 1)
+}

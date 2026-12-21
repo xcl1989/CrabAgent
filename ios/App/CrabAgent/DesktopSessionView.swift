@@ -1,6 +1,8 @@
 import AgentCore
+import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Full-screen pushed viewer & follow-up composer for an existing desktop
 /// conversation. Supports switching desktop Agent (including ACP), model,
@@ -24,8 +26,28 @@ struct DesktopSessionView: View {
         let task: String
     }
 
-    @State private var messages: [DesktopMessage] = []
+    private struct PendingImage: Identifiable {
+        let id = UUID()
+        let name: String
+        let jpegData: Data
+        let thumbnail: UIImage?
+    }
+
+    private struct PendingFile: Identifiable {
+        let id = UUID()
+        let url: URL
+        let name: String
+        let mimeType: String
+        let byteCount: Int
+    }
+
+    private static let maxAttachments = 5
+    private static let maxFileBytes = 20 * 1024 * 1024
+
+    @State private var history = DesktopMessageHistory()
+    @State private var loadingOlder = false
     @State private var optimisticUserMessage: String?
+    @State private var optimisticUserImages: [UIImage] = []
     @State private var streamingText = ""
     @State private var streamingThinking = ""
     @State private var activeTools: [ActiveTool] = []
@@ -33,11 +55,22 @@ struct DesktopSessionView: View {
     @State private var awaitingResponse = false
     @State private var thinkingExpanded = false
     @State private var draft = ""
+    @State private var pendingImages: [PendingImage] = []
+    @State private var pendingFiles: [PendingFile] = []
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var showingPhotos = false
+    @State private var showingCamera = false
+    @State private var showingScanner = false
+    @State private var showingFilePicker = false
+    @State private var uploadingAttachments = false
     @State private var loading = true
     @State private var sending = false
     @State private var aborting = false
     @State private var error: String?
     @State private var isNearBottom = true
+    @State private var hasDoneInitialScroll = false
+    @State private var isPerformingInitialScroll = false
+    @State private var initialScrollTask: _Concurrency.Task<Void, Never>?
     @State private var sseConnected = false
     @State private var sseGeneration = 0
     @State private var recorder = VoiceRecorder()
@@ -104,8 +137,14 @@ struct DesktopSessionView: View {
         awaitingResponse || !streamingThinking.isEmpty || !streamingText.isEmpty || !activeTools.isEmpty || !activeSubAgents.isEmpty
     }
 
+    private var totalAttachmentCount: Int {
+        pendingImages.count + pendingFiles.count
+    }
+
     private var canSend: Bool {
-        if sending || isStreaming || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        if sending || isStreaming { return false }
+        let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasText || totalAttachmentCount > 0 else { return false }
         if let agent = currentAgentObj, !agent.isReady { return false }
         return true
     }
@@ -139,8 +178,17 @@ struct DesktopSessionView: View {
         return "桌面默认模型"
     }
 
+    private var messages: [DesktopMessage] {
+        history.rows
+    }
+
+    private static func isRenderable(_ msg: DesktopMessage) -> Bool {
+        if msg.role == "user" || msg.role == "tool" { return true }
+        return msg.isAssistant && (!msg.displayContent.isEmpty || !(msg.reasoningContent ?? "").isEmpty)
+    }
+
     private var scrollSignal: String {
-        "\(messages.count)-\(optimisticUserMessage != nil)-\(streamingText.count)-\(streamingThinking.count)-\(activeTools.count)-\(activeSubAgents.count)-\(awaitingResponse)"
+        "\(loading)-\(messages.last?.id ?? 0)-\(optimisticUserMessage != nil)-\(streamingText.count)-\(streamingThinking.count)-\(activeTools.count)-\(activeSubAgents.count)-\(awaitingResponse)"
     }
 
     var body: some View {
@@ -152,22 +200,69 @@ struct DesktopSessionView: View {
                             ProgressView("正在加载桌面会话…")
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
+                        } else if history.hasMore {
+                            Group {
+                                if loadingOlder {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("正在加载更早消息…")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Button {
+                                        _Concurrency.Task { await loadOlderMessages(proxy: proxy) }
+                                    } label: {
+                                        Label("加载更早消息", systemImage: "arrow.up.circle")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .onAppear {
+                                guard hasDoneInitialScroll && !isPerformingInitialScroll && !loadingOlder && !isNearBottom else { return }
+                                _Concurrency.Task { await loadOlderMessages(proxy: proxy) }
+                            }
                         }
                         ForEach(messages) { msg in
-                            DesktopMessageRow(message: msg).id(msg.id)
+                            DesktopMessageRow(
+                                message: msg,
+                                sessionID: session.sessionID,
+                                link: link
+                            )
+                            .id(msg.id)
                         }
-                        if let optimisticUserMessage {
+                        if optimisticUserMessage != nil || !optimisticUserImages.isEmpty {
                             HStack {
                                 Spacer(minLength: 48)
-                                Text(optimisticUserMessage)
-                                    .lineSpacing(2)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .background(.teal.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .strokeBorder(.teal.opacity(0.22), lineWidth: 0.5)
-                                    )
+                                VStack(alignment: .trailing, spacing: 6) {
+                                    if !optimisticUserImages.isEmpty {
+                                        HStack(spacing: 6) {
+                                            ForEach(Array(optimisticUserImages.enumerated()), id: \.offset) { _, img in
+                                                Image(uiImage: img)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                                    .frame(width: 72, height: 72)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            }
+                                        }
+                                    }
+                                    if let optimisticUserMessage, !optimisticUserMessage.isEmpty {
+                                        Text(optimisticUserMessage)
+                                            .lineSpacing(2)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 10)
+                                            .background(.teal.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                    .strokeBorder(.teal.opacity(0.22), lineWidth: 0.5)
+                                            )
+                                    }
+                                }
                             }
                             .id("optimistic-user")
                         }
@@ -186,11 +281,15 @@ struct DesktopSessionView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        Color.clear
+                            .frame(height: 1)
+                            .id("desktop-bottom")
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
                     .padding(.bottom, 16)
                 }
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .simultaneousGesture(
                     TapGesture().onEnded {
                         if composerFocused { composerFocused = false }
@@ -201,28 +300,35 @@ struct DesktopSessionView: View {
                     let maxOffset = max(0, geo.contentSize.height - geo.containerSize.height)
                     return (maxOffset - geo.contentOffset.y) <= 120
                 } action: { _, near in
+                    guard hasDoneInitialScroll && !isPerformingInitialScroll else { return }
                     isNearBottom = near
                 }
                 .onChange(of: scrollSignal) { _, _ in
-                    guard isNearBottom else { return }
-                    if isStreaming {
-                        proxy.scrollTo("streaming", anchor: .bottom)
-                    } else if optimisticUserMessage != nil {
-                        proxy.scrollTo("optimistic-user", anchor: .bottom)
-                    } else if let last = messages.last {
-                        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last.id, anchor: .bottom) }
+                    if !hasDoneInitialScroll {
+                        guard !loading else { return }
+                        if messages.isEmpty && !isStreaming {
+                            hasDoneInitialScroll = true
+                            isNearBottom = true
+                            return
+                        }
+                        performInitialScrollToBottom(proxy)
+                        return
+                    }
+                    guard isNearBottom && !loadingOlder else { return }
+                    if isStreaming || optimisticUserMessage != nil {
+                        proxy.scrollTo("desktop-bottom", anchor: .bottom)
+                    } else if !messages.isEmpty {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("desktop-bottom", anchor: .bottom)
+                        }
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
-                    if !isNearBottom && (!messages.isEmpty || isStreaming) {
+                    if hasDoneInitialScroll && !isPerformingInitialScroll && !isNearBottom && (!messages.isEmpty || isStreaming) {
                         Button {
                             isNearBottom = true
                             withAnimation(.easeOut(duration: 0.25)) {
-                                if isStreaming {
-                                    proxy.scrollTo("streaming", anchor: .bottom)
-                                } else if let last = messages.last {
-                                    proxy.scrollTo(last.id, anchor: .bottom)
-                                }
+                                proxy.scrollTo("desktop-bottom", anchor: .bottom)
                             }
                         } label: {
                             Image(systemName: "chevron.down")
@@ -272,6 +378,27 @@ struct DesktopSessionView: View {
                 .padding(.top, 4)
             }
 
+            if uploadingAttachments {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.teal)
+                    Text("正在上传附件到桌面…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.teal.opacity(0.08), in: Capsule())
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+            }
+
+            if totalAttachmentCount > 0 {
+                stagedAttachmentStrip
+            }
+
             composerBar
         }
         .animation(.easeInOut(duration: 0.2), value: pendingRequests.count)
@@ -313,10 +440,44 @@ struct DesktopSessionView: View {
                 await decideInline(req, decision: decision, answer: answer)
             }
         }
+        .photosPicker(
+            isPresented: $showingPhotos,
+            selection: $photoItems,
+            maxSelectionCount: max(1, Self.maxAttachments - totalAttachmentCount),
+            matching: .images
+        )
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            _Concurrency.Task { await loadSelectedPhotos(items) }
+        }
+        .fullScreenCover(isPresented: $showingCamera) {
+            CameraPhotoPicker { data in
+                stageCapturedPhoto(data)
+            }
+        }
+        .fullScreenCover(isPresented: $showingScanner) {
+            DocumentScannerView(
+                onScanPDF: { url in
+                    stagePickedURLs([url])
+                },
+                onError: { msg in
+                    error = msg
+                }
+            )
+        }
+        .sheet(isPresented: $showingFilePicker) {
+            DocumentPicker(types: [.item]) { urls in
+                stagePickedURLs(urls)
+            }
+        }
         .task {
             await loadInitialData()
         }
-        .task(id: sseGeneration) {
+        .task(id: "\(sseGeneration)-\(scenePhase == .active)") {
+            guard scenePhase == .active else {
+                sseConnected = false
+                return
+            }
             await subscribeSSE()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -324,7 +485,6 @@ struct DesktopSessionView: View {
             _Concurrency.Task {
                 await loadMessages()
                 await refreshPendingRequests()
-                sseGeneration &+= 1
             }
         }
         .onChange(of: recorder.transcript) { _, newText in
@@ -335,6 +495,7 @@ struct DesktopSessionView: View {
             if let err, !err.isEmpty { error = err }
         }
         .onDisappear {
+            initialScrollTask?.cancel()
             if recorder.isRecording { recorder.cancel() }
         }
     }
@@ -669,80 +830,207 @@ struct DesktopSessionView: View {
         return "正在等待桌面响应…"
     }
 
-    private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: 4) {
-            TextField("在桌面会话继续追问…", text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...5)
-                .focused($composerFocused)
-                .padding(.leading, 14)
-                .padding(.vertical, 9)
+    private var stagedAttachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(pendingImages) { img in
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            if let ui = img.thumbnail {
+                                Image(uiImage: ui)
+                                    .resizable()
+                                    .scaledToFill()
+                            } else {
+                                Color.secondary.opacity(0.15)
+                                    .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                            }
+                        }
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
+                        )
 
-            HStack(spacing: 4) {
-                if !isStreaming {
-                    Button {
-                        _Concurrency.Task { await toggleDictation() }
-                    } label: {
-                        Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(recorder.isRecording ? .red : .secondary)
-                            .frame(width: 32, height: 32)
-                            .contentShape(Circle())
+                        Button {
+                            pendingImages.removeAll { $0.id == img.id }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.white, .black.opacity(0.7))
+                        }
+                        .offset(x: 4, y: -4)
+                        .disabled(sending)
+                        .accessibilityLabel("移除图片")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(sending)
-                    .accessibilityLabel(recorder.isRecording ? "结束语音输入" : "语音输入")
+                    .padding(.top, 4)
+                    .padding(.trailing, 4)
                 }
 
-                Button {
-                    if isStreaming {
-                        _Concurrency.Task { await abortTurn() }
-                    } else {
-                        _Concurrency.Task { await sendFollowUp() }
-                    }
-                } label: {
-                    Group {
-                        if sending || aborting {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.white)
-                        } else if isStreaming {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.white)
-                        } else {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundStyle(canSend ? Color.white : Color.secondary.opacity(0.6))
+                ForEach(pendingFiles) { file in
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.fill")
+                            .font(.caption)
+                            .foregroundStyle(.teal)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(file.name)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                                .frame(maxWidth: 140, alignment: .leading)
+                            Text(Self.formatByteCount(file.byteCount))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
+                        Button {
+                            pendingFiles.removeAll { $0.id == file.id }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sending)
+                        .accessibilityLabel("移除附件 \(file.name)")
                     }
-                    .frame(width: 32, height: 32)
-                    .background(
-                        (isStreaming || canSend || sending) ? Color.teal : Color.primary.opacity(0.08),
-                        in: Circle()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                     )
                 }
-                .buttonStyle(.plain)
-                .disabled(isStreaming ? aborting : !canSend)
-                .accessibilityLabel(isStreaming ? "停止桌面生成" : "发送")
             }
-            .padding(.trailing, 4)
-            .padding(.bottom, 4)
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
         }
-        .background(
-            Color(uiColor: .secondarySystemFill),
-            in: RoundedRectangle(cornerRadius: 21, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 21, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
+    }
+
+    private var composerBar: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Menu {
+                if CameraPhotoPicker.isAvailable {
+                    Button { showingCamera = true } label: {
+                        Label("拍照", systemImage: "camera")
+                    }
+                }
+                Button { showingPhotos = true } label: {
+                    Label("从相册选图", systemImage: "photo.on.rectangle")
+                }
+                if DocumentScannerView.isSupported {
+                    Button { showingScanner = true } label: {
+                        Label("扫描文稿", systemImage: "doc.viewfinder")
+                    }
+                }
+                Button { showingFilePicker = true } label: {
+                    Label("选择文件", systemImage: "paperclip")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(totalAttachmentCount >= Self.maxAttachments ? Color.secondary : Color.primary)
+                    .frame(width: 38, height: 38)
+                    .background(Color(uiColor: .secondarySystemFill), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+            .disabled(sending || isStreaming || totalAttachmentCount >= Self.maxAttachments)
+            .accessibilityLabel("添加图片或文件")
+
+            HStack(alignment: .bottom, spacing: 4) {
+                TextField("在桌面会话继续追问…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...5)
+                    .focused($composerFocused)
+                    .padding(.leading, 14)
+                    .padding(.vertical, 9)
+
+                HStack(spacing: 4) {
+                    if !isStreaming {
+                        Button {
+                            _Concurrency.Task { await toggleDictation() }
+                        } label: {
+                            Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(recorder.isRecording ? .red : .secondary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sending)
+                        .accessibilityLabel(recorder.isRecording ? "结束语音输入" : "语音输入")
+                    }
+
+                    Button {
+                        if isStreaming {
+                            _Concurrency.Task { await abortTurn() }
+                        } else {
+                            _Concurrency.Task { await sendFollowUp() }
+                        }
+                    } label: {
+                        Group {
+                            if sending || aborting {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.white)
+                            } else if isStreaming {
+                                Image(systemName: "stop.fill")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.white)
+                            } else {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(canSend ? Color.white : Color.secondary.opacity(0.6))
+                            }
+                        }
+                        .frame(width: 32, height: 32)
+                        .background(
+                            (isStreaming || canSend || sending) ? Color.teal : Color.primary.opacity(0.08),
+                            in: Circle()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isStreaming ? aborting : !canSend)
+                    .accessibilityLabel(isStreaming ? "停止桌面生成" : "发送")
+                }
+                .padding(.trailing, 4)
+                .padding(.bottom, 4)
+            }
+            .background(
+                Color(uiColor: .secondarySystemFill),
+                in: RoundedRectangle(cornerRadius: 21, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 21, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+        }
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 8)
     }
 
     // MARK: - Actions & Data Loading
+
+    private func performInitialScrollToBottom(_ proxy: ScrollViewProxy) {
+        hasDoneInitialScroll = true
+        isPerformingInitialScroll = true
+        isNearBottom = true
+        initialScrollTask?.cancel()
+        proxy.scrollTo("desktop-bottom", anchor: .bottom)
+        initialScrollTask = _Concurrency.Task { @MainActor in
+            defer { isPerformingInitialScroll = false }
+            // LazyVStack estimates heights on the first pass; re-pin once layout settles.
+            try? await _Concurrency.Task.sleep(for: .milliseconds(80))
+            guard !_Concurrency.Task.isCancelled else { return }
+            proxy.scrollTo("desktop-bottom", anchor: .bottom)
+            try? await _Concurrency.Task.sleep(for: .milliseconds(80))
+            guard !_Concurrency.Task.isCancelled else { return }
+            proxy.scrollTo("desktop-bottom", anchor: .bottom)
+            isNearBottom = true
+        }
+    }
 
     private func toggleDictation() async {
         if recorder.isRecording {
@@ -781,17 +1069,24 @@ struct DesktopSessionView: View {
     }
 
     private func loadInitialData() async {
+        // Hydrate cached providers immediately so pickers are ready without waiting.
+        if !link.cachedProviders.isEmpty {
+            providers = link.cachedProviders.filter { $0.enabled && $0.type != "gemini-subscription" }
+        }
         async let msgsTask: Void = loadMessages()
         async let reqsTask: Void = refreshPendingRequests()
-        if link.capabilities == nil {
-            _ = try? await link.fetchCapabilities()
-        }
-        if let fetchedProviders = try? await link.listProviders() {
-            providers = fetchedProviders.filter { $0.enabled && $0.type != "gemini-subscription" }
-        }
-        if isACPAgent {
-            if let fetched = try? await link.fetchACPModels(agent: selectedAgent) {
-                acpModelsCache[selectedAgent] = fetched
+        // Prefetch metadata in parallel without blocking message display.
+        _Concurrency.Task {
+            if link.capabilities == nil {
+                _ = try? await link.fetchCapabilities()
+            }
+            if let fetchedProviders = try? await link.listProviders() {
+                providers = fetchedProviders.filter { $0.enabled && $0.type != "gemini-subscription" }
+            }
+            if isACPAgent {
+                if let fetched = try? await link.fetchACPModels(agent: selectedAgent) {
+                    acpModelsCache[selectedAgent] = fetched
+                }
             }
         }
         _ = await (msgsTask, reqsTask)
@@ -799,11 +1094,11 @@ struct DesktopSessionView: View {
 
     private func loadMessages() async {
         do {
-            let loaded = try await link.messages(sessionID: session.sessionID)
-            messages = loaded
+            try await history.syncLatest(using: link, sessionID: session.sessionID)
             if let pending = optimisticUserMessage,
-               loaded.last(where: { $0.role == "user" })?.content.trimmingCharacters(in: .whitespacesAndNewlines) == pending {
+               history.rows.last(where: { $0.role == "user" })?.displayContent.trimmingCharacters(in: .whitespacesAndNewlines) == pending {
                 optimisticUserMessage = nil
+                optimisticUserImages = []
             }
             error = nil
         } catch let e as DesktopLinkError {
@@ -812,6 +1107,25 @@ struct DesktopSessionView: View {
             self.error = error.localizedDescription
         }
         loading = false
+    }
+
+    private func loadOlderMessages(proxy: ScrollViewProxy) async {
+        guard !loadingOlder && history.hasMore else { return }
+        let anchorID = messages.first(where: Self.isRenderable)?.id
+        loadingOlder = true
+        defer { loadingOlder = false }
+        do {
+            let prepended = try await history.loadOlder(using: link, sessionID: session.sessionID)
+            if prepended, let anchorID {
+                proxy.scrollTo(anchorID, anchor: .top)
+                try? await _Concurrency.Task.sleep(for: .milliseconds(40))
+                proxy.scrollTo(anchorID, anchor: .top)
+            }
+        } catch let e as DesktopLinkError {
+            error = e.message
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 
     private func refreshPendingRequests() async {
@@ -834,9 +1148,62 @@ struct DesktopSessionView: View {
     }
 
     private func subscribeSSE() async {
+        @MainActor
+        final class DeltaCoalescer {
+            var text = ""
+            var thinking = ""
+            var lastFlush = Date.distantPast
+            var pendingTask: _Concurrency.Task<Void, Never>?
+            let onFlush: (String, String) -> Void
+
+            init(onFlush: @escaping (String, String) -> Void) {
+                self.onFlush = onFlush
+            }
+
+            func push(text deltaText: String = "", thinking deltaThinking: String = "") {
+                if !deltaText.isEmpty { text += deltaText }
+                if !deltaThinking.isEmpty { thinking += deltaThinking }
+                let now = Date()
+                if now.timeIntervalSince(lastFlush) >= 0.05 {
+                    flush()
+                } else if pendingTask == nil {
+                    pendingTask = _Concurrency.Task { @MainActor [weak self] in
+                        try? await _Concurrency.Task.sleep(for: .milliseconds(50))
+                        guard !_Concurrency.Task.isCancelled else { return }
+                        self?.flush()
+                    }
+                }
+            }
+
+            func flush() {
+                pendingTask?.cancel()
+                pendingTask = nil
+                guard !text.isEmpty || !thinking.isEmpty else { return }
+                let outText = text
+                let outThinking = thinking
+                text = ""
+                thinking = ""
+                lastFlush = Date()
+                onFlush(outText, outThinking)
+            }
+
+            func reset() {
+                pendingTask?.cancel()
+                pendingTask = nil
+                text = ""
+                thinking = ""
+            }
+        }
+
         var attempt = 0
+        let coalescer = DeltaCoalescer { outText, outThinking in
+            if !outText.isEmpty { streamingText += outText }
+            if !outThinking.isEmpty { streamingThinking += outThinking }
+        }
+        defer { coalescer.reset() }
+
         while !_Concurrency.Task.isCancelled {
-            guard let stream = link.eventStream(sessionID: session.sessionID) else {
+            guard scenePhase == .active, let stream = link.eventStream(sessionID: session.sessionID) else {
                 sseConnected = false
                 return
             }
@@ -849,20 +1216,23 @@ struct DesktopSessionView: View {
                         if running { awaitingResponse = true }
                     case .thinkingDelta(let s):
                         awaitingResponse = true
-                        streamingThinking += s
+                        coalescer.push(thinking: s)
                     case .textDelta(let s):
                         awaitingResponse = true
-                        streamingText += s
+                        coalescer.push(text: s)
                     case .toolCall(let id, let name, let summary):
+                        coalescer.flush()
                         awaitingResponse = true
                         activeTools.append(ActiveTool(id: id, name: name, summary: summary))
                     case .toolResult(let id, let name, _, _):
+                        coalescer.flush()
                         if let idx = activeTools.firstIndex(where: { !id.isEmpty && $0.id == id }) {
                             activeTools.remove(at: idx)
                         } else if let idx = activeTools.lastIndex(where: { $0.name == name }) {
                             activeTools.remove(at: idx)
                         }
                     case .subAgentStart(let id, _, let displayName, let task):
+                        coalescer.flush()
                         awaitingResponse = true
                         activeSubAgents.append(ActiveSubAgent(id: id.isEmpty ? UUID().uuidString : id, displayName: displayName, task: task))
                     case .subAgentDone(let id, let name):
@@ -872,16 +1242,20 @@ struct DesktopSessionView: View {
                             activeSubAgents.remove(at: idx)
                         }
                     case .confirmRequest, .inputRequest:
+                        coalescer.flush()
                         await refreshPendingRequests()
                     case .requestResolved(let key, _):
                         pendingRequests.removeAll { $0.requestKey == key }
                     case .messageCreated:
+                        coalescer.flush()
                         // Reload persisted messages (e.g. user turn or intermediate bubble) without
                         // wiping active thinking/tool state mid-turn.
                         await loadMessages()
                     case .turnDone:
+                        coalescer.reset()
                         awaitingResponse = false
                         optimisticUserMessage = nil
+                        optimisticUserImages = []
                         streamingText = ""
                         streamingThinking = ""
                         activeTools = []
@@ -889,6 +1263,7 @@ struct DesktopSessionView: View {
                         await loadMessages()
                         await refreshPendingRequests()
                     case .error(let msg):
+                        coalescer.reset()
                         awaitingResponse = false
                         streamingText = ""
                         streamingThinking = ""
@@ -896,10 +1271,12 @@ struct DesktopSessionView: View {
                         activeSubAgents = []
                         error = msg
                     case .keepalive, .taskUpdated:
-                        break
+                        coalescer.flush()
                     }
                 }
+                coalescer.flush()
             } catch {
+                coalescer.flush()
                 if _Concurrency.Task.isCancelled { return }
             }
             sseConnected = false
@@ -929,22 +1306,181 @@ struct DesktopSessionView: View {
         }
     }
 
+    private func loadSelectedPhotos(_ items: [PhotosPickerItem]) async {
+        defer { photoItems = [] }
+        var failed = 0
+        for item in items {
+            guard totalAttachmentCount < Self.maxAttachments else { break }
+            if let raw = try? await item.loadTransferable(type: Data.self) {
+                if !stageImageData(raw, name: "照片 \(pendingImages.count + 1).jpg") {
+                    failed += 1
+                }
+            } else {
+                failed += 1
+            }
+        }
+        if failed > 0 {
+            error = "有 \(failed) 张照片读取或压缩失败，已跳过。"
+        }
+    }
+
+    private func stageCapturedPhoto(_ rawData: Data) {
+        guard totalAttachmentCount < Self.maxAttachments else {
+            error = "单条消息最多附带 \(Self.maxAttachments) 个附件。"
+            return
+        }
+        if !stageImageData(rawData, name: "拍照 \(pendingImages.count + 1).jpg") {
+            error = "照片处理失败，请重试。"
+        }
+    }
+
+    @discardableResult
+    private func stageImageData(_ rawData: Data, name: String) -> Bool {
+        guard let prepared = try? ImageAttachmentStore.prepareJPEG(from: rawData),
+              prepared.data.count <= ImageAttachmentStore.maxEncodedBytes else {
+            return false
+        }
+        pendingImages.append(
+            PendingImage(name: name, jpegData: prepared.data, thumbnail: UIImage(data: prepared.data))
+        )
+        return true
+    }
+
+    private func stagePickedURLs(_ urls: [URL]) {
+        var skippedLimit = 0
+        var skippedTooLarge: [String] = []
+        var skippedUnreadable: [String] = []
+
+        for url in urls {
+            if pendingFiles.contains(where: { $0.url == url }) { continue }
+            guard totalAttachmentCount < Self.maxAttachments else {
+                skippedLimit += 1
+                continue
+            }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+            let name = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+            let utType = UTType(filenameExtension: url.pathExtension)
+            let isRasterImage = utType?.conforms(to: .image) == true && utType != .svg
+
+            if isRasterImage, let raw = try? Data(contentsOf: url),
+               stageImageData(raw, name: name) {
+                continue
+            }
+
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                  let size = values.fileSize else {
+                // Fall back to reading bytes when fileSizeKey is unavailable
+                if let data = try? Data(contentsOf: url) {
+                    if data.count > Self.maxFileBytes {
+                        skippedTooLarge.append(name)
+                    } else {
+                        let mime = utType?.preferredMIMEType ?? "application/octet-stream"
+                        pendingFiles.append(PendingFile(url: url, name: name, mimeType: mime, byteCount: data.count))
+                    }
+                } else {
+                    skippedUnreadable.append(name)
+                }
+                continue
+            }
+
+            if size > Self.maxFileBytes {
+                skippedTooLarge.append(name)
+                continue
+            }
+            let mime = utType?.preferredMIMEType ?? "application/octet-stream"
+            pendingFiles.append(PendingFile(url: url, name: name, mimeType: mime, byteCount: size))
+        }
+
+        var notices: [String] = []
+        if !skippedTooLarge.isEmpty {
+            notices.append("超过 20 MB 限制：\(skippedTooLarge.joined(separator: "、"))")
+        }
+        if !skippedUnreadable.isEmpty {
+            notices.append("无法读取：\(skippedUnreadable.joined(separator: "、"))")
+        }
+        if skippedLimit > 0 {
+            notices.append("单条消息最多附带 \(Self.maxAttachments) 个附件，已忽略多余的 \(skippedLimit) 个")
+        }
+        if !notices.isEmpty {
+            error = notices.joined(separator: "；")
+        }
+    }
+
+    private static func formatByteCount(_ bytes: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+
     private func sendFollowUp() async {
         if recorder.isRecording { await stopDictation() }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let imagesToSend = pendingImages
+        let filesToSend = pendingFiles
+        guard !text.isEmpty || !imagesToSend.isEmpty || !filesToSend.isEmpty else { return }
+
+        // Read local file bytes up front before mutating UI state so unreadable
+        // files fail fast without losing the draft.
+        var filePayloads: [(PendingFile, Data)] = []
+        for file in filesToSend {
+            let accessed = file.url.startAccessingSecurityScopedResource()
+            defer { if accessed { file.url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: file.url) else {
+                error = "无法读取附件「\(file.name)」，请移除后重试。"
+                return
+            }
+            if data.count > Self.maxFileBytes {
+                error = "附件「\(file.name)」超过 20 MB 限制。"
+                return
+            }
+            filePayloads.append((file, data))
+        }
+
         draft = ""
+        pendingImages = []
+        pendingFiles = []
+        error = nil
         composerFocused = false
         isNearBottom = true
-        optimisticUserMessage = text
-        awaitingResponse = true
         sending = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        defer { sending = false }
+        defer {
+            sending = false
+            uploadingAttachments = false
+        }
+
         do {
+            var uploadedFiles: [UploadedDesktopFile] = []
+            if !filePayloads.isEmpty {
+                uploadingAttachments = true
+                for (file, data) in filePayloads {
+                    let uploaded = try await link.uploadFile(
+                        name: file.name,
+                        mimeType: file.mimeType,
+                        data: data
+                    )
+                    uploadedFiles.append(uploaded)
+                }
+                uploadingAttachments = false
+            }
+
+            let imageDataURLs = imagesToSend.map {
+                "data:image/jpeg;base64,\($0.jpegData.base64EncodedString())"
+            }
+            let composed = DesktopLink.formatAttachedFilesPrompt(
+                message: text,
+                files: uploadedFiles,
+                imageCount: imageDataURLs.count
+            )
+
+            optimisticUserMessage = composed
+            optimisticUserImages = imagesToSend.compactMap(\.thumbnail)
+            awaitingResponse = true
+
             try await link.sendPrompt(
                 sessionID: session.sessionID,
-                message: text,
+                message: composed,
+                images: imageDataURLs,
                 agentName: selectedAgent,
                 model: selectedModel.isEmpty ? nil : selectedModel,
                 provider: (!isACPAgent && !selectedProvider.isEmpty) ? selectedProvider : nil,
@@ -954,13 +1490,19 @@ struct DesktopSessionView: View {
         } catch let e as DesktopLinkError {
             awaitingResponse = false
             optimisticUserMessage = nil
+            optimisticUserImages = []
             error = e.message
             draft = text
+            pendingImages = imagesToSend
+            pendingFiles = filesToSend
         } catch {
             awaitingResponse = false
             optimisticUserMessage = nil
+            optimisticUserImages = []
             self.error = error.localizedDescription
             draft = text
+            pendingImages = imagesToSend
+            pendingFiles = filesToSend
         }
     }
 
@@ -1365,23 +1907,77 @@ struct DesktopModelPickerSheet: View {
 
 // MARK: - Message Row
 
+/// Bounded in-memory cache for lazily fetched desktop message thumbnails so
+/// scrolling long multimodal conversations never grows RAM unboundedly or
+/// decodes base64 payloads on the main thread.
+@MainActor
+private final class DesktopMessageImageCache {
+    static let shared = DesktopMessageImageCache()
+
+    private final class Box {
+        let images: [UIImage]
+        init(_ images: [UIImage]) { self.images = images }
+    }
+
+    private let cache: NSCache<NSString, Box> = {
+        let c = NSCache<NSString, Box>()
+        c.countLimit = 48
+        return c
+    }()
+
+    func images(for key: String) -> [UIImage]? {
+        cache.object(forKey: key as NSString)?.images
+    }
+
+    func store(_ images: [UIImage], for key: String) {
+        cache.setObject(Box(images), forKey: key as NSString)
+    }
+}
+
 private struct DesktopMessageRow: View {
     let message: DesktopMessage
+    let sessionID: String
+    let link: DesktopLink
+    @State private var images: [UIImage]?
     @State private var copied = false
     @State private var reasoningExpanded = false
+
+    private var cacheKey: String { "\(sessionID)#\(message.id)" }
+
+    private var textContent: String {
+        message.displayContent
+    }
 
     var body: some View {
         if message.role == "user" {
             HStack {
                 Spacer(minLength: 48)
-                VStack(alignment: .trailing, spacing: 4) {
+                VStack(alignment: .trailing, spacing: 6) {
                     if message.hasImages == true {
-                        Label("含图片附件", systemImage: "photo")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        if let imgs = images, !imgs.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 72, height: 72)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
+                                            )
+                                    }
+                                }
+                            }
+                        } else {
+                            Label("含图片附件", systemImage: "photo")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    if !message.content.isEmpty {
-                        Text(message.content)
+                    if !textContent.isEmpty {
+                        Text(textContent)
                             .lineSpacing(2)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
@@ -1391,12 +1987,15 @@ private struct DesktopMessageRow: View {
                                     .strokeBorder(.teal.opacity(0.22), lineWidth: 0.5)
                             )
                             .contextMenu {
-                                Button { UIPasteboard.general.string = message.content } label: {
+                                Button { UIPasteboard.general.string = textContent } label: {
                                     Label("复制", systemImage: "doc.on.doc")
                                 }
                             }
                     }
                 }
+            }
+            .task(id: message.id) {
+                await loadImagesIfNeeded()
             }
         } else if message.role == "tool" {
             HStack(spacing: 6) {
@@ -1411,7 +2010,7 @@ private struct DesktopMessageRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(.quaternary, in: Capsule())
-        } else if message.isAssistant && (!message.content.isEmpty || !(message.reasoningContent ?? "").isEmpty) {
+        } else if message.isAssistant && (!textContent.isEmpty || !(message.reasoningContent ?? "").isEmpty) {
             VStack(alignment: .leading, spacing: 8) {
                 if let reasoning = message.reasoningContent, !reasoning.isEmpty {
                     VStack(alignment: .leading, spacing: 0) {
@@ -1450,20 +2049,35 @@ private struct DesktopMessageRow: View {
                 }
 
                 if message.hasImages == true {
-                    Label("此回复包含图片（可在桌面端查看原图）", systemImage: "photo")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if let imgs = images, !imgs.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 120, height: 120)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                            }
+                        }
+                    } else {
+                        Label("此回复包含图片（可在桌面端查看原图）", systemImage: "photo")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
-                if !message.content.isEmpty {
-                    MarkdownMessageView(text: message.content)
+                if !textContent.isEmpty {
+                    MarkdownMessageView(text: textContent)
+                        .equatable()
                         .contextMenu {
-                            Button { copyText(message.content) } label: {
+                            Button { copyText(textContent) } label: {
                                 Label("复制全文", systemImage: "doc.on.doc")
                             }
                         }
                     HStack(spacing: 4) {
-                        Button { copyText(message.content) } label: {
+                        Button { copyText(textContent) } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                                     .font(.system(size: 13))
@@ -1484,7 +2098,33 @@ private struct DesktopMessageRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .task(id: message.id) {
+                await loadImagesIfNeeded()
+            }
         }
+    }
+
+    private func loadImagesIfNeeded() async {
+        guard message.hasImages == true else { return }
+        if let hit = DesktopMessageImageCache.shared.images(for: cacheKey) {
+            images = hit
+            return
+        }
+        guard let urls = try? await link.messageImages(sessionID: sessionID, messageID: message.id),
+              !urls.isEmpty else { return }
+        let decoded: [UIImage] = await _Concurrency.Task.detached(priority: .utility) {
+            urls.compactMap(Self.decodeDataURLImage)
+        }.value
+        guard !decoded.isEmpty else { return }
+        DesktopMessageImageCache.shared.store(decoded, for: cacheKey)
+        images = decoded
+    }
+
+    private nonisolated static func decodeDataURLImage(_ raw: String) -> UIImage? {
+        guard let comma = raw.firstIndex(of: ",") else { return nil }
+        let b64 = String(raw[raw.index(after: comma)...])
+        guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
+        return UIImage(data: data)
     }
 
     private func copyText(_ text: String) {

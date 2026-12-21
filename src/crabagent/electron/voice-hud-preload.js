@@ -228,6 +228,11 @@ window.addEventListener('DOMContentLoaded', () => {
     const follow = !lastPhase || body.scrollHeight - body.clientHeight - body.scrollTop < 16;
     $('main').className = [f.done ? 'done' : '', /^等待/.test(f.phase) ? 'wait' : '', /出错|未发送|中断/.test(f.phase) ? 'error' : ''].join(' ');
     $('strong').textContent = f.phase;
+    const badge = $('#asr');
+    badge.textContent = f.asrLabel || 'CrabClaw';
+    badge.title = f.asrLabel ? '本次语音定稿：' + f.asrLabel : '';
+    badge.style.color = f.asrLabel?.startsWith('Qwen') ? '#6ee7d2' :
+      f.asrLabel?.startsWith('Apple') && !f.asrLabel.includes('极速模式') ? '#ffcd88' : '';
     const changed = questionKey !== f.question?.key;
     questionKey = f.question?.key;
     if (changed) selected.clear();

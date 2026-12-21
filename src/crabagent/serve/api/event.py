@@ -133,6 +133,9 @@ async def event_stream(
             logger.debug("Failed to re-emit pending confirms", exc_info=True)
 
         deferred_stream_event = None
+        # TEXT_DONE is a full replacement. The critical queue can overtake both
+        # buffered and deferred deltas; never append those to a finalized bubble.
+        finalized_at = float("-inf")
         try:
             while True:
                 if await request.is_disconnected():
@@ -198,7 +201,12 @@ async def event_stream(
                                 continue
                 if isinstance(event, AgentEvent):
                     try:
-                        yield event.to_sse()
+                        if event.type == EventType.TEXT_DELTA and event.timestamp <= finalized_at:
+                            continue
+                        payload = event.to_sse()
+                        if event.type == EventType.TEXT_DONE:
+                            finalized_at = max(finalized_at, event.timestamp)
+                        yield payload
                     except (TypeError, ValueError) as exc:
                         logger.error(
                             "SSE serialize error session=%s event=%s: %s",

@@ -9,12 +9,14 @@
  * 复用桌面端的 api client 与 LoginPage（登录一次，localStorage 长效）。
  * 桌面 UI 完全不受影响：App.tsx 仅在 hash 以 #/m 开头时渲染本组件。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
 import LoginPage from "../LoginPage";
 import { MobileTaskFlow } from "./MobileTaskFlow";
-import { MobileTimeline } from "./MobileTimeline";
+import { useVisiblePoll } from "./useVisiblePoll";
+
+const MobileTimeline = lazy(() => import("./MobileTimeline").then(m => ({ default: m.MobileTimeline })));
 
 type Tab = "tasks" | "chat";
 
@@ -46,24 +48,21 @@ export function MobileConsole() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
-  // 连接健康检查（Mac 离线 / Tailscale 未连时给出明确降级提示）
-  useEffect(() => {
-    let cancelled = false;
-    const check = async () => {
-      try {
-        const res = await fetch("/health", { signal: AbortSignal.timeout(5000) });
-        if (!cancelled) setHealthOk(res.ok);
-      } catch {
-        if (!cancelled) setHealthOk(false);
-      }
-    };
-    void check();
-    const timer = setInterval(check, 15000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
+  // The dashboard doubles as a health check. Only chat needs its own probe.
+  const check = useCallback(async (signal: AbortSignal) => {
+    try {
+      const res = await fetch("/health", { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+      if (!signal.aborted) setHealthOk(res.ok);
+      if (!res.ok) throw new Error("Health check failed");
+      return 30000;
+    } catch (error) {
+      if (!signal.aborted) setHealthOk(false);
+      throw error;
+    }
   }, []);
+  useVisiblePoll(authed && tab === "chat", check);
+  const [chatOpened, setChatOpened] = useState(false);
+  useEffect(() => { setChatOpened(opened => authed && (opened || tab === "chat")); }, [authed, tab]);
 
   const openSession = useCallback((sid: string) => {
     setSessionId(sid);
@@ -93,6 +92,8 @@ export function MobileConsole() {
           <button
             onClick={() => {
               api.clearToken();
+              setSessionId(null);
+              setHealthOk(null);
               setAuthed(false);
             }}
             className="text-[11px] text-zinc-500 border border-zinc-700 rounded-full px-2.5 py-1"
@@ -117,10 +118,14 @@ export function MobileConsole() {
       {/* 主区 */}
       <main className="flex-1 relative overflow-hidden">
         <div className={`absolute inset-0 overflow-y-auto ${tab !== "tasks" && "hidden"}`}>
-          <MobileTaskFlow focusKey={focusKey} onOpenSession={openSession} />
+          <MobileTaskFlow active={tab === "tasks"} onHealth={setHealthOk} focusKey={focusKey} onOpenSession={openSession} />
         </div>
         <div className={`absolute inset-0 ${tab !== "chat" && "hidden"}`}>
-          <MobileTimeline sessionId={sessionId} onSessionChange={setSessionId} />
+          {(chatOpened || tab === "chat") && (
+            <Suspense fallback={<div className="p-4">{t("mobile.connecting")}</div>}>
+              <MobileTimeline active={tab === "chat"} sessionId={sessionId} onSessionChange={setSessionId} />
+            </Suspense>
+          )}
         </div>
       </main>
 

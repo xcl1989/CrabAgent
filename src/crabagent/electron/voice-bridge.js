@@ -1,7 +1,7 @@
 const { createInterface } = require('node:readline');
 
 // A separate helper lifetime lets us revoke capture even while a desktop action blocks.
-function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMonitor, hud, invalidate, status }) {
+function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMonitor, hud, invalidate, status, log }) {
   let current, chat;
   function closeChat() {
     if (chat) hud.close();
@@ -69,6 +69,13 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
         // Audio is private to the native helper and offline worker, never IPC to the page.
         if (msg?.event === 'refine') { owner.refiner?.refine(msg); return; }
         if (msg?.event === 'start') owner.refiner?.start(msg.id);
+        if (msg?.event === 'final') {
+          const info = owner.refiner?.diagnostic(msg);
+          if (info) log?.('[voice-asr] ' + JSON.stringify(info));
+          if (owner.interrupt || (msg.target && !owner.live)) {
+            owner.asrLabel = info ? require('./voice-asr').asrLabel(info) : '';
+          }
+        }
         if (msg?.event === 'cancel' || msg?.event === 'final') owner.refiner?.end(msg.id);
         if (msg?.event === 'error') return stop(msg.text);
         if (!['installing','ready','hold','start','cancel','final'].includes(msg?.event)) return;
@@ -92,7 +99,7 @@ function installVoiceBridge({ ipcMain, getWindow, origin, launch, ask, powerMoni
     if (!current.live) wc.setBackgroundThrottling(false);
     chat = undefined;
     current.live = true;
-    hud.update(frame);
+    hud.update(current.asrLabel ? {...frame, asrLabel:current.asrLabel} : frame);
     if (frame.done || frame.paused) invalidate?.();
     if (frame.done) {
       current.clip = null;

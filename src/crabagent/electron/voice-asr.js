@@ -5,7 +5,13 @@ const path = require('node:path');
 const os = require('node:os');
 const root = path.join(os.homedir(), '.crabagent', 'asr');
 const python = path.join(root, '.venv', 'bin', 'python');
-const worker = path.join(__dirname.replace(/app\.asar(?=\/)/, 'app.asar.unpacked'), 'voice_asr.py');
+// Python cannot read Electron's virtual app.asar filesystem. The module
+// lives at its root, so __dirname ends with app.asar (no trailing slash).
+function workerPath(dir) {
+  const base = path.basename(dir) === 'app.asar' ? dir + '.unpacked' : dir;
+  return path.join(base, 'voice_asr.py');
+}
+const worker = workerPath(__dirname);
 const models = require('./voice-models.json');
 const pref = path.join(root, 'mode');
 const keys = ['precise', 'light', 'apple'];
@@ -19,9 +25,13 @@ function available(key) {
   return !fs.existsSync(path.join(root, name+'.incomplete')) && Object.entries(files).every(([file,[bytes]]) =>
     fs.statSync(path.join(root,name,file),{throwIfNoEntry:false})?.size === bytes);
 }
-function mode() {
+function preferred() {
   let value = 'precise';
   try { value = fs.readFileSync(pref, 'utf8').trim(); } catch {}
+  return keys.includes(value) ? value : 'apple';
+}
+function mode() {
+  const value = preferred();
   return available(value) ? value : 'apple';
 }
 function select(key) {
@@ -126,46 +136,78 @@ async function manage(action,key) {
 function firstUse() {
   if (supported && !fs.existsSync(pref) && !available('precise') && !available('light')) void choose();
 }
-function createRefiner(reply, launch = spawn, selected = mode, idleMs = 300000) {
-  let child, active, pending, timer, engine;
-  function reset() {
+const reasons = {
+  apple: '极速模式', unavailable: '模型不可用', startup_error: '启动失败',
+  worker_exit: '进程退出', load_timeout: '加载超时', timeout: '定稿超时',
+  native_timeout: '等待超时', invalid_audio: '音频无效', no_audio: '无定稿音频',
+  empty: '结果无效', inference_error: '推理失败', protocol: '响应异常',
+};
+function asrLabel({engine, ms, reason, cold}) {
+  const source = engine === 'precise' ? 'Qwen 1.7B' : engine === 'light' ? 'Qwen 0.6B' : engine === 'apple' ? 'Apple' : '引擎未知';
+  const detail = reasons[reason] || (cold ? '冷启动' : '');
+  return [source, detail, ms == null ? '' : `${ms} ms`].filter(Boolean).join(' · ');
+}
+function createRefiner(reply, launch = spawn, selected = mode, idleMs = 300000, timeoutMs = 3500) {
+  let child, active, pending, timer, engine, ready=false, cold=false, reason, started;
+  function reset(failure) {
     clearTimeout(timer);
     const old = child;
     child = undefined;
     old?.kill();
+    if (failure) reason = failure;
     if (pending) reply(pending, '');
     pending = undefined;
   }
   function idle() { clearTimeout(timer); timer = setTimeout(reset, idleMs); timer.unref(); }
   function start(id) {
-    active = id;
     const next = selected();
     if (pending || engine !== next) reset();
-    engine = next;
-    if (next === 'apple') return;
+    active = id; engine = next; started = undefined;
+    cold = next !== 'apple' && (!child || !ready);
+    reason = undefined;
+    if (next === 'apple') {
+      reason = selected === mode && preferred() !== 'apple' ? 'unavailable' : 'apple';
+      return;
+    }
     idle();
     if (child) return;
+    ready = false;
     try {
       const proc = child = launch(python, ['-I','-u',worker,next], {stdio:['pipe','pipe','ignore']});
-      const failed = () => { if (child === proc) reset(); };
+      const failed = () => { if (child === proc) reset(ready ? 'worker_exit' : 'startup_error'); };
       proc.once('error',failed); proc.once('close',failed); proc.stdin.on('error',failed);
       createInterface({input:proc.stdout}).on('line', line => {
-        if (child !== proc || !pending) return;
+        if (child !== proc) return;
         let msg;
-        try { msg = JSON.parse(line); } catch { return failed(); }
-        if (msg?.id !== pending) return;
+        try { msg = JSON.parse(line); } catch { return reset('protocol'); }
+        if (msg?.ready === true) { ready = true; return; }
+        if (!pending || msg?.id !== pending) return;
+        ready = true;
         const id = pending; pending = undefined;
-        reply(id, typeof msg.text === 'string' ? msg.text : ''); idle();
+        const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+        reason = text ? undefined : ['invalid_audio','inference_error'].includes(msg.reason) ? msg.reason : 'empty';
+        reply(id, text); idle();
       });
-    } catch { reset(); }
+    } catch { reset('startup_error'); }
   }
   function refine({id, pcm}) {
-    if (!child || active !== id || pending || typeof pcm !== 'string' || pcm.length > 1323000) return reply(id,'');
+    if (active !== id || pending) return;
+    started = performance.now();
+    if (!child) return reply(id,'');
+    if (typeof pcm !== 'string' || pcm.length > 1323000) { reason='invalid_audio'; return reply(id,''); }
     pending = id;
+    clearTimeout(timer);
+    timer = setTimeout(() => reset(ready ? 'timeout' : 'load_timeout'), timeoutMs);
     child.stdin.write(JSON.stringify({id,pcm})+'\n');
-    clearTimeout(timer); timer = setTimeout(reset, 3500);
+  }
+  function diagnostic(msg) {
+    if (active !== msg.id) return;
+    const used = msg.asr === 'qwen' ? engine : ['apple','no_audio','native_timeout'].includes(msg.asr) ? 'apple' : 'unknown';
+    const ms = Number.isSafeInteger(msg.asrMs) ? msg.asrMs : started == null ? null : Math.round(performance.now()-started);
+    return {engine:used, selected:engine, ms, cold, reason:used !== 'apple' ? null :
+      msg.asr === 'apple' ? reason || 'empty' : msg.asr};
   }
   function end(id) { if (active === id) { active = undefined; if (pending) reset(); } }
-  return {start, refine, end, close:reset};
+  return {start, refine, diagnostic, end, close:reset};
 }
-module.exports = {manage, mode, menu, createRefiner, available, attach, firstUse, cancel};
+module.exports = {workerPath, asrLabel, manage, mode, menu, createRefiner, available, attach, firstUse, cancel};

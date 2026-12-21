@@ -356,6 +356,21 @@ extension WorkState {
         transcript(conversationID: conversationID).filter { $0.seq > afterSeq }
     }
 
+    /// Paginated slice of a conversation's transcript in ascending `seq` order.
+    /// When `beforeSeq` is nil, returns the newest `limit` messages; otherwise
+    /// returns up to `limit` messages strictly before `beforeSeq`.
+    public func transcriptPage(
+        conversationID: String,
+        beforeSeq: UInt64? = nil,
+        limit: Int = 100
+    ) -> (messages: [ConversationMessage], hasMore: Bool) {
+        let clamped = max(1, limit)
+        let all = transcript(conversationID: conversationID)
+        let pool = beforeSeq.map { cut in all.filter { $0.seq < cut } } ?? all
+        guard pool.count > clamped else { return (pool, false) }
+        return (Array(pool.suffix(clamped)), true)
+    }
+
     /// Documents bound to a conversation, in import order.
     public func documents(conversationID: String) -> [ImportedDocument] {
         guard let conversation = conversations[conversationID] else { return [] }

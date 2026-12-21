@@ -183,3 +183,49 @@ def test_save_message_signature_has_expected_params():
     assert "branch_id" in sig.parameters
     assert "reasoning_content" in sig.parameters
 
+
+
+def test_chat_cursor_filters_before_limit_and_breaks_sequence_ties():
+    from sqlalchemy.orm import Session
+
+    from crabagent.serve.api.message import _page_query
+
+    engine = create_engine('sqlite://')
+    Message.__table__.create(engine)
+    with Session(engine) as db:
+        for i in range(1, 206):
+            db.add(Message(id=i, conversation_id=1, sequence=i // 3, compressed=True,
+                           role='experience' if i == 204 else 'user',
+                           branch_id='other' if i == 205 else 'main'))
+        db.commit()
+
+        def ids(cursor=None, forward=False):
+            return [m.id for m in db.scalars(_page_query(1, 'main', cursor, forward, 100))]
+
+        assert ids() == list(range(203, 102, -1))
+        assert ids((104 // 3, 104)) == list(range(103, 2, -1))
+        assert ids((4 // 3, 4)) == [3, 2, 1]
+        assert ids((103 // 3, 103), True) == list(range(104, 204))
+        assert ids((203 // 3, 203), True) == []
+
+
+async def test_display_page_contract(sessions):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from crabagent.serve.api.message import message_page
+
+    async with sessions() as db:
+        params = dict(session_id='s', user=SimpleNamespace(id=7), db=db, limit=2)
+        latest = await message_page(**params)
+        assert latest['has_more'] and latest['branch'] == 'main'
+        assert [m['id'] for m in latest['messages']] == [3, 4]
+        earlier = await message_page(**params, before='3:3')
+        assert not earlier['has_more']
+        assert [m['id'] for m in earlier['messages']] == [1, 2]
+        assert not (await message_page(**params, after='4:4'))['messages']
+        for query in ({'after': 'bad'}, {'before': '3:3', 'after': '2:2'}):
+            with pytest.raises(HTTPException) as error:
+                await message_page(**params, **query)
+            assert error.value.status_code == 422

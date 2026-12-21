@@ -1,5 +1,6 @@
+import { ListSearch } from "./ListSearch";
 import { useTranslation } from "react-i18next";
-import { useState, useEffect } from "react";
+import { lazy, Suspense, useRef, useState, useEffect } from "react";
 import {
   Plus,
   Pencil,
@@ -37,10 +38,12 @@ import {
   setDefaultToolPermissions,
   checkAcpAgent,
 } from "../api/agents";
-import AgentGrowthChart from "../components/AgentGrowthChart";
 import { Button, Input, Textarea, ConfirmDialog, EmptyState } from "../components/ui";
 import { toast } from "../components/ui/Toast";
 import { cn } from "../lib/cn";
+
+const AgentGrowthChart = lazy(() => import("../components/AgentGrowthChart"));
+
 
 const ICON_OPTIONS = [
   "🔍", "📊", "💻", "📝", "🤖", "🧠", "🎨", "🔧", "📡", "🛡️",
@@ -119,6 +122,9 @@ const DEFAULT_KEY = "__default__";
 
 export default function AgentsPage({ initialAgent }: { initialAgent?: string } = {}) {
   const { t: tr } = useTranslation();
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("allStatus");
+  const learnVersion = useRef(0);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [selectedName, setSelectedName] = useState<string | null>(initialAgent ?? null);
   const [editing, setEditing] = useState(false);
@@ -160,6 +166,7 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
   const selected = agents.find((a) => a.name === selectedName) || null;
 
   useEffect(() => {
+    ++learnVersion.current;
     if (selected && learningAgents.includes(selected.name)) {
       loadLearning(selected.name);
     } else {
@@ -168,9 +175,11 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
       setGrowthData([]);
       setRecentRuns([]);
     }
-  }, [selectedName, learningAgents]);
+  }, [selected?.name, learningAgents]);
 
   const loadLearning = async (agentName: string) => {
+    const version = ++learnVersion.current;
+    setAgentStats(null); setAgentMemories([]); setGrowthData([]); setRecentRuns([]);
     setLoadingLearn(true);
     setLoadingRuns(true);
     try {
@@ -180,18 +189,19 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
         getAgentGrowth(agentName, 30).catch(() => []),
         listAgentRuns({ agent_name: agentName, limit: 10 }),
       ]);
+      if (version !== learnVersion.current) return;
       setAgentStats(stats);
       setAgentMemories(memories);
       setGrowthData(growth);
       setRecentRuns(runs);
     } catch {
+      if (version !== learnVersion.current) return;
       setAgentStats(null);
       setAgentMemories([]);
       setGrowthData([]);
       setRecentRuns([]);
     } finally {
-      setLoadingLearn(false);
-      setLoadingRuns(false);
+      if (version === learnVersion.current) { setLoadingLearn(false); setLoadingRuns(false); }
     }
   };
 
@@ -296,6 +306,7 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
       toast.success(tr("agents.created"));
       await fetchAgents();
       setShowCreate(false);
+      setQuery(""); setStatus("allStatus");
       setSelectedName(created.name);
     } catch (e: any) {
       setError(e?.message || tr("agents.createFailed"));
@@ -370,8 +381,11 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
     check_failed: { label: "agentsPage.availCheckFailed", dot: "bg-[var(--danger)]" },
   };
 
-  const external = agents.filter((a) => a.runtime === "acp");
-  const own = agents.filter((a) => a.runtime !== "acp");
+  const term = query.trim().toLocaleLowerCase();
+  const matches = agents.filter(a => (status === "allStatus" || a.enabled === (status === "enabledOnly")) &&
+    [a.name, a.display_name, a.model].some(value => value?.toLocaleLowerCase().includes(term)));
+  const external = matches.filter((a) => a.runtime === "acp");
+  const own = matches.filter((a) => a.runtime !== "acp");
 
   const cancelForm = () => {
     setEditing(false);
@@ -589,7 +603,17 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
       <div className="flex-1 flex overflow-hidden">
         {/* Left: agent list */}
         <div className={cn("w-full md:w-64 lg:w-72 shrink-0 border-r border-[var(--border)] flex-col bg-[var(--bg-secondary)]", mobileDetail ? "hidden md:flex" : "flex")}>
+          <div className="space-y-2 border-b border-[var(--border)] p-3">
+            <ListSearch label={tr("agentsPage.find")} value={query} onChange={setQuery} />
+            <div className="flex rounded-lg bg-[var(--bg-tertiary)] p-1">
+              {["allStatus", "enabledOnly", "disabledOnly"].map(key => <button key={key} aria-pressed={status === key}
+                onClick={() => setStatus(key)} className="flex-1 rounded-md py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--brand)] aria-pressed:bg-[var(--bg-primary)] aria-pressed:text-[var(--brand)] aria-pressed:shadow-sm">{tr(`agentsPage.${key}`)}</button>)}
+            </div>
+          </div>
           <div className="flex-1 overflow-y-auto p-2">
+            {!initialLoading && agents.length > 0 && !matches.length && <div role="status" className="py-6 text-center text-xs text-[var(--text-secondary)]">
+              {tr("agentsPage.none")}<button className="block mx-auto mt-2 text-[var(--brand)]" onClick={() => { setQuery(""); setStatus("allStatus"); }}>{tr("common.resetView")}</button>
+            </div>}
             {initialLoading && (
               <div className="flex items-center justify-center py-8 text-xs text-[var(--text-tertiary)]">
                 <Loader2 size={14} className="animate-spin mr-2" /> {tr("agentsPage.loading")}
@@ -609,7 +633,7 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
               {[
                 { title: "agentsPage.groupOwn", list: own },
                 { title: "agentsPage.groupExternal", list: external },
-              ].map((group) => (
+              ].filter(group => group.list.length).map((group) => (
                 <div key={group.title}>
                   <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
                     {tr(group.title)}
@@ -621,6 +645,7 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
               {group.list.map((a) => (
                 <button
                   key={a.id}
+                  aria-pressed={selectedName === a.name}
                   onClick={() => {
                     setSelectedName(a.name);
                     setEditing(false);
@@ -1090,10 +1115,9 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
                             {/* Growth chart */}
                             {growthData.length > 0 && (
                               <div className="flex-1 min-w-0">
-                                <AgentGrowthChart
-                                  agentName={selected.name}
-                                  displayName={selected.display_name}
-                                />
+                                <Suspense fallback={<div className="h-32 animate-pulse" />}>
+                                  <AgentGrowthChart agentName={selected.name} displayName={selected.display_name} />
+                                </Suspense>
                               </div>
                             )}
                           </div>

@@ -8,6 +8,14 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.21.5] — 消息游标分页、移动控制台聚合、语音定稿诊断与 iOS 桌面附件 (2026-12-21)
+
+- **消息历史与流式顺序**：新增游标分页接口 `GET /api/sessions/{id}/message-page` 及 `messages(conversation_id, branch_id, sequence, id)` 复合索引。Web 对话默认仅加载最新一页，按需向前加载更早消息并增量追平尾部，避免与运行中实时消息重复。修正 SSE 流中 `text_done` 越过滞后 `text_delta` 导致已定稿气泡被追加重复片段的问题。
+- **前端性能与列表检索**：对 `DesktopApp`、`MobileConsole`、`DesktopPet` 及 Recharts 图表组件（`ChartCanvas`、`AgentGrowthChart`）进行按需代码拆分，移除未使用的 `TodoWidget`。为 Agents、记忆、协作、用量与日历页面补齐统一搜索/筛选/重置（`ListSearch`）、过期请求防护与失败重试，用量页支持展开全部排行。
+- **移动控制台与文件上传**：新增 `GET /api/mobile/dashboard` 聚合待审批请求、运行中 Agent 与待办任务，支持分区块容错与局部过期提示；`MobileTaskFlow` 改用可见性感知轮询（`useVisiblePoll`）与空闲退避，切离 `MobileTimeline` 时暂停后台任务轮询。加固 `/api/files/upload` 对空名/点号文件名与同秒重名上传的处理。
+- **Mac 语音定稿诊断与打包修复**：修复 Electron 打包后 `app.asar` 根目录下 `voice_asr.py` 的 `app.asar.unpacked` 路径解析。端到端上报实际采用的定稿引擎（Qwen 1.7B / Qwen 0.6B / Apple）、冷启动或回退原因与耗时，展示于语音悬浮窗标题栏并输出不含转写正文的结构化 `[voice-asr]` 日志。
+- **iOS 源码**：桌面会话新增相册、拍照、文稿扫描与文件附件上传（`/api/files/upload`）、缩略图懒加载缓存以及游标分页历史（兼容旧版服务端回退）；本机对话支持每页 100 条分页加载并新增 Markdown 块级/行内渲染缓存（`MarkdownRenderCache`）；合并 `DesktopLink` 并发刷新并缓存能力/供应商/ACP 模型元数据；将后台任务、提醒事项、通讯录与分享扩展的异步回调移出 `@MainActor`，避免 Swift 6 执行器断言崩溃。更新 Python 包不会更新手机 App。
+
 ## [0.21.4] — 本地语音定稿、模型管理与 ACP 桌面控制 (2026-12-19)
 
 - **Mac 语音识别**：Apple 中文听写提供实时字幕和术语提示。Apple Silicon 可选 Qwen3-ASR 1.7B 或 0.6B（4 bit）本地定稿。录音通过内存管道传递；模型异常或超时回退到 Apple，空闲五分钟释放推理进程。

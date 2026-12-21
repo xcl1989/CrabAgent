@@ -121,6 +121,7 @@ exports.createHud = ({ BrowserWindow, ipcMain, screen, showWindow, control }) =>
     const clean = (s, n) => typeof s === 'string' ? s.slice(0, n) : '';
     const fresh = latest?.id !== frame.id;
     latest = { id: frame.id, chat: !!frame.chat, hideAfter: [0, 5, 10, 18, 30, 60].includes(frame.prefs?.hideAfter) ? frame.prefs.hideAfter : 18,
+      asrLabel: clean(frame.asrLabel, 64),
       question:q, sessionId:clean(frame.sessionId,32), routeLabel:clean(frame.routeLabel,180), phase: clean(frame.phase, 24), text: clean(frame.text, 6000),
       tool: clean(frame.tool, 80), done: !!frame.done, paused: !!frame.paused, busy: !!frame.busy, expanded };
     if (fresh) {

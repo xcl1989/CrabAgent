@@ -732,6 +732,18 @@ public struct HandoffResult: Codable, Equatable, Sendable {
     }
 }
 
+public struct UploadedDesktopFile: Codable, Equatable, Sendable {
+    public let file: String
+    public let size: Int
+    public let path: String
+
+    public init(file: String, size: Int, path: String) {
+        self.file = file
+        self.size = size
+        self.path = path
+    }
+}
+
 // MARK: - Pairing payload
 
 public enum PairingQR {
@@ -779,10 +791,16 @@ public final class DesktopLink {
     public private(set) var tasks: [DesktopTask] = []
     public private(set) var capabilities: DesktopCapabilities?
     public private(set) var sessions: [DesktopSessionSummary] = []
+    public private(set) var cachedProviders: [DesktopProviderInfo] = []
     public private(set) var isRefreshing = false
 
     public var isPaired: Bool { config != nil }
 
+    private static let metadataTTL: TimeInterval = 300
+    private var capabilitiesFetchedAt: Date?
+    private var providersFetchedAt: Date?
+    private var acpModelsCache: [String: (models: DesktopACPModels, fetchedAt: Date)] = [:]
+    private var refreshPendingForce = false
     private let transport: any DesktopTransport
     private let store: any DesktopLinkStore
     private let deviceName: String
@@ -885,6 +903,12 @@ public final class DesktopLink {
         config = nil
         requests = []
         tasks = []
+        capabilities = nil
+        sessions = []
+        cachedProviders = []
+        capabilitiesFetchedAt = nil
+        providersFetchedAt = nil
+        acpModelsCache = [:]
         reachability = .unreachable("未配对")
     }
 
@@ -955,7 +979,10 @@ public final class DesktopLink {
 
     // MARK: Data
 
-    public func refresh() async {
+    /// Refresh pending requests, tasks, recent sessions, and (when stale or
+    /// `force == true`) desktop capabilities. Coalesces concurrent calls so SSE
+    /// bursts and foreground transitions never issue overlapping batches.
+    public func refresh(force: Bool = false) async {
         guard var cfg = config else { return }
         if cfg.token.isEmpty, let reloaded = store.load(), !reloaded.token.isEmpty {
             cfg = reloaded
@@ -965,54 +992,76 @@ public final class DesktopLink {
             reachability = .unreachable("设备已锁定")
             return
         }
+        if isRefreshing {
+            if force { refreshPendingForce = true }
+            return
+        }
         isRefreshing = true
         defer { isRefreshing = false }
-        for attempt in 0..<2 {
-            let current = cfg
-            do {
-                async let r = fetchRequests(current)
-                async let t = fetchTasks(current)
-                requests = try await r
-                tasks = try await t
-                // Capabilities & recent sessions are best-effort so older desktop
-                // builds that do not serve `/api/mobile/capabilities` keep working.
-                async let capsTask = try? fetchCapabilities()
-                async let sessionsTask = try? fetchSessions(limit: 30)
-                if let caps = await capsTask { capabilities = caps }
-                if let recent = await sessionsTask { sessions = recent }
-                lastError = nil
-                reachability = .reachable
-                return
-            } catch let error as DesktopLinkError {
-                if case .unauthorized = error, !current.token.isEmpty {
+
+        var shouldForce = force
+        repeat {
+            refreshPendingForce = false
+            let needCaps = shouldForce || capabilities == nil || capabilitiesFetchedAt.map { Date().timeIntervalSince($0) >= Self.metadataTTL } ?? true
+            var finished = false
+            for attempt in 0..<2 {
+                let current = cfg
+                do {
+                    async let r = fetchRequests(current)
+                    async let t = fetchTasks(current)
+                    async let sessionsTask = try? fetchSessions(limit: 50)
+                    if needCaps {
+                        async let capsTask = try? fetchCapabilities()
+                        requests = try await r
+                        tasks = try await t
+                        if let caps = await capsTask {
+                            capabilities = caps
+                            capabilitiesFetchedAt = Date()
+                        }
+                    } else {
+                        requests = try await r
+                        tasks = try await t
+                    }
+                    if let recent = await sessionsTask { sessions = recent }
+                    lastError = nil
+                    reachability = .reachable
+                    finished = true
+                    break
+                } catch let error as DesktopLinkError {
+                    if case .unauthorized = error, !current.token.isEmpty {
+                        lastError = error.message
+                        unpair()
+                        reachability = .unreachable("设备授权已失效")
+                        return
+                    }
+                    if attempt == 0, cfg.candidateURLs.count > 1 {
+                        await probe()
+                        if let updated = config, updated.serverURL != cfg.serverURL {
+                            cfg = updated
+                            continue
+                        }
+                    }
                     lastError = error.message
-                    unpair()
-                    reachability = .unreachable("设备授权已失效")
-                    return
-                }
-                if attempt == 0, cfg.candidateURLs.count > 1 {
-                    await probe()
-                    if let updated = config, updated.serverURL != cfg.serverURL {
-                        cfg = updated
-                        continue
+                    if case .unreachable = error { reachability = .unreachable("Mac 不在线") }
+                    finished = true
+                    break
+                } catch {
+                    if attempt == 0, cfg.candidateURLs.count > 1 {
+                        await probe()
+                        if let updated = config, updated.serverURL != cfg.serverURL {
+                            cfg = updated
+                            continue
+                        }
                     }
+                    lastError = error.localizedDescription
+                    reachability = .unreachable("网络不可达")
+                    finished = true
+                    break
                 }
-                lastError = error.message
-                if case .unreachable = error { reachability = .unreachable("Mac 不在线") }
-                return
-            } catch {
-                if attempt == 0, cfg.candidateURLs.count > 1 {
-                    await probe()
-                    if let updated = config, updated.serverURL != cfg.serverURL {
-                        cfg = updated
-                        continue
-                    }
-                }
-                lastError = error.localizedDescription
-                reachability = .unreachable("网络不可达")
-                return
             }
-        }
+            if !finished { break }
+            shouldForce = refreshPendingForce
+        } while refreshPendingForce
     }
 
     private func fetchRequests(_ cfg: DesktopLinkConfig) async throws -> [DesktopRequest] {
@@ -1082,7 +1131,10 @@ public final class DesktopLink {
         guard let cfg = config else { throw DesktopLinkError.notPaired }
         let (data, status) = try await transport.send(try makeRequest(path: "/api/mobile/capabilities", method: "GET", body: nil, base: cfg.serverURL))
         guard status == 200 else { throw mapFailure(status, data) }
-        return try decode(DesktopCapabilities.self, from: data)
+        let decoded = try decode(DesktopCapabilities.self, from: data)
+        capabilities = decoded
+        capabilitiesFetchedAt = Date()
+        return decoded
     }
 
     public func fetchSessions(limit: Int = 15) async throws -> [DesktopSessionSummary] {
@@ -1116,9 +1168,56 @@ public final class DesktopLink {
         return try decode(RetryResp.self, from: data).task
     }
 
+    public func uploadFile(
+        name: String,
+        mimeType: String,
+        data: Data
+    ) async throws -> UploadedDesktopFile {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let boundary = "crab-" + UUID().uuidString
+        var request = try makeRequest(path: "/api/files/upload", method: "POST", body: nil, base: cfg.serverURL, timeout: 60)
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let safeFilename = name
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        var body = Data()
+        func append(_ s: String) { body.append(Data(s.utf8)) }
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFilename.isEmpty ? "attachment" : safeFilename)\"\r\n")
+        append("Content-Type: \(mimeType.isEmpty ? "application/octet-stream" : mimeType)\r\n\r\n")
+        body.append(data)
+        append("\r\n--\(boundary)--\r\n")
+        request.httpBody = body
+        let (respData, status) = try await transport.send(request)
+        guard (200...299).contains(status) else { throw mapFailure(status, respData) }
+        return try decode(UploadedDesktopFile.self, from: respData)
+    }
+
+    public nonisolated static func formatAttachedFilesPrompt(
+        message: String,
+        files: [UploadedDesktopFile],
+        imageCount: Int = 0
+    ) -> String {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !files.isEmpty else {
+            if !trimmed.isEmpty { return trimmed }
+            if imageCount > 1 { return "请分析这些图片" }
+            if imageCount == 1 { return "请分析这张图片" }
+            return ""
+        }
+        let fileList = files.map { f -> String in
+            let kb = max(1, (f.size + 512) / 1024)
+            return "- \(f.path) (\(f.file), \(kb)KB)"
+        }.joined(separator: "\n")
+        let block = "📎 附件：\n\(fileList)\n\n请先读取附件内容，然后根据我的请求处理。"
+        return trimmed.isEmpty ? block : "\(trimmed)\n\n\(block)"
+    }
+
     public func sendPrompt(
         sessionID: String,
         message: String,
+        images: [String] = [],
         agentName: String? = nil,
         model: String? = nil,
         provider: String? = nil,
@@ -1126,6 +1225,9 @@ public final class DesktopLink {
     ) async throws {
         guard let cfg = config else { throw DesktopLinkError.notPaired }
         var payload: [String: Any] = ["message": message, "work_mode": true]
+        if !images.isEmpty {
+            payload["images"] = images
+        }
         if let agentName, !agentName.isEmpty {
             // Backend uses "default" for the main assistant; sending "default"
             // explicitly lets the user switch back from a sub-agent or ACP agent.
@@ -1142,7 +1244,11 @@ public final class DesktopLink {
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let (data, status) = try await transport.send(try makeRequest(
-            path: "/api/sessions/\(sessionID)/prompt", method: "POST", body: body, base: cfg.serverURL
+            path: "/api/sessions/\(sessionID)/prompt",
+            method: "POST",
+            body: body,
+            base: cfg.serverURL,
+            timeout: images.isEmpty ? 20 : 60
         ))
         guard (200...299).contains(status) else { throw mapFailure(status, data) }
     }
@@ -1167,11 +1273,19 @@ public final class DesktopLink {
         return try decode(Wrapper.self, from: data).requests
     }
 
-    public func listProviders() async throws -> [DesktopProviderInfo] {
+    public func listProviders(force: Bool = false) async throws -> [DesktopProviderInfo] {
+        if !force, !cachedProviders.isEmpty,
+           let fetchedAt = providersFetchedAt,
+           Date().timeIntervalSince(fetchedAt) < Self.metadataTTL {
+            return cachedProviders
+        }
         guard let cfg = config else { throw DesktopLinkError.notPaired }
         let (data, status) = try await transport.send(try makeRequest(path: "/api/providers", method: "GET", body: nil, base: cfg.serverURL))
         guard status == 200 else { throw mapFailure(status, data) }
-        return try decode([DesktopProviderInfo].self, from: data)
+        let decoded = try decode([DesktopProviderInfo].self, from: data)
+        cachedProviders = decoded
+        providersFetchedAt = Date()
+        return decoded
     }
 
     public func listProviderModels(providerName: String) async throws -> [DesktopModelEntry] {
@@ -1182,12 +1296,18 @@ public final class DesktopLink {
         return try decode([DesktopModelEntry].self, from: data)
     }
 
-    public func fetchACPModels(agent: String) async throws -> DesktopACPModels {
+    public func fetchACPModels(agent: String, force: Bool = false) async throws -> DesktopACPModels {
+        if !force, let entry = acpModelsCache[agent],
+           Date().timeIntervalSince(entry.fetchedAt) < Self.metadataTTL {
+            return entry.models
+        }
         guard let cfg = config else { throw DesktopLinkError.notPaired }
         let path = "/api/agents/acp/models?agent=" + percentEncode(agent)
         let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: 25))
         guard status == 200 else { throw mapFailure(status, data) }
-        return try decode(DesktopACPModels.self, from: data)
+        let decoded = try decode(DesktopACPModels.self, from: data)
+        acpModelsCache[agent] = (decoded, Date())
+        return decoded
     }
 
     public func officePreviewHTML(path: String) async throws -> String {
@@ -1281,6 +1401,50 @@ public final class DesktopLink {
         ))
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode([DesktopMessage].self, from: data)
+    }
+
+    /// Paginated history matching the desktop web UI (`/message-page`).
+    /// Cursors are exclusive `sequence:id` pairs (`before` for older pages,
+    /// `after` for forward tail catch-up).
+    public func messagePage(
+        sessionID: String,
+        limit: Int = 100,
+        before: String? = nil,
+        after: String? = nil,
+        branch: String? = nil
+    ) async throws -> DesktopMessagePage {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let clamped = max(1, min(100, limit))
+        var query = ["limit=\(clamped)"]
+        if let branch, !branch.isEmpty {
+            query.append("branch=" + percentEncode(branch))
+        }
+        if let before, !before.isEmpty {
+            query.append("before=" + percentEncode(before))
+        } else if let after, !after.isEmpty {
+            query.append("after=" + percentEncode(after))
+        }
+        let path = "/api/sessions/\(percentEncode(sessionID))/message-page?" + query.joined(separator: "&")
+        let (data, status) = try await transport.send(try makeRequest(
+            path: path, method: "GET", body: nil, base: cfg.serverURL
+        ))
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(DesktopMessagePage.self, from: data)
+    }
+
+    /// Lazily fetch base64 data URLs for a multimodal message (`has_images == true`).
+    public func messageImages(sessionID: String, messageID: Int) async throws -> [String] {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(try makeRequest(
+            path: "/api/sessions/\(sessionID)/messages/\(messageID)/images",
+            method: "GET",
+            body: nil,
+            base: cfg.serverURL,
+            timeout: 30
+        ))
+        guard status == 200 else { throw mapFailure(status, data) }
+        struct Resp: Codable { let images: [String] }
+        return try decode(Resp.self, from: data).images
     }
 
     /// Executes a GET against the active server URL, automatically failing over
@@ -1854,9 +2018,152 @@ final class SingleConfigStore: DesktopLinkStore, @unchecked Sendable {
 }
 
 
+/// One page returned by `GET /api/sessions/{session_id}/message-page`.
+public struct DesktopMessagePage: Codable, Equatable, Sendable {
+    public let messages: [DesktopMessage]
+    public let hasMore: Bool
+    public let branch: String
+
+    enum CodingKeys: String, CodingKey {
+        case messages, branch
+        case hasMore = "has_more"
+    }
+
+    public init(messages: [DesktopMessage], hasMore: Bool, branch: String = "main") {
+        self.messages = messages
+        self.hasMore = hasMore
+        self.branch = branch
+    }
+}
+
+/// Cursor-paginated history state for one desktop session, mirroring the
+/// desktop frontend's `ChatHistory` (`frontend/src/lib/chatHistory.ts`):
+/// initial load fetches only the latest page, scrolling up prepends older
+/// pages via `before`, and refreshes incrementally catch up the tail via
+/// `after` without discarding previously loaded older pages.
+@MainActor
+@Observable
+public final class DesktopMessageHistory {
+    public private(set) var rows: [DesktopMessage] = []
+    public private(set) var branch: String = ""
+    public private(set) var hasMore: Bool = false
+    public private(set) var legacyFallback: Bool = false
+    private var syncRevision: Int = 0
+
+    public init() {}
+
+    /// Load the latest page (on first load) or incrementally catch up the tail
+    /// while keeping already-loaded older pages intact. Falls back gracefully
+    /// to `/messages` against older desktop servers that lack `/message-page`.
+    public func syncLatest(
+        using link: DesktopLink,
+        sessionID: String,
+        limit: Int = 100
+    ) async throws {
+        syncRevision &+= 1
+        let revision = syncRevision
+
+        if legacyFallback {
+            let loaded = try await link.messages(sessionID: sessionID)
+            guard revision == syncRevision else { return }
+            rows = loaded
+            hasMore = false
+            return
+        }
+
+        if !rows.isEmpty {
+            let anchorIndex = max(0, rows.count - 9)
+            let anchor = rows[anchorIndex]
+            if let anchorSeq = anchor.sequence {
+                let inclusive = rows.count <= 8
+                var afterCursor = inclusive ? "\(anchorSeq):\(anchor.id - 1)" : "\(anchorSeq):\(anchor.id)"
+                var tail: [DesktopMessage] = []
+                do {
+                    while true {
+                        let page = try await link.messagePage(
+                            sessionID: sessionID,
+                            limit: limit,
+                            after: afterCursor,
+                            branch: branch.isEmpty ? nil : branch
+                        )
+                        guard revision == syncRevision else { return }
+                        tail.append(contentsOf: page.messages)
+                        if !page.hasMore { break }
+                        guard let last = page.messages.last, let lastCursor = last.cursor else { break }
+                        afterCursor = lastCursor
+                    }
+                    if let at = rows.firstIndex(where: { $0.id == anchor.id }) {
+                        let start = inclusive ? at : at + 1
+                        if tail.first?.id == rows[safe: start]?.id || start >= rows.count {
+                            rows = Array(rows.prefix(start)) + tail
+                            return
+                        }
+                    }
+                } catch DesktopLinkError.http(404, _) {
+                    guard revision == syncRevision else { return }
+                    legacyFallback = true
+                    rows = try await link.messages(sessionID: sessionID)
+                    hasMore = false
+                    return
+                }
+            }
+        }
+
+        do {
+            let page = try await link.messagePage(
+                sessionID: sessionID,
+                limit: limit,
+                branch: branch.isEmpty ? nil : branch
+            )
+            guard revision == syncRevision else { return }
+            rows = page.messages
+            branch = page.branch
+            hasMore = page.hasMore
+        } catch DesktopLinkError.http(404, _) {
+            guard revision == syncRevision else { return }
+            legacyFallback = true
+            rows = try await link.messages(sessionID: sessionID)
+            hasMore = false
+        }
+    }
+
+    /// Prepend the next older page using `before=<sequence>:<id>`.
+    /// Returns `true` when new older rows were prepended.
+    @discardableResult
+    public func loadOlder(
+        using link: DesktopLink,
+        sessionID: String,
+        limit: Int = 100
+    ) async throws -> Bool {
+        guard hasMore, !legacyFallback, let first = rows.first, let before = first.cursor else {
+            return false
+        }
+        let page = try await link.messagePage(
+            sessionID: sessionID,
+            limit: limit,
+            before: before,
+            branch: branch.isEmpty ? nil : branch
+        )
+        // Guard against concurrent resets replacing the head row.
+        guard rows.first?.id == first.id else { return false }
+        let existingIDs = Set(rows.map(\.id))
+        let fresh = page.messages.filter { !existingIDs.contains($0.id) }
+        rows = fresh + rows
+        hasMore = page.hasMore
+        return !fresh.isEmpty
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}
+
 /// One message in a desktop conversation (what the phone reads back).
 public struct DesktopMessage: Codable, Equatable, Sendable, Identifiable {
     public let id: Int
+    public let sequence: Int?
     public let role: String
     public let content: String
     public let createdAt: String?
@@ -1865,7 +2172,7 @@ public struct DesktopMessage: Codable, Equatable, Sendable, Identifiable {
     public let hasImages: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, role, content, name
+        case id, sequence, role, content, name
         case createdAt = "created_at"
         case reasoningContent = "reasoning_content"
         case hasImages = "has_images"
@@ -1873,6 +2180,7 @@ public struct DesktopMessage: Codable, Equatable, Sendable, Identifiable {
 
     public init(
         id: Int,
+        sequence: Int? = nil,
         role: String,
         content: String,
         createdAt: String? = nil,
@@ -1881,6 +2189,7 @@ public struct DesktopMessage: Codable, Equatable, Sendable, Identifiable {
         hasImages: Bool? = nil
     ) {
         self.id = id
+        self.sequence = sequence
         self.role = role
         self.content = content
         self.createdAt = createdAt
@@ -1889,6 +2198,36 @@ public struct DesktopMessage: Codable, Equatable, Sendable, Identifiable {
         self.hasImages = hasImages
     }
 
+    /// Exclusive pagination cursor matching backend `/message-page`.
+    public var cursor: String? {
+        sequence.map { "\($0):\(id)" }
+    }
+
     /// Agent replies are the ones worth showing on the phone.
     public var isAssistant: Bool { role == "assistant" }
+
+    /// Multimodal messages persisted with `images` come back from `/messages` with
+    /// `content` serialised as a JSON array of `{"type":"text","text":...}` and
+    /// `{"type":"image_url",...}` blocks. Extract the plain text for rendering.
+    public var displayContent: String {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("["),
+              let data = trimmed.data(using: .utf8),
+              let blocks = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              !blocks.isEmpty,
+              blocks.allSatisfy({
+                  let t = $0["type"] as? String
+                  return t == "text" || t == "image_url"
+              })
+        else {
+            return content
+        }
+        let texts = blocks.compactMap { block -> String? in
+            guard (block["type"] as? String) == "text",
+                  let t = block["text"] as? String,
+                  !t.isEmpty else { return nil }
+            return t
+        }
+        return texts.joined(separator: "\n")
+    }
 }

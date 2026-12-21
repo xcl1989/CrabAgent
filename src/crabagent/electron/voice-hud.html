@@ -11,7 +11,7 @@ i{width:7px;height:7px;background:var(--ink);border-radius:50%;box-shadow:0 0 8p
 @keyframes pulse{50%{opacity:.38}}
 .done i{animation:none}.wait{--ink:#ffcd88}.error{--ink:#ff9a92}
 strong{color:var(--ink);font-size:12.5px;font-weight:600;white-space:nowrap}
-small{margin-right:auto;font-size:10.5px;color:#8e9bb0;letter-spacing:.2px;white-space:nowrap}
+small{min-width:0;overflow:hidden;text-overflow:ellipsis;margin-right:auto;font-size:10.5px;color:#8e9bb0;letter-spacing:.2px;white-space:nowrap}
 button{background:none;color:#b8c3d4;border:0;border-radius:6px;width:22px;height:22px;padding:0;display:inline-flex;align-items:center;justify-content:center;font:13px/1 -apple-system;cursor:pointer;-webkit-app-region:no-drag;transition:background .12s,color .12s}
 button:hover{background:#ffffff1a;color:#fff}
 .body-wrap{position:relative;flex:1;min-height:0;display:flex}
@@ -48,4 +48,4 @@ button:disabled{opacity:.45;cursor:default}
 [hidden]{display:none!important}
 .choice{display:block;width:100%;height:auto;padding:7px 10px;text-align:left;line-height:1.45;overflow-wrap:anywhere;color:#edf2fc;background:#ffffff0a;margin-top:5px;border:1px solid #ffffff18}
 .choice[aria-pressed=true]{border-color:var(--ink);color:var(--ink);background:#ffcd8814}
-</style></head><body><main><header title="拖动此处移动"><i></i><strong></strong><small>CrabClaw</small><button id="expand" title="展开/收起窗口">⤢</button><button id="open" title="打开主窗口">↗</button><button id="close" title="隐藏反馈，不中止任务">×</button></header><button hidden id="route"></button><div class="body-wrap"><section></section></div><footer><span></span><time></time><button hidden id="mute" title="停止朗读">静音</button><button hidden id="confirm">确认选择</button><button id="toggle">暂停</button><button id="stop">停止</button></footer></main></body></html>
+</style></head><body><main><header title="拖动此处移动"><i></i><strong></strong><small id="asr">CrabClaw</small><button id="expand" title="展开/收起窗口">⤢</button><button id="open" title="打开主窗口">↗</button><button id="close" title="隐藏反馈，不中止任务">×</button></header><button hidden id="route"></button><div class="body-wrap"><section></section></div><footer><span></span><time></time><button hidden id="mute" title="停止朗读">静音</button><button hidden id="confirm">确认选择</button><button id="toggle">暂停</button><button id="stop">停止</button></footer></main></body></html>

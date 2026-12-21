@@ -347,10 +347,10 @@ struct QRScanner: UIViewRepresentable {
                 configureAndRun()
             case .notDetermined:
                 onState(.requestingPermission)
-                AVCaptureDevice.requestAccess(for: .video) { ok in
-                    Task { @MainActor in
-                        if ok { self.configureAndRun() } else { self.onState(.denied) }
-                    }
+                Task { @MainActor [weak self] in
+                    let ok = await AVCaptureDevice.requestAccess(for: .video)
+                    guard let self else { return }
+                    if ok { self.configureAndRun() } else { self.onState(.denied) }
                 }
             default:
                 onState(.denied)
