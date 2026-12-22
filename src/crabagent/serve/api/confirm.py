@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import json
 import logging
 import uuid
@@ -96,7 +97,7 @@ async def request_confirmation(
                     "args": safe_args,
                     **({"origin": origin} if origin else {}),
                 },
-                resource_version=args_summary[:200],
+                resource_version=hashlib.sha256(full_args_json.encode()).hexdigest(),
                 expires_at=datetime.datetime.now() + datetime.timedelta(seconds=CONFIRM_TTL_SECONDS + 10),
             )
         register_live_future(confirm_id, future)
@@ -269,6 +270,9 @@ async def confirm_tool(
     if not conv or conv.user_id != user.id:
         raise HTTPException(status_code=403, detail="Not your session")
 
+    entry = _pending_confirms.get(req.confirm_id)
+    if entry and entry[1] != session_id:
+        raise HTTPException(403, "Not your confirmation")
     future = pop_pending(req.confirm_id)
     if not future or future.done():
         # Fall back to the persistent TaskRequest (restart-safe decisions).
@@ -278,7 +282,7 @@ async def confirm_tool(
             payload = await decide_request(db, req.confirm_id, user.id, "approve" if req.approved else "reject")
         except LookupError:
             raise HTTPException(status_code=409, detail="Confirmation request expired; please rerun the operation")
-        if payload["status"] == "expired":
+        if payload["status"] != ("approved" if req.approved else "rejected"):
             raise HTTPException(status_code=409, detail="Confirmation request expired; please rerun the operation")
         return {"status": "ok", "future_resolved": payload.get("future_resolved", False)}
 
@@ -292,7 +296,9 @@ async def confirm_tool(
     except LookupError:
         pass  # no persistent row (legacy path); resolve the Future below
 
+    if decided and decided["status"] != ("approved" if req.approved else "rejected"):
+        raise HTTPException(409, "Approval already resolved or expired")
     await _resolve_persisted_confirmation(req.confirm_id, req.approved)
-    if not (decided and decided.get("future_resolved")) and not future.done():
+    if decided is None and not future.done():
         future.set_result(req.approved)
     return {"status": "ok"}

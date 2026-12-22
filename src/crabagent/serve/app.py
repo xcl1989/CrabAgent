@@ -557,6 +557,11 @@ def create_app() -> FastAPI:
     app.include_router(calendar_router, prefix="/api")
     app.include_router(execution_router, prefix="/api")
 
+    from crabagent.serve.api.link_update import router as update_router
+    app.include_router(update_router, prefix="/api")
+    from crabagent.serve.api.link_devices import router as devices_router
+    app.include_router(devices_router, prefix="/api")
+
     @app.get("/health")
     async def health(request: Request):
         from crabagent.core.fts import get_rebuild_status

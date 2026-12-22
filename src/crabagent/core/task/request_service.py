@@ -21,7 +21,7 @@ import datetime
 import logging
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crabagent.core.database import TaskRequest
@@ -187,28 +187,24 @@ async def decide_request(
         return payload
 
     now = _now()
-    if row.expires_at and row.expires_at < now:
-        row.status = "expired"
-        row.decided_at = now
-        await db.commit()
-        payload = _request_to_dict(row)
-        payload["future_resolved"] = future_resolved
-        return payload
-
-    if decision == "approve":
-        row.status = "approved"
-    elif decision in ("reject", "cancel"):
-        row.status = "rejected" if decision == "reject" else "cancelled"
-    elif decision == "answer":
-        if not answer:
-            raise ValueError("answer is required for decision='answer'")
-        row.status = "approved"
-        row.decision_note = answer
-    if note and decision != "answer":
-        row.decision_note = note[:1000]
-    row.decided_at = now
-
+    expired = row.expires_at and row.expires_at <= now
+    if not expired and decision == "answer" and not answer:
+        raise ValueError("answer is required for decision='answer'")
+    outcome = {"approve": "approved", "reject": "rejected", "answer": "approved", "cancel": "cancelled"}[decision]
+    values = dict(status="expired" if expired else outcome, decided_at=now)
+    if not expired and (note or answer):
+        values["decision_note"] = answer if decision == "answer" else note[:1000]
+    # Competing desktop/mobile decisions must not overwrite the first winner.
+    claimed = await db.execute(
+        update(TaskRequest)
+        .where(TaskRequest.id == row.id, TaskRequest.status == "pending")
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
     await db.commit()
+    await db.refresh(row)
+    if not claimed.rowcount or expired:
+        return {**_request_to_dict(row), "future_resolved": False}
 
     # Resolve the live bridge (if the originating process still waits).
     future = drop_live_future(request_key)
@@ -217,7 +213,7 @@ async def decide_request(
             if row.request_type in ("input", "choice"):
                 future.set_result(answer)
             else:
-                future.set_result(row.status == "approved")
+                future.set_result(outcome == "approved")
             future_resolved = True
         except asyncio.InvalidStateError:
             future_resolved = False
@@ -249,21 +245,14 @@ async def consume_request(db: AsyncSession, request_key: str, user_id: int) -> d
 async def expire_stale_requests(db: AsyncSession, user_id: int | None = None) -> int:
     """Flip pending requests past their expiry to ``expired``."""
     now = _now()
-    stmt = select(TaskRequest).where(
-        TaskRequest.status == "pending",
-        TaskRequest.expires_at.isnot(None),
-        TaskRequest.expires_at < now,
-    )
+    stmt = update(TaskRequest).where(TaskRequest.status == "pending", TaskRequest.expires_at <= now)
     if user_id is not None:
         stmt = stmt.where(TaskRequest.user_id == user_id)
-    result = await db.execute(stmt)
-    rows = list(result.scalars().all())
-    for row in rows:
-        row.status = "expired"
-        row.decided_at = now
-    if rows:
-        await db.commit()
-    return len(rows)
+    result = await db.execute(
+        stmt.values(status="expired", decided_at=now).execution_options(synchronize_session="fetch")
+    )
+    await db.commit()
+    return result.rowcount
 
 
 async def expire_request_by_key(request_key: str, db: AsyncSession | None = None) -> bool:
@@ -281,15 +270,12 @@ async def expire_request_by_key(request_key: str, db: AsyncSession | None = None
 
     async def _run(session: AsyncSession) -> bool:
         result = await session.execute(
-            select(TaskRequest).where(TaskRequest.request_key == request_key, TaskRequest.status == "pending")
+            update(TaskRequest)
+            .where(TaskRequest.request_key == request_key, TaskRequest.status == "pending")
+            .values(status="expired", decided_at=_now())
         )
-        row = result.scalar_one_or_none()
-        if not row:
-            return False
-        row.status = "expired"
-        row.decided_at = _now()
         await session.commit()
-        return True
+        return bool(result.rowcount)
 
     if db is not None:
         return await _run(db)

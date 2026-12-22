@@ -46,7 +46,12 @@ async def get_request(
 
 
 async def _decide(request_key: str, decision: str, req: DecisionRequest, user: User, db: AsyncSession, app=None):
-    from crabagent.core.task.request_service import decide_request
+    from crabagent.core.task.request_service import decide_request, get_request as fetch_request
+
+    if req.resource_version:
+        current = await fetch_request(db,request_key,user.id)
+        if current and current.get('resource_version') and req.resource_version != current['resource_version']:
+            raise HTTPException(409,'Resource changed; review again')
 
     try:
         payload = await decide_request(db, request_key, user.id, decision, answer=req.answer, note=req.note)
@@ -54,11 +59,13 @@ async def _decide(request_key: str, decision: str, req: DecisionRequest, user: U
         raise HTTPException(status_code=404, detail="Task request not found")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    # Resource version guard: the approved object changed → old request dies.
-    if req.resource_version and payload.get("resource_version") and req.resource_version != payload["resource_version"]:
-        raise HTTPException(
-            status_code=409, detail="Resource changed since the request was created; please review again"
-        )
+    expected = {'approve':'approved','reject':'rejected','answer':'approved','cancel':'cancelled'}[decision]
+    if payload['status'] != expected:
+        raise HTTPException(409, '该请求已由其他设备处理或过期')
+    if payload['request_type']=='approval' and payload.get('future_resolved'):
+        from crabagent.serve.api.confirm import pop_pending, _resolve_persisted_confirmation
+        pop_pending(request_key)
+        await _resolve_persisted_confirmation(request_key,decision=='approve')
 
     # Broadcast REQUEST_RESOLVED to the session's SSE streams so OTHER
     # devices (desktop chat, other phones) clear their live pending card.

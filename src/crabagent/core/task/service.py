@@ -367,11 +367,19 @@ class TaskLifecycleLinker:
                             TaskRow.source_session == self._session_id,
                             TaskRow.status.in_(OPEN_TASK_STATUSES),
                             TaskRow.owner_type == "agent",
-                            TaskRow.active_run_id.is_(None),
+                            (TaskRow.active_run_id.is_(None) | (TaskRow.source == "link")),
                         )
                         .order_by(TaskRow.id.desc())
                     )
-                    open_tasks = [(task.id, task.title) for task in rows.scalars().all()]
+                    open_tasks = []
+                    for task in rows.scalars().all():
+                        # Link creates its tracking run before starting the prompt.
+                        if getattr(task, "active_run_id", None):
+                            self.run_ids.append(task.active_run_id)
+                            if link_run:
+                                link_run(task.active_run_id)
+                        elif getattr(task, "source", None) != "link":
+                            open_tasks.append((task.id, task.title))
                 for task_id, title in open_tasks:
                     await self._start_linked_run(task_id, title)
                     if link_run:

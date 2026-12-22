@@ -127,6 +127,7 @@ async def _run_handoff(
     model: str = "",
     provider: str = "",
     reasoning_effort: str = "",
+    link_ref: str = "",
 ) -> HandoffResponse:
     from crabagent.core.task import service as task_service
     from crabagent.core.task.store import add_task
@@ -176,7 +177,8 @@ async def _run_handoff(
         user_id=user.id,
         title=display_title,
         description=message[:4000],
-        source="mobile",
+        source="link" if link_ref else "mobile",
+        source_ref=link_ref,
         source_session=conv.session_id,
         workspace=resolved_workspace,
         owner_type="agent",
@@ -191,7 +193,7 @@ async def _run_handoff(
     parts = [message] if message else []
     if attachment_lines:
         parts.append("附件：\n" + "\n".join(attachment_lines))
-    parts.append("（这条任务来自手机转交。完成后请给出简洁结果，用户会在手机上查看。）")
+    parts.append("（来自已配对的 Link 设备，请给出简洁结果。）" if link_ref else "（这条任务来自手机转交。完成后请给出简洁结果，用户会在手机上查看。）")
     composed = "\n\n".join(parts)
     req = PromptRequest(
         message=composed,

@@ -791,6 +791,31 @@ class TaskRequest(Base):
     consumed_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class LinkPeer(Base):
+    """One-way Link pairing. Incoming secrets are hashed; outgoing ones encrypted."""
+    __tablename__ = 'link_peers'
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: uuid4().hex)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    origin: Mapped[str] = mapped_column(String(100), default='')
+    credential: Mapped[str] = mapped_column(Text)
+    scopes: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
+    last_seen: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class LinkReceipt(Base):
+    __tablename__ = 'link_receipts'
+    __table_args__ = (UniqueConstraint('peer_id','operation'),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    peer_id: Mapped[str] = mapped_column(String(32), index=True)
+    operation: Mapped[str] = mapped_column(String(32))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    task_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    session_id: Mapped[str] = mapped_column(String(64),default='')
+
+
 class PairedDevice(Base):
     """A mobile device paired to this desktop via a one-time code (roadmap: iOS F1).
 
@@ -1498,6 +1523,9 @@ async def _rebuild_cjk_index_async() -> None:
         logging.getLogger(__name__).warning("FTS5-CJK rebuild failed: %s", e)
 
 
+INITIAL_ADMIN_PASSWORD = "xcl1989"
+
+
 async def _ensure_default_admin():
     from sqlalchemy import select
 
@@ -1509,7 +1537,7 @@ async def _ensure_default_admin():
             return
         user = User(
             username="admin",
-            password_hash=hash_password("xcl1989"),
+            password_hash=hash_password(INITIAL_ADMIN_PASSWORD),
             role="admin",
             enabled=True,
         )

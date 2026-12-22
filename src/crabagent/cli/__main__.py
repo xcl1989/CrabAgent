@@ -64,6 +64,8 @@ def main():
     parser.add_argument("--session", "-s", help="Resume a session by session_id")
     parser.add_argument("--max-iterations", type=int, default=None, help="Max iterations (default: configured value)")
     parser.add_argument("--serve", action="store_true", help="Start in serve mode")
+    parser.add_argument("--set-admin-password", action="store_true", help="Change the local admin password interactively")
+    parser.add_argument("--link-updates", action="store_true", help="Supervise pip Web updates (use with --serve)")
     parser.add_argument("--host", default=settings.serve_host, help="Serve host")
     parser.add_argument("--port", type=int, default=settings.serve_port, help="Serve port")
     parser.add_argument("--verbose", "-v", action="store_true", help="Show diagnostic logs")
@@ -107,8 +109,19 @@ def main():
 
     configure_litellm()
 
+    if args.set_admin_password:
+        asyncio.run(_change_admin_password())
+        return
+
     if args.build_desktop:
         _run_build_desktop()
+        return
+
+    if args.link_updates:
+        if not args.serve:
+            parser.error("--link-updates requires --serve")
+        from crabagent.cli.link_update import supervise
+        supervise(args)
         return
 
     if args.serve:
@@ -1917,6 +1930,25 @@ def _run_build_desktop():
         print(f"\nBuild directory: {work_dir}")
 
 
+async def _change_admin_password():
+    from crabagent.core.auth_utils import hash_password, verify_password
+    from crabagent.core.database import async_session_factory
+    from crabagent.serve.services.auth import get_user_by_username
+
+    if not sys.stdin.isatty():
+        raise SystemExit("Interactive terminal required")
+    async with async_session_factory() as db:
+        user = await get_user_by_username(db, "admin")
+        if not user or not verify_password(getpass.getpass("Current password: "), user.password_hash):
+            raise SystemExit("Invalid credentials")
+        new = getpass.getpass("New password: ")
+        if not 12 <= len(new.encode()) <= 72 or new != getpass.getpass("Repeat new password: "):
+            raise SystemExit("Passwords must match (12–72 UTF-8 bytes)")
+        user.password_hash = hash_password(new)
+        await db.commit()
+        print("Password changed. Rotate CRAB_JWT_SECRET to invalidate existing sessions.")
+
+
 def _run_serve(args):
     try:
         import uvicorn
@@ -1928,6 +1960,16 @@ def _run_serve(args):
     from crabagent.serve.app import create_app
 
     app = create_app()
+    import os
+    if os.environ.pop("CRAB_LINK_PARENT", None) == str(os.getppid()):
+        from crabagent.cli.link_update import SWITCH
+        server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, timeout_graceful_shutdown=8))
+        app.state.link_approval_hash = os.environ.pop("CRAB_LINK_APPROVAL_HASH", "")
+        app.state.link_server = server
+        server.run()
+        if getattr(app.state, "link_switch", False):
+            raise SystemExit(SWITCH)
+        return
     uvicorn.run(app, host=args.host, port=args.port)
 
 

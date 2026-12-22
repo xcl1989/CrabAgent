@@ -270,6 +270,8 @@ async def prompt_async(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    if request is not None and hasattr(request, "state"):
+        request.state.direct_link_chat = True
     return await _start_prompt(session_id, req, request, user, db)
 
 
@@ -280,6 +282,8 @@ async def _start_prompt(session_id, req, request, user, db, *, automatic=False):
 
 
 async def _start_prompt_locked(session_id, req, request, user, db, *, automatic=False):
+    if getattr(getattr(getattr(request, "app", None), "state", None), "link_busy", False):
+        raise HTTPException(503, "节点正在升级，请稍后重试")
     conv = await get_owned_conversation(db, session_id, user)
 
     if session_id in _tasks and not _tasks[session_id].done():
@@ -635,6 +639,11 @@ It uses the most recently attached image automatically; do not use image_generat
     context.metadata["session_id"] = session_id
     context.metadata["branch_id"] = active_branch
     context.metadata["user_id"] = user.id
+    if (not automatic and not req.voice_target and acp_agent_def is None
+            and getattr(getattr(request, "state", None), "direct_link_chat", False)):
+        from crabagent.serve.services.link_tools import attach_link_tools
+
+        await attach_link_tools(context, request, user, db, saved_msg.id)
     await _configure_project_collaboration(context, user.id, session_id, conv)
     from crabagent.core.conversations.history import history_access_enabled
 

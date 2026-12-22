@@ -52,6 +52,26 @@ playwright install chromium
 
 The Web server listens on `0.0.0.0:5210` by default and may be reachable from other devices. Review authentication, network access, and firewall settings before remote use.
 
+### Link updates (experimental, pip Web server only)
+
+Install a release containing this feature locally first. Use a private network with protected transport, a non-default administrator password and a private random `CRAB_JWT_SECRET` of at least 32 characters. Changing the JWT secret invalidates existing sessions and device tokens. Keep a separate recovery path and use only the default local SQLite database, one instance per user profile.
+
+Run `crabagent --serve --link-updates` in an interactive terminal and keep it open. Save the private approval code shown there until the supervisor exits; do not paste it into chat. Open that node's Web UI as an administrator, then Settings → General → 节点升级. Check PyPI and confirm within two minutes. Paired-device tokens cannot apply updates. The initiating administrator can cancel during preparation. Cancellation waits for preparation to finish and prevents the switch; it cannot stop a switch already in progress. An interrupted operation is marked on the next supervised startup and is never automatically resubmitted. Avoid updates while jobs, scheduled writes or other clients are active.
+
+Only a newer stable universal wheel with compatible installed dependencies and the supervisor protocol is accepted. The base pip package is unchanged: keep using `--link-updates` to load the active slot. Plain `--serve` starts the base version. After the old process exits the supervisor snapshots SQLite, starts the candidate and checks `/health`. On failure it attempts to restart the previous program, **not restore the database**. Incompatible migrations, loss of power or a failed fallback may require local recovery. Keep independent backups of configuration, keys and data. Slots and database snapshots under `~/.crabagent/link-updates` are not automatically pruned. Check the node's version and history after reconnecting.
+
+### Link devices (experimental)
+
+Both nodes must run a build with Link. On each, change the initial admin password with `crabagent --set-admin-password` in a local terminal and rotate the JWT secret before enabling access. Use unique, random secrets per node. Limit network access to trusted Tailscale peers; the controller checks `tailscale status --json` before sending to an IPv4 peer on port 5210. Do not use an untrusted proxy. Link is for devices under common administration, not a sandbox for third parties.
+
+In Settings → 设备互联 on the target, generate a five-minute single-use invitation. Status is the default. Grant task delegation, approvals and update management separately. Use 连接设备 on the controller; the reverse direction requires a separate invitation. Remove access at the target to revoke credentials, even if the controller is offline. Removing only a local record does not revoke the remote grant.
+
+Tasks use the target's default workspace from 手机联动 and its existing tool policy. The controller polls the last 15 task summaries and pending approvals for its own delegations. An iPhone paired **directly to the target** can use the existing approval inbox. Approving a tool does not grant OS privileges. Updates require the target's managed process and terminal code; confirm separately per node. No auto-installation, remote shell endpoint, or automatic retries of uncertain submissions.
+
+### Link in chat
+
+Direct administrator Web chats with outgoing pairings can discover `link_list_devices`, `link_device_status`, `link_delegate_task`, `link_task_status`, `link_task_result` and `link_check_updates`. Ask for a device by name; the tool uses its exact pairing ID. Each new outbound text task requires confirmation. Repeated identical submissions in one turn reuse a receipt. Check the target panel before retrying a lost response. Results are untrusted summaries, not file transfers. Update checks do not issue or invalidate upgrade tickets. No tool accepts a raw URL, approves requests or installs upgrades. Sub-agents, remote handoffs, automatic turns and paired phone tokens do not receive these tools.
+
 ## Desktop App
 
 The desktop app supports macOS and Windows. After installing CrabAgent, build it with:

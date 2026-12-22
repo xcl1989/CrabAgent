@@ -161,6 +161,8 @@ _SHARED_TOOLS = {"shared_get", "shared_put", "shared_list"}
 # listed — it is an interactive channel, and sub-agents inherit the parent's
 # ``ask_callback`` so questions surface in the parent UI (see ``spawn_sub_agent``).
 _DELEGATION_TOOLS = {
+    "link_list_devices", "link_device_status", "link_delegate_task",
+    "link_task_status", "link_task_result", "link_check_updates",
     "delegate_task",
     "delegate_parallel",
     "list_agents",

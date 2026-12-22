@@ -1,3 +1,5 @@
+import LinkDevicesPanel from "../components/LinkDevicesPanel";
+import LinkUpdatePanel from "../components/LinkUpdatePanel";
 import VoiceSettings from '../components/VoiceSettings';
 import { useTranslation } from "react-i18next";
 import { useState, useEffect } from "react";
@@ -16,15 +18,16 @@ import MacosComputerPanel from "../components/MacosComputerPanel";
 import ThemeSettingsPanel from "../components/ThemeSettingsPanel";
 import { useSettingsData } from "../hooks/useSettingsData";
 
-type SettingsTab = "voice" | "appearance" | "general" | "search" | "privacy" | "network" | "wechat" | "push" | "mobilelink" | "pets" | "macos";
+type SettingsTab = "devices" | "voice" | "appearance" | "general" | "search" | "privacy" | "network" | "wechat" | "push" | "mobilelink" | "pets" | "macos";
 
 const groups: { title: string; ids: SettingsTab[] }[] = [
   { title: '偏好设置', ids: ['general', 'appearance', 'voice', 'pets'] },
-  { title: '连接与通知', ids: ['mobilelink', 'push', 'wechat'] },
+  { title: '连接与通知', ids: ['devices', 'mobilelink', 'push', 'wechat'] },
   { title: '网络与权限', ids: ['search', 'network', 'privacy', 'macos'] },
 ];
 
 const keywords: Record<SettingsTab, string> = {
+  devices: 'Link 远程 节点 跨设备 审批 升级 任务',
   general: '模型 默认 LLM 子 Agent 映射 model', appearance: '主题 颜色 深色 浅色 theme',
   voice: '麦克风 播报 朗读 语速 悬浮窗 会话 工作空间 模型 Agent Option voice',
   pets: '宠物 pet', mobilelink: '设备 配对 服务器 iOS iPhone', push: '通知 Bark ntfy',
@@ -232,6 +235,7 @@ export default function SettingsPage() {
     { id: "pets", label: t("settingsPage.sectionPets"), icon: <Cat size={14} /> },
     { id: "wechat", label: "微信渠道", icon: <Smartphone size={14} /> },
     { id: "push", label: "手机推送", icon: <Bell size={14} /> },
+    { id: "devices", label: "设备互联", icon: <MonitorSmartphone size={14} /> },
     { id: "mobilelink", label: "手机联动", icon: <TabletSmartphone size={14} /> },
     { id: "macos", label: "macOS 控制", icon: <MonitorSmartphone size={14} /> },
   ];
@@ -324,6 +328,8 @@ export default function SettingsPage() {
                     {t("settingsPage.defaultModelDesc")}
                   </p>
                 </div>
+
+                <LinkUpdatePanel />
 
                 {/* Sub-Agent Model Map */}
                 <div className="flex flex-col gap-2 pt-5 border-t border-[var(--border)]">
@@ -505,6 +511,7 @@ export default function SettingsPage() {
 
             {activeTab === "wechat" && <WeChatPanel />}
             {activeTab === "push" && <PushPanel />}
+            {activeTab === "devices" && <LinkDevicesPanel />}
             {activeTab === "mobilelink" && <MobileLinkPanel />}
 
             {activeTab === "pets" && (
