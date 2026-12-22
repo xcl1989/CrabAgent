@@ -350,9 +350,74 @@ function isCollaborationViewAttached() {
   }
 }
 
+const CAPTURE_PAGE_TIMEOUT_MS = 3500;
+const CAPTURE_CDP_TIMEOUT_MS = 5000;
+
+function isNonEmptyNativeImage(image) {
+  if (!image || typeof image.isEmpty !== 'function' || image.isEmpty()) return false;
+  const size = typeof image.getSize === 'function' ? image.getSize() : { width: 0, height: 0 };
+  return size.width > 0 && size.height > 0;
+}
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function capturePageViaCdp(webContents) {
+  const dbg = webContents?.debugger;
+  if (!dbg) return null;
+  const alreadyAttached = typeof dbg.isAttached === 'function' && dbg.isAttached();
+  if (!alreadyAttached) {
+    dbg.attach('1.3');
+  }
+  try {
+    const result = await withTimeout(
+      dbg.sendCommand('Page.captureScreenshot', { format: 'jpeg', quality: 75 }),
+      CAPTURE_CDP_TIMEOUT_MS,
+      'CDP Page.captureScreenshot',
+    );
+    if (!result || typeof result.data !== 'string' || !result.data) return null;
+    const img = nativeImage.createFromBuffer(Buffer.from(result.data, 'base64'));
+    return isNonEmptyNativeImage(img) ? img : null;
+  } finally {
+    if (!alreadyAttached) {
+      try {
+        if (typeof dbg.isAttached === 'function' && dbg.isAttached()) dbg.detach();
+      } catch {}
+    }
+  }
+}
+
+async function captureWebContentsSafe(webContents) {
+  try {
+    const image = await withTimeout(webContents.capturePage(), CAPTURE_PAGE_TIMEOUT_MS, 'capturePage');
+    if (isNonEmptyNativeImage(image)) return image;
+    log('[CollabView] capturePage returned empty image; falling back to CDP Page.captureScreenshot');
+  } catch (err) {
+    log(`[CollabView] capturePage failed (${err.message}); falling back to CDP Page.captureScreenshot`);
+  }
+  try {
+    const cdpImage = await capturePageViaCdp(webContents);
+    if (isNonEmptyNativeImage(cdpImage)) return cdpImage;
+  } catch (err) {
+    log(`[CollabView] CDP Page.captureScreenshot fallback failed: ${err.message}`);
+  }
+  return nativeImage.createEmpty();
+}
+
 async function captureCollaborationPage(view) {
   if (isCollaborationViewAttached() || (collaborationBackgroundWindow && !collaborationBackgroundWindow.isDestroyed()
-      && collaborationBackgroundWindow.contentView.children.includes(view))) return view.webContents.capturePage();
+      && collaborationBackgroundWindow.contentView.children.includes(view))) {
+    return captureWebContentsSafe(view.webContents);
+  }
 
   // A detached WebContentsView keeps its DOM alive but capturePage returns an
   // empty NativeImage. Temporarily composite it in a hidden window so chats
@@ -375,7 +440,7 @@ async function captureCollaborationPage(view) {
     captureWindow.contentView.addChildView(view);
     view.setBounds({ x: 0, y: 0, width, height });
     await new Promise((resolve) => setTimeout(resolve, 50));
-    return await view.webContents.capturePage();
+    return await captureWebContentsSafe(view.webContents);
   } finally {
     try { captureWindow.contentView.removeChildView(view); } catch {}
     try { view.setBounds(previousBounds); } catch {}
@@ -1286,10 +1351,11 @@ async function startCollaborationBridge() {
         const commands = new Set(['status', 'stop', 'resume', 'release', 'authorize_local_preview', 'navigate', 'observe', 'computer_observe', 'screenshot',
           'click', 'commit_click', 'point', 'commit_point', 'type', 'scroll', 'select', 'press_key', 'hold_game_keys', 'game_plan', 'cancel_game_plan', 'wait_for',
           'macos_permissions', 'macos_windows', 'macos_allow_app', 'macos_nav_commit', 'macos_nav_cancel',
-          'macos_observe', 'macos_observe_visual', 'macos_capture', 'macos_press_element', 'macos_click', 'macos_double_click', 'macos_right_click',
+          'macos_observe', 'macos_observe_visual', 'macos_capture', 'macos_press_element', 'macos_set_value', 'macos_click', 'macos_double_click', 'macos_right_click',
           'macos_move', 'macos_drag', 'macos_type', 'macos_key', 'macos_scroll', 'macos_act', 'macos_hold_game_keys', 'macos_game_plan', 'macos_cancel_game_keys',
           'macos_activate', 'macos_overlay_border', 'macos_overlay_ripple', 'macos_overlay_annotate', 'macos_overlay_clear',
-          'macos_takeover_arm', 'macos_takeover_disarm', 'macos_takeover_status', 'macos_takeover_reset']);
+          'macos_takeover_arm', 'macos_takeover_disarm', 'macos_takeover_status', 'macos_takeover_reset',
+          'macos_curtain_enter', 'macos_curtain_exit', 'macos_curtain_status']);
         if (!commands.has(command) || !body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) {
           throw new Error('Invalid bridge command or payload');
         }
@@ -1308,6 +1374,25 @@ async function startCollaborationBridge() {
           fs.writeFileSync(MACOS_CONFIG_PATH, JSON.stringify(config, null, 2), { mode: 0o600 });
           const result = await runMacosHelper({ command: 'permissions' });
           collaborationBridgeJson(res, 200, { result: { ok: true, allowlist: config.allowlist, permissions: result.ok ? result.permissions : null } });
+          return;
+        }
+        if (command === 'macos_curtain_status') {
+          const result = await getPrivacyCurtainStatus();
+          collaborationBridgeJson(res, 200, { result });
+          return;
+        }
+        if (command === 'macos_curtain_enter') {
+          const ttlSeconds = Number(body.payload?.ttlSeconds || body.payload?.ttl_seconds || 7200);
+          const subtitle = typeof body.payload?.subtitle === 'string' ? body.payload.subtitle : '';
+          const delayMs = Number(body.payload?.delayMs || body.payload?.delay_ms || 0);
+          const result = await enterPrivacyCurtain({ ttlSeconds, subtitle, delayMs });
+          collaborationBridgeJson(res, 200, { result });
+          return;
+        }
+        if (command === 'macos_curtain_exit') {
+          const lockScreen = body.payload?.lockScreen !== false && body.payload?.lock_screen !== false;
+          const result = await exitPrivacyCurtain({ lockScreen });
+          collaborationBridgeJson(res, 200, { result });
           return;
         }
         if (command === 'macos_permissions' || command === 'macos_windows') {
@@ -1541,6 +1626,159 @@ let macosInputBusy = false;
 let macosGameHold = null;
 const macosGameActionIds = new Map();
 const macosGameCancellations = new Map();
+let curtainTrayItem = null;
+const curtainState = {
+  active: false,
+  pendingDelayTimer: null,
+  blockerId: null,
+  ttlTimer: null,
+  startedAt: 0,
+  expiresAt: 0,
+  trippedReason: '',
+};
+
+function lockMacScreenHostFallback() {
+  if (!isMac) return;
+  try {
+    const child = spawn('/usr/bin/python3', [
+      '-c',
+      'import ctypes; ctypes.CDLL("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login").SACLockScreenImmediate()',
+    ], { stdio: 'ignore', detached: true });
+    child.on('error', () => {
+      try { spawn('/usr/bin/pmset', ['displaysleepnow'], { stdio: 'ignore', detached: true }).unref(); } catch {}
+    });
+    child.unref();
+  } catch {
+    try { spawn('/usr/bin/pmset', ['displaysleepnow'], { stdio: 'ignore', detached: true }).unref(); } catch {}
+  }
+}
+
+function clearCurtainHostTimers() {
+  if (curtainState.pendingDelayTimer) {
+    clearTimeout(curtainState.pendingDelayTimer);
+    curtainState.pendingDelayTimer = null;
+  }
+  if (curtainState.ttlTimer) {
+    clearTimeout(curtainState.ttlTimer);
+    curtainState.ttlTimer = null;
+  }
+  if (curtainState.blockerId !== null) {
+    try {
+      const { powerSaveBlocker } = require('electron');
+      if (powerSaveBlocker && powerSaveBlocker.isStarted(curtainState.blockerId)) {
+        powerSaveBlocker.stop(curtainState.blockerId);
+      }
+    } catch {}
+    curtainState.blockerId = null;
+  }
+}
+
+function broadcastCurtainState() {
+  if (curtainTrayItem) {
+    curtainTrayItem.checked = curtainState.active;
+    curtainTrayItem.label = curtainState.active
+      ? '退出隐私挂机并锁屏'
+      : '开启隐私挂机模式（碰触即锁屏）';
+  }
+  const snapshot = {
+    active: curtainState.active,
+    startedAt: curtainState.startedAt || null,
+    expiresAt: curtainState.expiresAt || null,
+    remainingSeconds: curtainState.active && curtainState.expiresAt
+      ? Math.max(0, Math.floor((curtainState.expiresAt - Date.now()) / 1000))
+      : 0,
+    trippedReason: curtainState.trippedReason || '',
+  };
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('macos-curtain-state', snapshot); } catch {}
+  }
+  return snapshot;
+}
+
+async function getPrivacyCurtainStatus() {
+  if (!isMac || !macosHelperAvailable()) {
+    return { ok: true, supported: false, curtain: broadcastCurtainState() };
+  }
+  if (macosHelperDaemon && macosHelperDaemon.child.exitCode === null) {
+    const res = await runMacosHelper({ command: 'curtain_status' });
+    if (res?.ok && res.curtain) {
+      curtainState.active = Boolean(res.curtain.active);
+      if (res.curtain.startedAt) curtainState.startedAt = res.curtain.startedAt;
+      if (res.curtain.expiresAt) curtainState.expiresAt = res.curtain.expiresAt;
+      if (typeof res.curtain.trippedReason === 'string') curtainState.trippedReason = res.curtain.trippedReason;
+      if (!curtainState.active) clearCurtainHostTimers();
+      return { ok: true, supported: true, curtain: { ...res.curtain, ...broadcastCurtainState() } };
+    }
+  }
+  return { ok: true, supported: true, curtain: broadcastCurtainState() };
+}
+
+async function enterPrivacyCurtain({ ttlSeconds = 7200, subtitle = '', delayMs = 0 } = {}) {
+  if (!isMac) return { ok: false, error: 'Privacy Curtain is only supported on macOS' };
+  if (!macosHelperAvailable()) return { ok: false, error: 'macOS helper binary not available' };
+  const clampedTtl = Math.max(60, Math.min(8 * 3600, Math.round(Number(ttlSeconds) || 7200)));
+  const clampedDelay = Math.max(0, Math.min(10000, Math.round(Number(delayMs) || 0)));
+  if (clampedDelay > 0) {
+    await new Promise((resolve) => {
+      curtainState.pendingDelayTimer = setTimeout(() => {
+        curtainState.pendingDelayTimer = null;
+        resolve();
+      }, clampedDelay);
+    });
+  }
+  clearCurtainHostTimers();
+  try {
+    const { powerSaveBlocker } = require('electron');
+    if (powerSaveBlocker) {
+      curtainState.blockerId = powerSaveBlocker.start('prevent-display-sleep');
+    }
+  } catch (e) {
+    log(`Privacy Curtain powerSaveBlocker failed: ${e.message}`);
+  }
+  const res = await runMacosHelper({ command: 'curtain_enter', ttlSeconds: clampedTtl, subtitle });
+  if (!res?.ok) {
+    clearCurtainHostTimers();
+    curtainState.active = false;
+    broadcastCurtainState();
+    return res || { ok: false, error: 'curtain_enter failed' };
+  }
+  curtainState.active = true;
+  curtainState.startedAt = res.curtain?.startedAt || Date.now();
+  curtainState.expiresAt = res.curtain?.expiresAt || (Date.now() + clampedTtl * 1000);
+  curtainState.trippedReason = '';
+  // Host-side backup TTL timer (5s after helper TTL) in case helper timer stalls.
+  curtainState.ttlTimer = setTimeout(() => {
+    if (curtainState.active) {
+      log('Privacy Curtain host TTL reached; forcing lock screen exit');
+      void exitPrivacyCurtain({ lockScreen: true });
+    }
+  }, (clampedTtl + 5) * 1000);
+  if (curtainState.ttlTimer.unref) curtainState.ttlTimer.unref();
+  log(`Privacy Curtain entered (ttl=${clampedTtl}s)`);
+  return { ok: true, curtain: broadcastCurtainState() };
+}
+
+async function exitPrivacyCurtain({ lockScreen = true } = {}) {
+  const wasActive = curtainState.active;
+  curtainState.active = false;
+  curtainState.trippedReason = lockScreen ? 'manual_lock' : 'manual_exit';
+  clearCurtainHostTimers();
+  if (lockScreen) {
+    cancelNavigation();
+    cancelMacosGameHold();
+    collaborationStopped = true;
+    collaborationStopEpoch += 1;
+  }
+  let res = null;
+  if (isMac && macosHelperDaemon && macosHelperDaemon.child.exitCode === null) {
+    res = await runMacosHelper({ command: 'curtain_exit', lockScreen: Boolean(lockScreen) });
+  } else if (lockScreen && isMac) {
+    lockMacScreenHostFallback();
+  }
+  const snapshot = broadcastCurtainState();
+  log(`Privacy Curtain exited (wasActive=${wasActive}, lockScreen=${Boolean(lockScreen)})`);
+  return { ok: true, wasActive, locked: Boolean(lockScreen), helperResult: res, curtain: snapshot };
+}
 function cancelMacosGameHold(taskId = null) {
   if (macosGameHold && (!taskId || macosGameHold.taskId === taskId)) {
     macosGameHold.child?.stdin.end();
@@ -1561,6 +1799,28 @@ function stopMacosHelperDaemon() {
 }
 
 function handleMacosDaemonEvent(eventObj) {
+  if (eventObj.event === 'curtain_tripped') {
+    const reason = eventObj.reason || 'physical_input';
+    log(`Privacy Curtain tripped by helper: ${reason}`);
+    curtainState.active = false;
+    curtainState.trippedReason = reason;
+    clearCurtainHostTimers();
+    cancelNavigation();
+    cancelMacosGameHold();
+    collaborationStopped = true;
+    collaborationStopEpoch += 1;
+    invalidateCollaborationObservation('curtain-tripped');
+    sendCollaborationBrowserState();
+    sendComputerControlState({ active: false, surface: 'macos', action: '', label: '' });
+    broadcastCurtainState();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('macos-user-takeover', {
+        reason: `curtain_${reason}`,
+        ts: eventObj.ts || Date.now(),
+      });
+    }
+    return;
+  }
   if (eventObj.event === 'user_takeover') {
     cancelNavigation();
     log(`macOS helper reported user takeover: ${eventObj.reason || 'unknown'}`);
@@ -1634,6 +1894,14 @@ function ensureMacosHelperDaemon(config) {
   const onDeath = (reason) => {
     markReady(false);
     if (macosHelperDaemon === daemon) macosHelperDaemon = null;
+    if (curtainState.active) {
+      log(`Privacy Curtain watchdog: helper died while curtain active (${reason}); forcing host Lock Screen`);
+      curtainState.active = false;
+      curtainState.trippedReason = 'helper_crash';
+      clearCurtainHostTimers();
+      lockMacScreenHostFallback();
+      broadcastCurtainState();
+    }
     for (const [, entry] of daemon.pending) {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error: reason });
@@ -2145,6 +2413,23 @@ function createTray() {
           if (voiceOnline && win && !win.isDestroyed() && win.webContents.getURL().startsWith(BACKEND_URL + '/'))
             win.webContents.send('voice-state', {event:'tray-toggle'});
         } },
+      { id:'curtain-toggle', type:'checkbox', label:'开启隐私挂机模式（碰触即锁屏）', checked: curtainState.active,
+        click: () => {
+          if (curtainState.active) {
+            void exitPrivacyCurtain({ lockScreen: true });
+          } else {
+            try {
+              const { Notification } = require('electron');
+              if (Notification && Notification.isSupported()) {
+                new Notification({
+                  title: 'CrabAgent 隐私挂机',
+                  body: '3 秒后盖上隐私幕布，请松开鼠标与键盘（触碰任意键将立即锁屏）。',
+                }).show();
+              }
+            } catch {}
+            void enterPrivacyCurtain({ ttlSeconds: 7200, delayMs: 3000 });
+          }
+        } },
       { id:'asr-menu', label:'语音识别模式', submenu: require('./voice-asr').menu() },
       { label:'语音助手设置…', click: () => {
         showWindow();
@@ -2203,6 +2488,7 @@ function createTray() {
 
   if (isMac) require('./voice-asr').attach(contextMenu);
   voiceTrayItem = contextMenu.getMenuItemById('voice-toggle');
+  curtainTrayItem = contextMenu.getMenuItemById('curtain-toggle');
   refreshVoiceMenu();
   tray.setContextMenu(contextMenu);
 
@@ -2602,6 +2888,27 @@ ipcMain.handle('collaboration-browser-navigate', async (event, url) => {
   });
   return { url: target };
 });
+ipcMain.handle('macos-curtain-status', async (event) => {
+  if (event.sender !== win?.webContents) throw new Error('Unauthorized curtain request');
+  return getPrivacyCurtainStatus();
+});
+
+ipcMain.handle('macos-curtain-enter', async (event, opts) => {
+  if (event.sender !== win?.webContents) throw new Error('Unauthorized curtain request');
+  const payload = opts && typeof opts === 'object' ? opts : {};
+  return enterPrivacyCurtain({
+    ttlSeconds: payload.ttlSeconds ?? 7200,
+    subtitle: typeof payload.subtitle === 'string' ? payload.subtitle : '',
+    delayMs: payload.delayMs ?? 3000,
+  });
+});
+
+ipcMain.handle('macos-curtain-exit', async (event, opts) => {
+  if (event.sender !== win?.webContents) throw new Error('Unauthorized curtain request');
+  const payload = opts && typeof opts === 'object' ? opts : {};
+  return exitPrivacyCurtain({ lockScreen: payload.lockScreen !== false });
+});
+
 ipcMain.handle('macos-computer-get-status', async (event) => {
   if (event.sender !== win?.webContents) throw new Error('Unauthorized settings request');
   const config = macosComputerConfig();
@@ -2840,7 +3147,38 @@ app.whenReady().then(async () => {
       },
     });
     installVoiceStartup();
-    app.on('before-quit', () => { require('./voice-asr').cancel(); stopVoice(); });
+    const { powerMonitor } = require('electron');
+    if (powerMonitor) {
+      powerMonitor.on('lock-screen', () => {
+        if (curtainState.active) {
+          curtainState.active = false;
+          curtainState.trippedReason = 'system_lock';
+          clearCurtainHostTimers();
+          broadcastCurtainState();
+        }
+      });
+      powerMonitor.on('suspend', () => {
+        if (curtainState.active) {
+          curtainState.active = false;
+          curtainState.trippedReason = 'system_suspend';
+          clearCurtainHostTimers();
+          broadcastCurtainState();
+        }
+      });
+      powerMonitor.on('unlock-screen', () => {
+        if (win && !win.isDestroyed()) {
+          try { win.webContents.send('macos-screen-unlocked', { ts: Date.now() }); } catch {}
+        }
+      });
+    }
+    app.on('before-quit', () => {
+      if (curtainState.active) {
+        clearCurtainHostTimers();
+        curtainState.active = false;
+      }
+      require('./voice-asr').cancel();
+      stopVoice();
+    });
   }
   rotateLogIfNeeded();
   if (!DIAG) killExistingBackend();

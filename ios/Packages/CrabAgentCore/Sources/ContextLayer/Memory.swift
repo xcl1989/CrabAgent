@@ -1,6 +1,6 @@
 import Foundation
 
-/// Personal context layer. Mirrors `docs/personal-context-layer-design.md`.
+/// Personal context layer. Mirrors `docs/memory/personal-context-layer-design.md`.
 ///
 /// This is deliberately *not* the project memory (`agent_memory`): it holds
 /// facts about a person, not about a codebase. The two never share a table

@@ -478,6 +478,7 @@ def create_app() -> FastAPI:
     from crabagent.serve.api.chatgpt_auth import router as chatgpt_router
     from crabagent.serve.api.collaboration import router as collaboration_router
     from crabagent.serve.api.confirm import router as confirm_router
+    from crabagent.serve.api.curtain import router as curtain_router
     from crabagent.serve.api.documents import router as documents_router
     from crabagent.serve.api.email import router as email_router
     from crabagent.serve.api.event import router as event_router
@@ -517,6 +518,7 @@ def create_app() -> FastAPI:
     app.include_router(background_tasks_router, prefix="/api")
     app.include_router(session_router, prefix="/api")
     app.include_router(browser_tasks_router, prefix="/api")
+    app.include_router(curtain_router, prefix="/api")
     app.include_router(goals_router, prefix="/api")
     app.include_router(memory_router, prefix="/api")
     app.include_router(message_router, prefix="/api")

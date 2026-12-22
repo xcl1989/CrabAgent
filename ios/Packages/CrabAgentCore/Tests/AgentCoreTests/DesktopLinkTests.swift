@@ -712,3 +712,29 @@ private let tasksJSON = """
     _ = try await link.fetchACPModels(agent: "antigravity")
     #expect(t.calls.filter { $0.path.hasSuffix("/api/agents/acp/models") }.count == 1)
 }
+
+@Test @MainActor func privacyCurtainStatusAndRemoteExitWithLock() async throws {
+    let t = StubTransport()
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/computer/curtain", 200, #"{"ok":true,"supported":true,"curtain":{"active":true,"remainingSeconds":5400,"trippedReason":""}}"#),
+        ("/api/computer/curtain/exit", 200, #"{"ok":true,"wasActive":true,"locked":true,"curtain":{"active":false,"remainingSeconds":0,"trippedReason":"manual_lock"}}"#),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+
+    let status = try await link.fetchCurtainStatus()
+    #expect(status.active == true)
+    #expect(status.remainingSeconds == 5400)
+    #expect(link.curtainStatus?.active == true)
+
+    let exitRes = try await link.exitCurtain(lockScreen: true)
+    #expect(exitRes.ok == true)
+    #expect(exitRes.locked == true)
+    #expect(link.curtainStatus?.active == false)
+    let exitCall = try #require(t.calls.last { $0.path.hasSuffix("/api/computer/curtain/exit") })
+    let body = try #require(exitCall.body)
+    let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    #expect(payload["lock_screen"] as? Bool == true)
+}

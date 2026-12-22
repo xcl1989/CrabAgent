@@ -48,6 +48,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
   macosComputerGetStatus: () => ipcRenderer.invoke('macos-computer-get-status'),
   macosComputerOpenSettings: (kind) => ipcRenderer.invoke('macos-computer-open-settings', kind),
   macosComputerSetConfig: (config) => ipcRenderer.invoke('macos-computer-set-config', config),
+  macosCurtainStatus: () => ipcRenderer.invoke('macos-curtain-status'),
+  macosCurtainEnter: (opts) => ipcRenderer.invoke('macos-curtain-enter', opts),
+  macosCurtainExit: (opts) => ipcRenderer.invoke('macos-curtain-exit', opts),
+  onMacosCurtainState: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('macos-curtain-state', listener);
+    return () => ipcRenderer.removeListener('macos-curtain-state', listener);
+  },
+  onMacosScreenUnlocked: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('macos-screen-unlocked', listener);
+    return () => ipcRenderer.removeListener('macos-screen-unlocked', listener);
+  },
   onMacosUserTakeover: (callback) => {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on('macos-user-takeover', listener);

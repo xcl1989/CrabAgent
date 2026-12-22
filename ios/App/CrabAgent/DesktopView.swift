@@ -23,6 +23,7 @@ struct DesktopView: View {
     @State private var showAllDoneTasks = false
     @State private var showAllSessions = false
     @State private var sseGeneration = 0
+    @State private var lockingCurtain = false
 
     private enum Segment: String, CaseIterable, Identifiable {
         case tasks, sessions
@@ -90,6 +91,15 @@ struct DesktopView: View {
                                 showDesktopSettings = true
                             } label: {
                                 Label("桌面端设置", systemImage: "gearshape")
+                            }
+                            if link.curtainStatus?.active == true {
+                                Divider()
+                                Button(role: .destructive) {
+                                    stopCurtainAndLock()
+                                } label: {
+                                    Label("停止隐私挂机并锁定 Mac", systemImage: "lock.fill")
+                                }
+                                .disabled(lockingCurtain)
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -192,6 +202,10 @@ struct DesktopView: View {
     private var paired: some View {
         List {
             headerSection
+
+            if let curtain = link.curtainStatus, curtain.active, link.config != nil {
+                curtainSection(curtain)
+            }
 
             if link.config == nil {
                 Section {
@@ -339,6 +353,71 @@ struct DesktopView: View {
         case .reachable: return "Mac 在线"
         case .checking: return "正在连接…"
         case .unreachable(let why): return "连不上 Mac（\(why)）"
+        }
+    }
+
+    private func curtainSection(_ curtain: DesktopCurtainStatus) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(.indigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Mac 正在隐私挂机")
+                            .font(.subheadline.weight(.semibold))
+                        Text(curtainRemainingText(curtain.remainingSeconds))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                Button(role: .destructive) {
+                    stopCurtainAndLock()
+                } label: {
+                    HStack {
+                        if lockingCurtain {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "lock.fill")
+                        }
+                        Text(lockingCurtain ? "正在停止并锁定 Mac…" : "停止挂机并立即锁屏")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+                .disabled(lockingCurtain)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func curtainRemainingText(_ remainingSeconds: Int) -> String {
+        guard remainingSeconds > 0 else { return "屏幕已由幕布遮挡，碰触键鼠将自动锁屏" }
+        let mins = remainingSeconds / 60
+        if mins >= 60 {
+            return "幕布已覆盖屏幕 · 约 \(mins / 60) 小时 \(mins % 60) 分钟后自动锁屏"
+        }
+        return "幕布已覆盖屏幕 · 约 \(max(1, mins)) 分钟后自动锁屏"
+    }
+
+    private func stopCurtainAndLock() {
+        guard !lockingCurtain else { return }
+        lockingCurtain = true
+        _Concurrency.Task {
+            defer { lockingCurtain = false }
+            do {
+                _ = try await link.exitCurtain(lockScreen: true)
+                deepLinkNotice = "已远程停止挂机并锁定 Mac"
+                await link.refresh(force: true)
+                syncDesktopWidgetSnapshot()
+            } catch let err as DesktopLinkError {
+                deepLinkNotice = "远程锁屏失败：\(err.message)"
+            } catch {
+                deepLinkNotice = "远程锁屏失败：\(error.localizedDescription)"
+            }
         }
     }
 

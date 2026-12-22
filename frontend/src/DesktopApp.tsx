@@ -51,6 +51,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
     label: string;
   } | null>(null);
   const [stoppingControl, setStoppingControl] = useState(false);
+  const [enteringCurtain, setEnteringCurtain] = useState(false);
 
   // Lightweight health poll — only for FTS progress, never blocks the UI.
   // Stops polling once startup grace window has elapsed and FTS is idle so we
@@ -145,8 +146,15 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
           ? "双击 Esc"
           : data.reason === "mouse_click"
             ? "鼠标点击"
-            : "移动鼠标";
+            : data.reason.startsWith("curtain_")
+              ? "隐私挂机触发锁屏"
+              : "移动鼠标";
       toast.info(`已由用户接管（${reasonText}），桌面与浏览器自动化已暂停`);
+    });
+  }, []);
+  useEffect(() => {
+    return window.electronAPI?.onMacosScreenUnlocked?.(() => {
+      toast.info("Mac 已解锁，挂起的桌面任务可继续执行");
     });
   }, []);
   useEffect(() => {
@@ -252,25 +260,50 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
               · 移动鼠标或双击 Esc 可立即接管
             </span>
           </div>
-          <button
-            type="button"
-            disabled={stoppingControl}
-            onClick={async () => {
-              setStoppingControl(true);
-              try {
-                await window.electronAPI?.collaborationBrowserAction?.("computer-stop");
-                setComputerControl(null);
-                toast.info("已停止 CrabClaw 电脑控制");
-              } catch {
-                toast.error("停止失败，请重试");
-              } finally {
-                setStoppingControl(false);
-              }
-            }}
-            className="px-2.5 py-1 rounded-md bg-orange-600 hover:bg-orange-700 text-white font-medium disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
-          >
-            {stoppingControl ? "停止中..." : "立即停止"}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {window.electronAPI?.macosCurtainEnter && (
+              <button
+                type="button"
+                disabled={enteringCurtain || stoppingControl}
+                onClick={async () => {
+                  setEnteringCurtain(true);
+                  toast.info("3 秒后盖上隐私挂机幕布，请松开鼠标与键盘（触碰任意键将立即锁屏）");
+                  try {
+                    const res = await window.electronAPI?.macosCurtainEnter?.({ ttlSeconds: 7200, delayMs: 3000 });
+                    if (!res?.ok) {
+                      toast.error(`开启隐私挂机失败：${res?.error || "未知错误"}`);
+                    }
+                  } catch {
+                    toast.error("开启隐私挂机失败");
+                  } finally {
+                    setEnteringCurtain(false);
+                  }
+                }}
+                className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-900 text-white font-medium disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                {enteringCurtain ? "即将挂机…" : "隐私挂机"}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={stoppingControl}
+              onClick={async () => {
+                setStoppingControl(true);
+                try {
+                  await window.electronAPI?.collaborationBrowserAction?.("computer-stop");
+                  setComputerControl(null);
+                  toast.info("已停止 CrabClaw 电脑控制");
+                } catch {
+                  toast.error("停止失败，请重试");
+                } finally {
+                  setStoppingControl(false);
+                }
+              }}
+              className="px-2.5 py-1 rounded-md bg-orange-600 hover:bg-orange-700 text-white font-medium disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
+            >
+              {stoppingControl ? "停止中..." : "立即停止"}
+            </button>
+          </div>
         </div>
       )}
       {takeoverNotice && (
@@ -286,7 +319,9 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
                 ? "双击 Esc"
                 : takeoverNotice.reason === "mouse_click"
                   ? "点击鼠标"
-                  : "移动鼠标"}
+                  : takeoverNotice.reason.startsWith("curtain_")
+                    ? "隐私挂机触发锁屏"
+                    : "移动鼠标"}
               ）— macOS 与协作浏览器自动化已暂停，操作完成后可随时恢复。
             </span>
           </div>

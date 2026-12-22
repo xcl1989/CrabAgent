@@ -7,7 +7,7 @@ iOS adds two policy fields that desktop does not know about:
 
 * ``billing`` — ``usage`` or ``subscription``. Derived from the catalog's
   ``auth_type`` (oauth → subscription) with explicit overrides below.
-* ``ios_status`` — the iOS admission gate from ``docs/ios-roadmap.md`` §4.1.
+* ``ios_status`` — the iOS admission gate from ``docs/ios-mobile/ios-roadmap.md`` §4.1.
   This is a *human* decision per provider, not something that can be
   inferred, so it lives in ``IOS_STATUS`` here and must be edited by hand
   when a provider's gate changes.
@@ -105,7 +105,7 @@ def build() -> dict:
         if ptype not in IOS_STATUS:
             raise SystemExit(
                 f"{ptype} has no ios_status in scripts/export_provider_catalog.py. "
-                "Add an explicit entry (see docs/ios-roadmap.md §4.1) and re-run."
+                "Add an explicit entry (see docs/ios-mobile/ios-roadmap.md §4.1) and re-run."
             )
         variants = [
             {

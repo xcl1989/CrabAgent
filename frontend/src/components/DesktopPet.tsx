@@ -40,17 +40,62 @@ declare global {
       onVoiceState?: (callback: (data: { event: string; text?: string; id?: string; interrupt?: string; target?: import("../api/sessions").VoiceTarget }) => void) => () => void;
       macosComputerGetStatus?: () => Promise<{
         config: { inputEnabled: boolean; allowlist: string[] };
-        permissions: { accessibility: boolean; screenRecording: boolean; secureInput: boolean; osVersion: string } | null;
+        permissions: {
+          accessibility: boolean;
+          screenRecording: boolean;
+          secureInput: boolean;
+          sessionLocked?: boolean;
+          curtainActive?: boolean;
+          osVersion: string;
+        } | null;
         helperAvailable: boolean;
         error: string | null;
       }>;
       macosComputerSetConfig?: (config: { inputEnabled: boolean; allowlist: string[] }) => Promise<{
         config: { inputEnabled: boolean; allowlist: string[] };
-        permissions: { accessibility: boolean; screenRecording: boolean; secureInput: boolean; osVersion: string } | null;
+        permissions: {
+          accessibility: boolean;
+          screenRecording: boolean;
+          secureInput: boolean;
+          sessionLocked?: boolean;
+          curtainActive?: boolean;
+          osVersion: string;
+        } | null;
         helperAvailable: boolean;
         error: string | null;
       }>;
       macosComputerOpenSettings?: (kind: "accessibility" | "screenRecording") => Promise<boolean>;
+      macosCurtainStatus?: () => Promise<{
+        ok: boolean;
+        supported?: boolean;
+        curtain: {
+          active: boolean;
+          startedAt?: number | null;
+          expiresAt?: number | null;
+          remainingSeconds?: number;
+          trippedReason?: string;
+        };
+      }>;
+      macosCurtainEnter?: (opts?: { ttlSeconds?: number; subtitle?: string; delayMs?: number }) => Promise<{
+        ok: boolean;
+        error?: string;
+        curtain?: { active: boolean; remainingSeconds?: number };
+      }>;
+      macosCurtainExit?: (opts?: { lockScreen?: boolean }) => Promise<{
+        ok: boolean;
+        wasActive?: boolean;
+        locked?: boolean;
+      }>;
+      onMacosCurtainState?: (
+        callback: (state: {
+          active: boolean;
+          startedAt?: number | null;
+          expiresAt?: number | null;
+          remainingSeconds?: number;
+          trippedReason?: string;
+        }) => void
+      ) => () => void;
+      onMacosScreenUnlocked?: (callback: (data: { ts: number }) => void) => () => void;
       onMacosUserTakeover?: (callback: (data: { reason: string; ts: number }) => void) => () => void;
       onComputerControlState?: (
         callback: (state: { active: boolean; surface: "macos" | "browser"; action: string; label: string; ts?: number }) => void

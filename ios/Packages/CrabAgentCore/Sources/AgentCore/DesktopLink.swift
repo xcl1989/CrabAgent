@@ -92,6 +92,55 @@ public enum Reachability: Equatable, Sendable {
 
 // MARK: - Wire models (only the fields the phone shows or sends)
 
+/// Snapshot returned by `GET /api/computer/curtain` for macOS Privacy Curtain status.
+public struct DesktopCurtainStatus: Codable, Equatable, Sendable {
+    public let active: Bool
+    public let startedAt: Int64?
+    public let expiresAt: Int64?
+    public let remainingSeconds: Int
+    public let trippedReason: String
+
+    enum CodingKeys: String, CodingKey {
+        case active, startedAt, expiresAt, remainingSeconds, trippedReason
+    }
+
+    public init(
+        active: Bool = false,
+        startedAt: Int64? = nil,
+        expiresAt: Int64? = nil,
+        remainingSeconds: Int = 0,
+        trippedReason: String = ""
+    ) {
+        self.active = active
+        self.startedAt = startedAt
+        self.expiresAt = expiresAt
+        self.remainingSeconds = remainingSeconds
+        self.trippedReason = trippedReason
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        self.startedAt = try c.decodeIfPresent(Int64.self, forKey: .startedAt)
+        self.expiresAt = try c.decodeIfPresent(Int64.self, forKey: .expiresAt)
+        self.remainingSeconds = try c.decodeIfPresent(Int.self, forKey: .remainingSeconds) ?? 0
+        self.trippedReason = try c.decodeIfPresent(String.self, forKey: .trippedReason) ?? ""
+    }
+}
+
+public struct DesktopCurtainResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let supported: Bool?
+    public let curtain: DesktopCurtainStatus
+}
+
+public struct DesktopCurtainExitResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let wasActive: Bool?
+    public let locked: Bool?
+    public let curtain: DesktopCurtainStatus?
+}
+
 public struct DesktopTask: Codable, Equatable, Hashable, Sendable, Identifiable {
     public let id: Int
     public let title: String
@@ -790,6 +839,7 @@ public final class DesktopLink {
     public private(set) var requests: [DesktopRequest] = []
     public private(set) var tasks: [DesktopTask] = []
     public private(set) var capabilities: DesktopCapabilities?
+    public private(set) var curtainStatus: DesktopCurtainStatus?
     public private(set) var sessions: [DesktopSessionSummary] = []
     public private(set) var cachedProviders: [DesktopProviderInfo] = []
     public private(set) var isRefreshing = false
@@ -1010,6 +1060,7 @@ public final class DesktopLink {
                     async let r = fetchRequests(current)
                     async let t = fetchTasks(current)
                     async let sessionsTask = try? fetchSessions(limit: 50)
+                    async let curtainTask = try? fetchCurtainStatus()
                     if needCaps {
                         async let capsTask = try? fetchCapabilities()
                         requests = try await r
@@ -1023,6 +1074,7 @@ public final class DesktopLink {
                         tasks = try await t
                     }
                     if let recent = await sessionsTask { sessions = recent }
+                    if let curtain = await curtainTask { curtainStatus = curtain }
                     lastError = nil
                     reachability = .reachable
                     finished = true
@@ -1134,6 +1186,34 @@ public final class DesktopLink {
         let decoded = try decode(DesktopCapabilities.self, from: data)
         capabilities = decoded
         capabilitiesFetchedAt = Date()
+        return decoded
+    }
+
+    public func fetchCurtainStatus() async throws -> DesktopCurtainStatus {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let (data, status) = try await transport.send(
+            try makeRequest(path: "/api/computer/curtain", method: "GET", body: nil, base: cfg.serverURL, timeout: 8)
+        )
+        guard status == 200 else { throw mapFailure(status, data) }
+        let decoded = try decode(DesktopCurtainResponse.self, from: data)
+        curtainStatus = decoded.curtain
+        return decoded.curtain
+    }
+
+    @discardableResult
+    public func exitCurtain(lockScreen: Bool = true) async throws -> DesktopCurtainExitResponse {
+        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        let body = try JSONSerialization.data(withJSONObject: ["lock_screen": lockScreen])
+        let (data, status) = try await transport.send(
+            try makeRequest(path: "/api/computer/curtain/exit", method: "POST", body: body, base: cfg.serverURL, timeout: 12)
+        )
+        guard status == 200 else { throw mapFailure(status, data) }
+        let decoded = try decode(DesktopCurtainExitResponse.self, from: data)
+        if let updated = decoded.curtain {
+            curtainStatus = updated
+        } else {
+            curtainStatus = DesktopCurtainStatus(active: false, trippedReason: lockScreen ? "manual_lock" : "manual_exit")
+        }
         return decoded
     }
 

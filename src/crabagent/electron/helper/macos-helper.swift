@@ -10,6 +10,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
+import Darwin
 import Foundation
 import ScreenCaptureKit
 import Vision
@@ -68,6 +69,8 @@ func permissionsPayload() -> [String: Any] {
         "accessibility": preflightAccessibility(),
         "screenRecording": preflightScreenRecording(),
         "secureInput": IsSecureEventInputEnabled(),
+        "sessionLocked": !sessionUnlocked(),
+        "curtainActive": CurtainController.shared.isActive,
         "bundleId": Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName,
         "osVersion": "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)",
     ]
@@ -250,7 +253,14 @@ func performPressElement(_ request: [String: Any]) -> Result<[String: Any], Help
           let signature = request["signature"] as? [String: String] else {
         return .failure(.badRequest("windowId, pid and signature are required"))
     }
-    if case .failure(let error) = inputPreconditions(request) { return .failure(error) }
+    let backgroundMode = (request["background"] as? Bool) == true && (request["command"] as? String != "nav_commit")
+    if backgroundMode {
+        if case .failure(let error) = backgroundInputPreconditions(request, windowId: windowId, pid: pid) {
+            return .failure(error)
+        }
+    } else {
+        if case .failure(let error) = inputPreconditions(request) { return .failure(error) }
+    }
     guard let matched = axWindowElement(pid: pid, windowId: windowId) else {
         return .failure(.preconditionFailed("STALE_OBSERVATION: target window not uniquely resolved"))
     }
@@ -261,12 +271,18 @@ func performPressElement(_ request: [String: Any]) -> Result<[String: Any], Help
     guard (!incompleteScan || request["command"] as? String != "nav_commit"), matches.count == 1, let target = matches.first, canPress(target) else {
         return .failure(.preconditionFailed("STALE_OBSERVATION: element unavailable or ambiguous"))
     }
-    if case .failure(let error) = inputPreconditions(request) { return .failure(error) }
-    let app = AXUIElementCreateApplication(pid_t(pid))
-    var focusedWindow: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focusedWindow) == .success,
-          let focusedWindow, CFEqual(focusedWindow, matched.element) else {
-        return .failure(.preconditionFailed("STALE_OBSERVATION: target window does not have focus"))
+    if backgroundMode {
+        if case .failure(let error) = backgroundInputPreconditions(request, windowId: windowId, pid: pid) {
+            return .failure(error)
+        }
+    } else {
+        if case .failure(let error) = inputPreconditions(request) { return .failure(error) }
+        let app = AXUIElementCreateApplication(pid_t(pid))
+        var focusedWindow: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focusedWindow) == .success,
+              let focusedWindow, CFEqual(focusedWindow, matched.element) else {
+            return .failure(.preconditionFailed("STALE_OBSERVATION: target window does not have focus"))
+        }
     }
     if request["command"] as? String == "nav_commit" {
         guard let f=NavStore.shared.get(request), let bounds=axFrame(target),
@@ -279,9 +295,48 @@ func performPressElement(_ request: [String: Any]) -> Result<[String: Any], Help
     }
     let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
     guard result == .success else {
+        if backgroundMode {
+            return .failure(.preconditionFailed("BACKGROUND_AX_UNSUPPORTED: AXPress returned \(result.rawValue) in background; retry with foreground activation"))
+        }
         return .failure(.preconditionFailed("OUTCOME_UNKNOWN: AXPress returned \(result.rawValue); observe before retrying"))
     }
-    return .success(["pressed": true])
+    return .success(["pressed": true, "background": backgroundMode])
+}
+
+func performSetValue(_ request: [String: Any]) -> Result<[String: Any], HelperError> {
+    guard preflightAccessibility() else { return .failure(.permissionDenied("accessibility not granted")) }
+    guard let windowId = request["windowId"] as? Int, let pid = request["pid"] as? Int,
+          let signature = request["signature"] as? [String: String],
+          let text = request["value"] as? String, text.utf8.count <= 10_000 else {
+        return .failure(.badRequest("windowId, pid, signature and value (<=10000 bytes) are required"))
+    }
+    let backgroundMode = (request["background"] as? Bool) ?? true
+    if backgroundMode {
+        if case .failure(let error) = backgroundInputPreconditions(request, windowId: windowId, pid: pid) {
+            return .failure(error)
+        }
+    } else {
+        if case .failure(let error) = inputPreconditions(request) { return .failure(error) }
+    }
+    guard let matched = axWindowElement(pid: pid, windowId: windowId) else {
+        return .failure(.preconditionFailed("STALE_OBSERVATION: target window not uniquely resolved"))
+    }
+    var matches: [AXUIElement] = []
+    _ = walkAX(matched.element, budget: maxPressScanNodes, depthLimit: maxAxDepth, visit: { element in
+        if pressSignature(element) == signature { matches.append(element) }
+    })
+    guard matches.count == 1, let target = matches.first else {
+        return .failure(.preconditionFailed("STALE_OBSERVATION: element unavailable or ambiguous"))
+    }
+    var settable: DarwinBoolean = false
+    guard AXUIElementIsAttributeSettable(target, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue else {
+        return .failure(.preconditionFailed("BACKGROUND_AX_UNSUPPORTED: element value attribute is not directly settable"))
+    }
+    let err = AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, text as CFTypeRef)
+    guard err == .success else {
+        return .failure(.preconditionFailed("BACKGROUND_AX_UNSUPPORTED: AXSetValue returned \(err.rawValue)"))
+    }
+    return .success(["set": true, "length": text.count, "background": backgroundMode])
 }
 
 // Thread-safe NDJSON stdout writer shared between one-shot, daemon responses, and async events.
@@ -322,6 +377,21 @@ final class TakeoverState: @unchecked Sendable {
         lastSyntheticTime = ProcessInfo.processInfo.systemUptime
         if let point { anchorPoint = point }
         lock.unlock()
+    }
+
+    func isRecentSyntheticMouseMove(at point: CGPoint, threshold: Double = 12.0) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastSyntheticTime < 0.09 {
+            anchorPoint = point
+            return true
+        }
+        guard let anchor = anchorPoint else {
+            anchorPoint = point
+            return true
+        }
+        return hypot(point.x - anchor.x, point.y - anchor.y) < threshold
     }
 
     func arm() {
@@ -938,7 +1008,7 @@ final class OverlayController: @unchecked Sendable {
     }
 
     func showBorder(rect: CGRect, banner: String = "CrabAgent 控制中 · 移动鼠标或双击 Esc 接管", ttlSeconds: Double = 15.0) {
-        guard TakeoverState.shared.isDaemon else { return }
+        guard TakeoverState.shared.isDaemon, !CurtainController.shared.isActive else { return }
         DispatchQueue.main.async {
             self.currentBorderRect = rect
             self.currentBorderBanner = banner
@@ -955,7 +1025,7 @@ final class OverlayController: @unchecked Sendable {
     }
 
     func showRipple(at point: CGPoint, label: String = "", durationSeconds: Double = 0.35) {
-        guard TakeoverState.shared.isDaemon else { return }
+        guard TakeoverState.shared.isDaemon, !CurtainController.shared.isActive else { return }
         DispatchQueue.main.async {
             self.currentRipplePoint = point
             self.currentRippleLabel = label
@@ -972,7 +1042,7 @@ final class OverlayController: @unchecked Sendable {
     }
 
     func showAnnotations(_ items: [OverlayAnnotation], ttlSeconds: Double = 15.0) {
-        guard TakeoverState.shared.isDaemon else { return }
+        guard TakeoverState.shared.isDaemon, !CurtainController.shared.isActive else { return }
         DispatchQueue.main.async {
             self.currentAnnotations = items
             self.syncVisibilityOnMain()
@@ -999,6 +1069,473 @@ final class OverlayController: @unchecked Sendable {
             self.currentAnnotations = []
             self.syncVisibilityOnMain()
         }
+    }
+}
+
+// MARK: - Privacy Curtain (M2): opaque multi-display shield + active .defaultTap input guard + instant lock
+
+let curtainDeniedBundles: Set<String> = [
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.Warp-Stable",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "com.apple.systempreferences",
+    "com.apple.keychainaccess",
+    "com.crabagent.desktop",
+]
+
+func lockScreenImmediately() -> Bool {
+    typealias SACLockScreenFn = @convention(c) () -> Void
+    if let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY) {
+        defer { dlclose(handle) }
+        if let sym = dlsym(handle, "SACLockScreenImmediate") {
+            let fn = unsafeBitCast(sym, to: SACLockScreenFn.self)
+            fn()
+            return true
+        }
+    }
+    // Fallback: synthesize Ctrl+Cmd+Q (system Lock Screen shortcut).
+    if let down = CGEvent(keyboardEventSource: nil, virtualKey: UInt16(kVK_ANSI_Q), keyDown: true),
+       let up = CGEvent(keyboardEventSource: nil, virtualKey: UInt16(kVK_ANSI_Q), keyDown: false) {
+        down.flags = [.maskControl, .maskCommand]
+        up.flags = [.maskControl, .maskCommand]
+        tagSyntheticEvent(down)
+        tagSyntheticEvent(up)
+        down.post(tap: .cghidEventTap)
+        usleep(20_000)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+    return false
+}
+
+final class CurtainCanvasView: NSView {
+    var headline: String = "CrabAgent 正在隐私挂机执行任务"
+    var subtitle: String = "触碰任意按键或移动鼠标将立即中止任务并锁定 Mac"
+    var statusText: String = ""
+
+    override var isOpaque: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedRed: 0.045, green: 0.055, blue: 0.075, alpha: 1.0).setFill()
+        bounds.fill()
+
+        let cx = bounds.midX
+        let cy = bounds.midY
+
+        let badgeSize: CGFloat = 56
+        let badgeRect = NSRect(x: cx - badgeSize / 2, y: cy + 54, width: badgeSize, height: badgeSize)
+        let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 16, yRadius: 16)
+        NSColor(calibratedRed: 0.14, green: 0.22, blue: 0.36, alpha: 0.9).setFill()
+        badgePath.fill()
+        NSColor(calibratedRed: 0.36, green: 0.58, blue: 0.96, alpha: 0.45).setStroke()
+        badgePath.lineWidth = 1.5
+        badgePath.stroke()
+
+        let iconParagraph = NSMutableParagraphStyle()
+        iconParagraph.alignment = .center
+        let iconAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 28, weight: .semibold),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: iconParagraph,
+        ]
+        NSString(string: "🦀").draw(in: NSRect(x: badgeRect.minX, y: badgeRect.minY + 11, width: badgeSize, height: 36), withAttributes: iconAttrs)
+
+        let titleParagraph = NSMutableParagraphStyle()
+        titleParagraph.alignment = .center
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 22, weight: .semibold),
+            .foregroundColor: NSColor(calibratedWhite: 0.95, alpha: 1.0),
+            .paragraphStyle: titleParagraph,
+        ]
+        NSString(string: headline).draw(in: NSRect(x: cx - 340, y: cy + 6, width: 680, height: 34), withAttributes: titleAttrs)
+
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 14, weight: .regular),
+            .foregroundColor: NSColor(calibratedWhite: 0.65, alpha: 1.0),
+            .paragraphStyle: titleParagraph,
+        ]
+        NSString(string: subtitle).draw(in: NSRect(x: cx - 360, y: cy - 28, width: 720, height: 24), withAttributes: subAttrs)
+
+        if !statusText.isEmpty {
+            let statusAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
+                .foregroundColor: NSColor(calibratedWhite: 0.50, alpha: 1.0),
+                .paragraphStyle: titleParagraph,
+            ]
+            NSString(string: statusText).draw(in: NSRect(x: cx - 260, y: cy - 64, width: 520, height: 22), withAttributes: statusAttrs)
+        }
+    }
+}
+
+final class CurtainController: @unchecked Sendable {
+    static let shared = CurtainController()
+
+    private let lock = NSLock()
+    private var activeFlag = false
+    private var lockingFlag = false
+    private var startedAtEpochMs: Int64 = 0
+    private var expiresAtEpochMs: Int64 = 0
+    private var lastTrippedReason: String = ""
+    private var customSubtitle: String = ""
+    private var windows: [(window: NSWindow, view: CurtainCanvasView)] = []
+    private var guardTap: CFMachPort?
+    private var guardSource: CFRunLoopSource?
+    private var screenObserver: NSObjectProtocol?
+    private var tickTimer: Timer?
+    private var lockWaitTimer: Timer?
+    private var hideWorkItem: DispatchWorkItem?
+
+    var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeFlag
+    }
+
+    var isLockingInProgress: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return lockingFlag
+    }
+
+    func statusPayload() -> [String: Any] {
+        lock.lock()
+        let active = activeFlag
+        let started = startedAtEpochMs
+        let expires = expiresAtEpochMs
+        let reason = lastTrippedReason
+        let screenCount = windows.count
+        lock.unlock()
+        var out: [String: Any] = [
+            "active": active,
+            "screens": screenCount,
+            "trippedReason": reason,
+        ]
+        if active {
+            out["startedAt"] = started
+            out["expiresAt"] = expires
+            out["remainingSeconds"] = max(0, Int((expires - Int64(Date().timeIntervalSince1970 * 1000)) / 1000))
+        }
+        return out
+    }
+
+    func enter(ttlSeconds: Int, subtitle: String?) -> Result<[String: Any], HelperError> {
+        guard TakeoverState.shared.isDaemon else {
+            return .failure(.preconditionFailed("curtain requires daemon mode"))
+        }
+        guard preflightAccessibility() else {
+            return .failure(.permissionDenied("accessibility not granted"))
+        }
+        guard sessionUnlocked() else {
+            return .failure(.preconditionFailed("session is locked"))
+        }
+        let clampedTtl = max(60, min(8 * 3600, ttlSeconds))
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let expMs = nowMs + Int64(clampedTtl) * 1000
+
+        var startResult: Result<[String: Any], HelperError> = .failure(.preconditionFailed("curtain setup failed"))
+        let runOnMain = {
+            self.cancelPendingLockCleanupOnMain()
+            if !self.installActiveTapOnMain() {
+                startResult = .failure(.preconditionFailed("failed to install active input guard tap"))
+                return
+            }
+            self.lock.lock()
+            self.activeFlag = true
+            self.lockingFlag = false
+            self.startedAtEpochMs = nowMs
+            self.expiresAtEpochMs = expMs
+            self.lastTrippedReason = ""
+            self.customSubtitle = (subtitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            self.lock.unlock()
+
+            OverlayController.shared.clearAll()
+            self.rebuildWindowsOnMain()
+            self.startTickTimerOnMain()
+            if self.screenObserver == nil {
+                self.screenObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didChangeScreenParametersNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self, self.isActive else { return }
+                    self.rebuildWindowsOnMain()
+                }
+            }
+            startResult = .success(["curtain": self.statusPayload()])
+        }
+        if Thread.isMainThread {
+            runOnMain()
+        } else {
+            DispatchQueue.main.sync(execute: runOnMain)
+        }
+        return startResult
+    }
+
+    func exit(lockScreen: Bool) -> [String: Any] {
+        let wasActive = deactivateState(reason: lockScreen ? "manual_lock" : "manual_exit", beginLocking: lockScreen)
+        let finishOnMain = {
+            if lockScreen {
+                // Keep the curtain covering the screen and the active tap swallowing input
+                // until macOS confirms the session is actually locked (zero desktop flash).
+                self.startLockAndWaitForCompletionOnMain()
+            } else {
+                self.cancelPendingLockCleanupOnMain()
+                self.teardownGuardAndTimersOnMain()
+                self.hideWindowsOnMain()
+            }
+        }
+        if Thread.isMainThread {
+            finishOnMain()
+        } else {
+            DispatchQueue.main.sync(execute: finishOnMain)
+        }
+        return ["exited": true, "wasActive": wasActive, "locked": lockScreen, "curtain": statusPayload()]
+    }
+
+    func handleExternalLock() {
+        lock.lock()
+        let wasActive = activeFlag
+        let wasLocking = lockingFlag
+        activeFlag = false
+        if wasActive { lastTrippedReason = "external_lock" }
+        lock.unlock()
+
+        guard wasActive || wasLocking else { return }
+        if wasActive {
+            respond([
+                "event": "curtain_tripped",
+                "reason": "external_lock",
+                "ts": Int(Date().timeIntervalSince1970 * 1000),
+            ])
+        }
+        DispatchQueue.main.async {
+            // macOS just reported screenIsLocked: wait a brief buffer so loginwindow finishes
+            // compositing over all displays, then hide the curtain behind the lock screen.
+            self.schedulePostLockTeardownOnMain(delay: 0.25)
+        }
+    }
+
+    fileprivate func tripAndLock(reason: String) {
+        let wasActive = deactivateState(reason: reason, beginLocking: true)
+        guard wasActive else { return }
+        _ = TakeoverState.shared.trigger("curtain_\(reason)")
+        NavStore.shared.invalidate()
+        respond([
+            "event": "curtain_tripped",
+            "reason": reason,
+            "ts": Int(Date().timeIntervalSince1970 * 1000),
+        ])
+        DispatchQueue.main.async {
+            self.startLockAndWaitForCompletionOnMain()
+        }
+    }
+
+    private func deactivateState(reason: String, beginLocking: Bool = false) -> Bool {
+        lock.lock()
+        let was = activeFlag
+        activeFlag = false
+        if beginLocking && (was || !windows.isEmpty) {
+            lockingFlag = true
+        } else if !beginLocking {
+            lockingFlag = false
+        }
+        if was { lastTrippedReason = reason }
+        lock.unlock()
+        return was
+    }
+
+    private func cancelPendingLockCleanupOnMain() {
+        lockWaitTimer?.invalidate()
+        lockWaitTimer = nil
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        lock.lock()
+        lockingFlag = false
+        lock.unlock()
+    }
+
+    private func schedulePostLockTeardownOnMain(delay: Double) {
+        lockWaitTimer?.invalidate()
+        lockWaitTimer = nil
+        hideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillActive = self.activeFlag
+            self.lockingFlag = false
+            self.lock.unlock()
+            guard !stillActive else { return }
+            self.teardownGuardAndTimersOnMain()
+            self.hideWindowsOnMain()
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func startLockAndWaitForCompletionOnMain() {
+        tickTimer?.invalidate()
+        tickTimer = nil
+        lockWaitTimer?.invalidate()
+        lockWaitTimer = nil
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+
+        for item in windows {
+            item.view.headline = "正在锁定 Mac…"
+            item.view.subtitle = "已中止自动化任务，请使用 Touch ID 或密码解锁"
+            item.view.statusText = ""
+            item.view.needsDisplay = true
+        }
+
+        _ = lockScreenImmediately()
+
+        let deadline = ProcessInfo.processInfo.systemUptime + 4.0
+        lockWaitTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            if !sessionUnlocked() {
+                timer.invalidate()
+                self.lockWaitTimer = nil
+                self.schedulePostLockTeardownOnMain(delay: 0.25)
+            } else if ProcessInfo.processInfo.systemUptime >= deadline {
+                // Safety ceiling: never strand the curtain forever if OS lock failed.
+                timer.invalidate()
+                self.lockWaitTimer = nil
+                self.schedulePostLockTeardownOnMain(delay: 0.0)
+            }
+        }
+    }
+
+    private func installActiveTapOnMain() -> Bool {
+        if let existing = guardTap {
+            CGEvent.tapEnable(tap: existing, enable: true)
+            return true
+        }
+        let watchedEvents: [CGEventType] = [
+            .mouseMoved, .leftMouseDown, .leftMouseUp,
+            .rightMouseDown, .rightMouseUp, .otherMouseDown,
+            .leftMouseDragged, .scrollWheel,
+            .keyDown, .keyUp, .flagsChanged,
+        ]
+        let mask: CGEventMask = watchedEvents.reduce(0) { $0 | (CGEventMask(1) << $1.rawValue) }
+
+        let callback: CGEventTapCallBack = { _, type, event, _ in
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if CurtainController.shared.isActive {
+                    CurtainController.shared.tripAndLock(reason: "tap_disabled")
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            let active = CurtainController.shared.isActive
+            let locking = CurtainController.shared.isLockingInProgress
+            guard active || locking else {
+                return Unmanaged.passUnretained(event)
+            }
+            if event.getIntegerValueField(.eventSourceUserData) == crabEventMagic {
+                return Unmanaged.passUnretained(event)
+            }
+            if locking {
+                // Keep swallowing all physical input while the OS lock screen finishes covering the display.
+                return nil
+            }
+            if type == .mouseMoved && TakeoverState.shared.isRecentSyntheticMouseMove(at: event.location, threshold: 12.0) {
+                return Unmanaged.passUnretained(event)
+            }
+            // Swallow any physical user/bystander input completely (zero leak to underlying windows)
+            // and trigger immediate native macOS Lock Screen.
+            CurtainController.shared.tripAndLock(reason: "physical_input")
+            return nil
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: nil
+        ) else { return false }
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        guardTap = tap
+        guardSource = src
+        return true
+    }
+
+    private func teardownGuardAndTimersOnMain() {
+        tickTimer?.invalidate()
+        tickTimer = nil
+        if let tap = guardTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let src = guardSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        }
+        guardSource = nil
+        guardTap = nil
+    }
+
+    private func startTickTimerOnMain() {
+        tickTimer?.invalidate()
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, self.isActive else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            self.lock.lock()
+            let exp = self.expiresAtEpochMs
+            let started = self.startedAtEpochMs
+            self.lock.unlock()
+            if nowMs >= exp {
+                self.tripAndLock(reason: "timeout")
+                return
+            }
+            let elapsed = max(0, Int((nowMs - started) / 1000))
+            let remaining = max(0, Int((exp - nowMs) / 1000))
+            let status = String(
+                format: "已挂机 %02d:%02d  ·  自动锁屏倒计时 %02d:%02d",
+                elapsed / 60, elapsed % 60, remaining / 60, remaining % 60
+            )
+            for item in self.windows {
+                item.view.statusText = status
+                item.view.needsDisplay = true
+            }
+        }
+    }
+
+    private func rebuildWindowsOnMain() {
+        hideWindowsOnMain()
+        lock.lock()
+        let sub = customSubtitle
+        lock.unlock()
+        for screen in NSScreen.screens {
+            let f = screen.frame
+            let win = NoConstrainOverlayWindow(
+                contentRect: f,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.isOpaque = true
+            win.backgroundColor = NSColor(calibratedRed: 0.045, green: 0.055, blue: 0.075, alpha: 1.0)
+            win.hasShadow = false
+            win.ignoresMouseEvents = true
+            win.sharingType = .none
+            win.level = .screenSaver
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+            let view = CurtainCanvasView(frame: NSRect(origin: .zero, size: f.size))
+            if !sub.isEmpty { view.subtitle = sub }
+            win.contentView = view
+            win.orderFrontRegardless()
+            windows.append((window: win, view: view))
+        }
+    }
+
+    private func hideWindowsOnMain() {
+        for item in windows {
+            item.window.orderOut(nil)
+        }
+        windows.removeAll()
     }
 }
 
@@ -1195,6 +1732,9 @@ func observeVisualPayload(_ request: [String: Any]) async -> Result<[String: Any
     guard preflightScreenRecording() else {
         return .failure(.permissionDenied("screen recording not granted"))
     }
+    if !sessionUnlocked() {
+        return .failure(.preconditionFailed("session is locked"))
+    }
     guard let windowId = request["windowId"] as? Int else {
         return .failure(.badRequest("windowId is required"))
     }
@@ -1303,6 +1843,9 @@ func capturePayload(_ request: [String: Any]) async -> Result<[String: Any], Hel
     guard preflightScreenRecording() else {
         return .failure(.permissionDenied("screen recording not granted"))
     }
+    if !sessionUnlocked() {
+        return .failure(.preconditionFailed("session is locked"))
+    }
     guard let windowId = request["windowId"] as? Int else {
         return .failure(.badRequest("windowId is required"))
     }
@@ -1353,11 +1896,51 @@ func capturePayload(_ request: [String: Any]) async -> Result<[String: Any], Hel
 
 // MARK: - input (M1, opt-in; foreground allowlisted apps only)
 
+func cfBool(_ value: Any?) -> Bool? {
+    if let b = value as? Bool { return b }
+    if let n = value as? NSNumber { return n.boolValue }
+    return nil
+}
+
 func sessionUnlocked() -> Bool {
-    // When the console session is locked, CGSessionCopyCurrentDictionary omits the
-    // kCGSSessionOnConsoleKey or reports it as false.
+    // CGSessionCopyCurrentDictionary reports two distinct session states:
+    // - kCGSSessionOnConsoleKey: false/missing when switched out via Fast User Switching or headless SSH.
+    // - CGSSessionScreenIsLocked: true when the local console is at the lock screen / screensaver password prompt
+    //   (note: kCGSSessionOnConsoleKey often remains true while locally locked).
     guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-    return (session["kCGSSessionOnConsoleKey"] as? Bool) ?? true
+    guard cfBool(session["kCGSSessionOnConsoleKey"]) == true else { return false }
+    if cfBool(session["CGSSessionScreenIsLocked"]) == true { return false }
+    return true
+}
+
+func backgroundInputPreconditions(_ request: [String: Any], windowId: Int, pid: Int) -> Result<Void, HelperError> {
+    if IsSecureEventInputEnabled() {
+        return .failure(.preconditionFailed("secure input is active"))
+    }
+    if !sessionUnlocked() {
+        return .failure(.preconditionFailed("session is locked"))
+    }
+    guard let allowlist = request["allowlist"] as? [String], !allowlist.isEmpty else {
+        return .failure(.preconditionFailed("empty app allowlist"))
+    }
+    let entry = windowEntries().first(where: { $0["windowId"] as? Int == windowId })
+    if let entry, entry["pid"] as? Int != pid {
+        return .failure(.preconditionFailed("STALE_OBSERVATION: target window PID changed"))
+    }
+    var bundleId = entry?["bundleId"] as? String ?? ""
+    if bundleId.isEmpty, let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
+        bundleId = app.bundleIdentifier ?? ""
+    }
+    guard !bundleId.isEmpty else {
+        return .failure(.preconditionFailed("STALE_OBSERVATION: target app not running"))
+    }
+    if CurtainController.shared.isActive && curtainDeniedBundles.contains(bundleId) {
+        return .failure(.preconditionFailed("CURTAIN_APP_DENIED: \(bundleId) is blocked while Privacy Curtain is active"))
+    }
+    if !allowlist.contains(bundleId) {
+        return .failure(.preconditionFailed("APP_NOT_ALLOWLISTED: \(bundleId)"))
+    }
+    return .success(())
 }
 
 func inputPreconditions(_ request: [String: Any]) -> Result<Void, HelperError> {
@@ -1390,6 +1973,9 @@ func inputPreconditions(_ request: [String: Any]) -> Result<Void, HelperError> {
             }
             return .failure(.preconditionFailed("WINDOW_NOT_FRONTMOST: \(target)"))
         }
+    }
+    if CurtainController.shared.isActive && curtainDeniedBundles.contains(bundleId) {
+        return .failure(.preconditionFailed("CURTAIN_APP_DENIED: \(bundleId) is blocked while Privacy Curtain is active"))
     }
     if !allowlist.contains(bundleId) {
         // Soft refusal: Python surfaces an allow-confirmation to the user; on approval the
@@ -1437,6 +2023,9 @@ func performActivate(_ request: [String: Any]) async -> Result<[String: Any], He
     // frontmost, which by definition is not the target yet).
     guard let allowlist = request["allowlist"] as? [String] else {
         return .failure(.badRequest("allowlist is required"))
+    }
+    if CurtainController.shared.isActive && curtainDeniedBundles.contains(bundleId) {
+        return .failure(.preconditionFailed("CURTAIN_APP_DENIED: \(bundleId) is blocked while Privacy Curtain is active"))
     }
     if !allowlist.contains(bundleId) {
         // Soft refusal: Python surfaces an allow-confirmation; approval adds the bundle.
@@ -1811,6 +2400,8 @@ func performGameHold(_ request: [String: Any]) -> Result<[String: Any], HelperEr
               let up = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: false) else {
             return .failure(.preconditionFailed("cannot create keyboard events"))
         }
+        tagSyntheticEvent(down)
+        tagSyntheticEvent(up)
         events.append((down, up))
     }
     let parent = getppid()
@@ -1877,6 +2468,8 @@ func performGamePlan(_ request: [String: Any]) -> Result<[String: Any], HelperEr
                       let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
                     return .failure(.preconditionFailed("cannot create keyboard events"))
                 }
+                tagSyntheticEvent(down)
+                tagSyntheticEvent(up)
                 events.append((down, up))
             }
         }
@@ -3402,6 +3995,8 @@ func handleRequest(_ request: [String: Any]) async -> Result<[String: Any], Help
         return await observeVisualPayload(request)
     case "press_element":
         return performPressElement(request)
+    case "set_value":
+        return performSetValue(request)
     case "capture":
         if (request["som"] as? Bool) == true {
             return await observeVisualPayload(request)
@@ -3458,6 +4053,15 @@ func handleRequest(_ request: [String: Any]) async -> Result<[String: Any], Help
             "triggered": TakeoverState.shared.isTriggered,
             "reason": TakeoverState.shared.triggerReason,
         ])
+    case "curtain_enter":
+        let ttl = (request["ttlSeconds"] as? Int) ?? 7200
+        let subtitle = request["subtitle"] as? String
+        return CurtainController.shared.enter(ttlSeconds: ttl, subtitle: subtitle)
+    case "curtain_exit":
+        let lockScreen = (request["lockScreen"] as? Bool) ?? true
+        return .success(CurtainController.shared.exit(lockScreen: lockScreen))
+    case "curtain_status":
+        return .success(["curtain": CurtainController.shared.statusPayload()])
     default:
         return .failure(.unknownCommand(command))
     }
@@ -3465,7 +4069,7 @@ func handleRequest(_ request: [String: Any]) async -> Result<[String: Any], Help
 
 let inputCommands: Set<String> = [
     "nav_commit",
-    "activate", "press_element", "click", "double_click", "right_click",
+    "activate", "press_element", "set_value", "click", "double_click", "right_click",
     "move", "drag", "type", "key", "act", "hold_game_keys", "game_plan", "scroll",
 ]
 
@@ -3483,7 +4087,10 @@ func runDaemon(secret: String) {
     TakeoverMonitor.shared.startIfPossible()
 
     for name in ["com.apple.screenIsLocked", "com.apple.screensaver.didstart"] {
-        _ = DistributedNotificationCenter.default().addObserver(forName:Notification.Name(name),object:nil,queue:nil) { _ in NavStore.shared.invalidate() }
+        _ = DistributedNotificationCenter.default().addObserver(forName:Notification.Name(name),object:nil,queue:nil) { _ in
+            NavStore.shared.invalidate()
+            CurtainController.shared.handleExternalLock()
+        }
     }
     _ = NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:nil) { _ in NavStore.shared.invalidate() }
     let workQueue = DispatchQueue(label: "com.crabagent.macos-helper.work")

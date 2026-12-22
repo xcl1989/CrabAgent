@@ -45,7 +45,8 @@ def main() -> int:
 
     r0 = run_request({"command": "permissions"})
     check("permissions preflight", r0.get("ok") and isinstance(r0["permissions"]["accessibility"], bool)
-          and isinstance(r0["permissions"]["screenRecording"], bool), r0)
+          and isinstance(r0["permissions"]["screenRecording"], bool)
+          and isinstance(r0["permissions"].get("sessionLocked"), bool), r0)
 
     # Launch with the real secret but a request whose secret field is wrong.
     fd, wrong_path = tempfile.mkstemp(prefix="crab-helper-req-", suffix=".json")

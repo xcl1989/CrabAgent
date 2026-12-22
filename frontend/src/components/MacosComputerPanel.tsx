@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { useTranslation } from "react-i18next";
-import { Accessibility, Camera, Plus, RefreshCw, X, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Accessibility, Camera, Lock, Plus, RefreshCw, X, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Button } from "./ui";
 import { toast } from "./ui/Toast";
 
@@ -31,6 +31,9 @@ export default function MacosComputerPanel() {
   const [newEntry, setNewEntry] = useState("");
   const [saving, setSaving] = useState(false);
   const [rechecking, setRechecking] = useState(false);
+  const [curtainActive, setCurtainActive] = useState(false);
+  const [curtainCountdown, setCurtainCountdown] = useState<number | null>(null);
+  const [curtainBusy, setCurtainBusy] = useState(false);
 
   const applyStatus = useCallback((next: MacosStatus) => {
     setStatus(next);
@@ -49,6 +52,41 @@ export default function MacosComputerPanel() {
   }, [applyStatus]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  useEffect(() => {
+    void window.electronAPI?.macosCurtainStatus?.().then((res) => {
+      if (res?.curtain) setCurtainActive(Boolean(res.curtain.active));
+    });
+    return window.electronAPI?.onMacosCurtainState?.((state) => {
+      setCurtainActive(Boolean(state.active));
+      if (state.active) setCurtainCountdown(null);
+    });
+  }, []);
+
+  const handleEnterCurtain = useCallback(async () => {
+    if (!window.electronAPI?.macosCurtainEnter || curtainBusy) return;
+    setCurtainBusy(true);
+    setCurtainCountdown(3);
+    toast.info("3 秒后开启隐私挂机幕布，请松开鼠标与键盘（触碰任意键将立即锁屏）");
+    try {
+      for (const sec of [3, 2, 1]) {
+        setCurtainCountdown(sec);
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      setCurtainCountdown(null);
+      const res = await window.electronAPI.macosCurtainEnter({ ttlSeconds: 7200, delayMs: 0 });
+      if (!res?.ok) {
+        toast.error(`开启隐私挂机失败：${res?.error || "未知错误"}`);
+      } else {
+        setCurtainActive(true);
+      }
+    } catch (e) {
+      toast.error(`开启隐私挂机失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setCurtainCountdown(null);
+      setCurtainBusy(false);
+    }
+  }, [curtainBusy]);
 
   const save = useCallback(async (nextConfig: MacosConfig) => {
     setSaving(true);
@@ -145,6 +183,39 @@ export default function MacosComputerPanel() {
         <p className="mt-1 text-xs text-[var(--text-secondary)]">
           关闭时 AI 只能读取权限与窗口列表，不能模拟任何键鼠输入。
         </p>
+      </div>
+
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <span className="flex items-center gap-1.5 text-sm font-medium">
+              <Lock size={14} />隐私挂机模式（离开工位）
+            </span>
+            <p className="mt-1 text-xs text-[var(--text-secondary)]">
+              用全屏深色幕布遮挡桌面，AI 在后台继续操作已授权应用；任何人碰触鼠标或键盘将立即吞掉输入并锁定 Mac，同时自动屏蔽终端、系统设置与钥匙串。
+            </p>
+          </div>
+          {window.electronAPI?.macosCurtainEnter && (
+            <Button
+              variant={curtainActive ? "danger" : "secondary"}
+              className="h-8 shrink-0 px-3 text-xs"
+              disabled={curtainBusy || !status?.helperAvailable || !perm?.accessibility}
+              onClick={() => {
+                if (curtainActive) {
+                  void window.electronAPI?.macosCurtainExit?.({ lockScreen: true });
+                } else {
+                  void handleEnterCurtain();
+                }
+              }}
+            >
+              {curtainCountdown !== null
+                ? `${curtainCountdown}s 后挂机…`
+                : curtainActive
+                  ? "退出并锁屏"
+                  : "开启隐私挂机"}
+            </Button>
+          )}
+        </div>
       </div>
 
       <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] p-3">

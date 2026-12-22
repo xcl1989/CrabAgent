@@ -101,6 +101,47 @@ def _clear_observation(context: Any) -> None:
     context.metadata.pop("_macos_press_targets", None)
 
 
+_LOCK_PUSH_DEDUP_SEC = 600.0
+_LOCK_PUSH_RECENT: dict[str, float] = {}
+
+
+def _schedule_lock_screen_push(context: Any, command: str) -> None:
+    """Fire-and-forget mobile push when a macOS desktop tool hits a locked screen."""
+    meta = getattr(context, "metadata", None) if context is not None else None
+    session_id = str(meta.get("session_id") or "") if isinstance(meta, dict) else ""
+    dedup_key = session_id or "_global_lock"
+    now = time.monotonic()
+    last = _LOCK_PUSH_RECENT.get(dedup_key)
+    if last is not None and (now - last) < _LOCK_PUSH_DEDUP_SEC:
+        return
+    _LOCK_PUSH_RECENT[dedup_key] = now
+    if len(_LOCK_PUSH_RECENT) > 128:
+        cutoff = now - _LOCK_PUSH_DEDUP_SEC
+        for key in [k for k, ts in _LOCK_PUSH_RECENT.items() if ts < cutoff]:
+            _LOCK_PUSH_RECENT.pop(key, None)
+
+    async def _send() -> None:
+        try:
+            from crabagent.core.push import PushNotification, load_config
+
+            cfg = await load_config()
+            url = f"{cfg.deep_link_base.rstrip('/')}/#/m" if cfg.deep_link_base else ""
+            await PushNotification.send(
+                "🔒 Mac 已锁屏，桌面任务已挂起",
+                f"执行 {command} 时检测到 Mac 已锁屏，解锁后即可继续。",
+                url=url,
+                category="task_waiting",
+            )
+        except Exception:
+            pass
+
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_send())
+    except RuntimeError:
+        pass
+
+
 async def _call_bridge(command: str, payload: dict[str, Any], context: Any) -> dict[str, Any]:
     session = get_session(context)
     session.check(observe=command in {"macos_windows", "macos_observe", "macos_observe_visual", "macos_capture"})
@@ -115,7 +156,30 @@ async def _call_bridge(command: str, payload: dict[str, Any], context: Any) -> d
     elif "previewQuery" not in payload:
         payload = macos_target.prepare(context, command, payload)
     with session.track():
-        return await asyncio.to_thread(_bridge_request, command, payload, context=context)
+        value = await asyncio.to_thread(_bridge_request, command, payload, context=context)
+    if isinstance(value, dict) and value.get("ok") is False:
+        err = str(value.get("error") or "")
+        err_lower = err.lower()
+        if "session is locked" in err_lower:
+            _schedule_lock_screen_push(context, command)
+            return {
+                **value,
+                "status": "waiting_unlock",
+                "retryable": False,
+                "error": (
+                    "SESSION_LOCKED: Mac 当前处于锁屏状态，无法执行原生桌面操作（已通知用户解锁）。"
+                    "请勿重复重试 macos_* 工具；如果任务可通过 CLI / API / 协作浏览器完成请优先改道，"
+                    "否则请向用户说明任务已挂起等待解锁。"
+                ),
+            }
+        if "CURTAIN_APP_DENIED" in err:
+            return {
+                **value,
+                "status": "blocked",
+                "retryable": False,
+                "error": f"{err}（隐私挂机模式下禁止操控该高敏系统应用）",
+            }
+    return value
 
 
 def _extract_press_targets(nodes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -356,6 +420,11 @@ def _is_stale_error(exc: BaseException) -> bool:
             "WINDOW_NOT_FOUND",
             "APP_NOT_ALLOWLISTED",
             "USER_TAKEOVER",
+            "SESSION_LOCKED",
+            "session is locked",
+            "secure input is active",
+            "CURTAIN_APP_DENIED",
+            "BACKGROUND_AX_UNSUPPORTED",
         )
     )
 
@@ -698,15 +767,28 @@ def _press_payload(params: dict[str, Any], context: Any) -> dict[str, Any]:
     payload = _input_preconditions(context, params["window_id"], params["pid"])
     if not signature:
         raise RuntimeError("STALE_OBSERVATION: use an element_ref from a fresh macos_observe")
-    return {**payload, "signature": signature}
+    out: dict[str, Any] = {**payload, "signature": signature}
+    if params.get("background") is True:
+        out["background"] = True
+    return out
 
 
 _register_input_tool(
     "macos_press_element",
     "Press an enabled native control using an element_ref from macos_observe. "
     "The reference is single-use and valid for 30 seconds in the same window and PID. "
+    "Set background=true to press native controls without stealing window focus or moving the mouse; "
+    "if the app does not support background AXPress, retry in the foreground. "
     "If not executed or the outcome is unknown, observe again before taking further action.",
-    {"window_id": {"type": "integer"}, "pid": {"type": "integer"}, "element_ref": {"type": "string"}},
+    {
+        "window_id": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "element_ref": {"type": "string"},
+        "background": {
+            "type": "boolean",
+            "description": "When true, invoke AXPress without bringing the window to front or moving the mouse.",
+        },
+    },
     ["window_id", "pid", "element_ref"],
     _press_payload,
 )
