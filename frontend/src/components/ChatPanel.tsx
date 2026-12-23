@@ -309,6 +309,15 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       });
     }, [hasOlder, loadingOlder, replaying, loadOlder]);
 
+    // Allow for delayed compositor scrolling before assisting a stalled
+    // gesture. Never prevent default or replace trackpad momentum.
+    const pendingWheel = useRef<{ timer: number; top: number; pixels: number } | null>(null);
+    const cancelWheelAssist = useCallback(() => {
+      if (pendingWheel.current) window.clearTimeout(pendingWheel.current.timer);
+      pendingWheel.current = null;
+    }, []);
+    useLayoutEffect(() => cancelWheelAssist, [sessionId, workspace, sending, cancelWheelAssist]);
+
     /** onScroll: update pinning state. Ignores programmatic scrolls.
      *  During streaming, detects explicit upward scroll (scrollbar drag, keyboard,
      *  wheel) via scrollTop delta ONLY when the viewport actually moved away from
@@ -318,6 +327,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     const handleScroll = useCallback(() => {
       const el = scrollRef.current;
       if (!el) return;
+      cancelWheelAssist();
       const curTop = el.scrollTop;
       const prevTop = lastScrollTopRef.current;
       lastScrollTopRef.current = curTop;
@@ -355,7 +365,25 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       isPinnedRef.current = pinned;
       setShowJumpBtn(!pinned);
       if (pinned) setNewMsgHint(0);
-    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, fetchOlder]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, fetchOlder, cancelWheelAssist]);
+
+    const assistDownWheel = useCallback((el: HTMLElement, pixels: number) => {
+      const top = el.scrollTop;
+      const prior = pendingWheel.current;
+      if (prior && prior.top === top) {
+        prior.pixels += pixels;
+        return;
+      }
+      cancelWheelAssist();
+      const pending = { timer: 0, top, pixels };
+      pendingWheel.current = pending;
+      pending.timer = window.setTimeout(() => {
+        pendingWheel.current = null;
+        if (el !== scrollRef.current || el.scrollTop !== top || !sendingRef.current) return;
+        const maxTop = el.scrollHeight - el.clientHeight;
+        if (maxTop > top) el.scrollTop = Math.min(maxTop, top + pending.pixels);
+      }, 120);
+    }, [cancelWheelAssist]);
 
     /** Wheel handler: detect explicit upward scroll intent.
      *  Ignores horizontal swipes, nested scrollable descendants (thinking/code/bash
@@ -366,7 +394,8 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     const onWheelIntent = useCallback((e: React.WheelEvent) => {
       const el = scrollRef.current;
       if (!el) return;
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (e.deltaY < 0) cancelWheelAssist();
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       if (isHandledByInnerScroller(e.target, el, e.deltaY)) return;
 
       if (e.deltaY < -WHEEL_UNPIN_MIN_DELTA) {
@@ -376,13 +405,18 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
           setShowJumpBtn(true);
         }
       } else if (e.deltaY > 0) {
-        if (getDistanceFromBottom() <= BOTTOM_THRESHOLD) {
+        const remaining = getDistanceFromBottom();
+        if (sendingRef.current && remaining > 1) {
+          const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
+          assistDownWheel(el, e.deltaY * unit);
+        }
+        if (remaining <= BOTTOM_THRESHOLD) {
           isPinnedRef.current = true;
           setShowJumpBtn(false);
           setNewMsgHint(0);
         }
       }
-    }, [getDistanceFromBottom, clearProgrammaticScrollGuard]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, assistDownWheel, cancelWheelAssist]);
 
     /** Touch handlers: detect swipe direction by tracking Y delta.
      *  NOTE: Do not check programmaticScrollRef — touch is a user intent gesture. */

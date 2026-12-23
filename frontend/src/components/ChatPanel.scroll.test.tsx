@@ -171,6 +171,38 @@ describe("ChatPanel smart auto-scroll", () => {
     return container.querySelector("button") !== null;
   }
 
+  it("recovers a stalled downward wheel on the first stream without doubling native scrolling", () => {
+    renderPanel([], false, "fresh");
+    const el = getScrollEl();
+    const metrics = attachScrollMetrics(el, { scrollHeight: 400, clientHeight: 400, scrollTop: 0 });
+    const msgs: Msg[] = [
+      { id: "u", role: "user", content: "hi" },
+      { id: "a", role: "assistant", content: "stream", isStreaming: true },
+    ];
+    metrics.scrollHeight = 1600;
+    renderPanel(msgs, true, "fresh");
+    act(() => { vi.advanceTimersByTime(150); });
+    const wheel = (deltaY: number, target: HTMLElement = el) => act(() => {
+      target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY }));
+    });
+    wheel(-600);
+    metrics.scrollTop = 600;
+    act(() => { el.dispatchEvent(new Event("scroll")); });
+    wheel(80);
+    metrics.scrollTop += 80;
+    act(() => { vi.advanceTimersByTime(160); });
+    expect(metrics.scrollTop).toBe(680);
+    const inner = container.querySelector<HTMLElement>('[data-testid="inner-scroller-a"]')!;
+    attachScrollMetrics(inner, { scrollHeight: 500, clientHeight: 100, scrollTop: 0 });
+    wheel(80, inner);
+    act(() => { vi.advanceTimersByTime(160); });
+    expect(metrics.scrollTop).toBe(680);
+    wheel(80);
+    wheel(20);
+    act(() => { vi.advanceTimersByTime(160); });
+    expect(metrics.scrollTop).toBe(780);
+  });
+
   it("stays pinned when content shrinks and browser clamps scrollTop during streaming", () => {
     const msgs: Msg[] = [
       { id: "u-1", role: "user", content: "run build" },

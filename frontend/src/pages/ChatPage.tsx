@@ -1185,13 +1185,16 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
       text = text + (text ? "\n\n" : "") + `📎 附件：\n${fileList}\n\n请先读取附件内容，然后根据我的请求处理。`;
     }
 
+    // Snapshot before React runs the updater: delegation may rewrite text below.
+    const referenceSuffix = references.length ? `\n\n${formatReferences(references)}` : "";
+    const bubbleContent = text + referenceSuffix;
     const localId = `u-${Date.now()}`;
     setMessages((prev) => [
       ...prev,
       {
         id: localId,
         role: "user",
-        content: text + (references.length ? `\n\n${formatReferences(references)}` : ""),
+        content: bubbleContent,
         images: images.length > 0 ? images : undefined,
       },
     ]);
@@ -1211,10 +1214,9 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
           text = `[delegate_parallel] tasks=${JSON.stringify(tasksJson)}\n\nOriginal request: ${text}`;
         }
       }
-      if (references.length) text += `\n\n${formatReferences(references)}`;
       const result = await sessionsApi.sendPrompt(
         activeSession.session_id,
-        text || "Please analyze this image",
+        (text + referenceSuffix) || "Please analyze this image",
         promptModel,
         images.length > 0 ? images : undefined,
         selectedAgent,
