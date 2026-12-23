@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from crabagent.core.config import settings
 
@@ -194,7 +195,36 @@ VISION_SUPPORTED_FRAGMENTS = [
 ]
 
 
-def is_vision_model(model: str) -> bool:
+def _lookup_vision_override(model: str) -> bool | None:
+    overrides = getattr(settings, "model_vision_support", None)
+    if not isinstance(overrides, dict) or not overrides:
+        return None
+    raw = model.strip()
+    clean = raw.rsplit("/", 1)[-1] if "/" in raw else raw
+    for candidate in (raw, clean):
+        if candidate in overrides:
+            return bool(overrides[candidate])
+    raw_low, clean_low = raw.lower(), clean.lower()
+    fallback_val: bool | None = None
+    for key, val in overrides.items():
+        k = str(key).strip().lower()
+        if k == raw_low or k == clean_low:
+            return bool(val)
+        k_clean = k.rsplit("/", 1)[-1] if "/" in k else k
+        if fallback_val is None and k_clean == clean_low:
+            fallback_val = bool(val)
+    return fallback_val
+
+
+def is_vision_model(model: str, *, supports_vision: bool | None = None) -> bool:
+    override = _lookup_vision_override(model)
+    if override is not None:
+        return override
+    if isinstance(supports_vision, bool):
+        return supports_vision
+    global_override = getattr(settings, "supports_vision", None)
+    if isinstance(global_override, bool):
+        return global_override
     clean = model.rsplit("/", 1)[-1] if "/" in model else model
     low = clean.lower()
     if low in VISION_SUPPORTED_EXACT:
@@ -210,6 +240,30 @@ def is_vision_model(model: str) -> bool:
         if low.startswith(prefix):
             return False
     return True
+
+
+def is_vision_context(context: Any) -> bool:
+    """Resolve vision capability consistently across loop, browser, and read tools."""
+    if context is None:
+        return False
+    meta = getattr(context, "metadata", None)
+    model = ""
+    provider_vision: bool | None = None
+    if isinstance(meta, dict):
+        model = meta.get("_resolved_model") or meta.get("resolved_model") or ""
+        pv = meta.get("_provider_supports_vision")
+        if isinstance(pv, bool):
+            provider_vision = pv
+    if not model:
+        model = getattr(context, "model", None) or ""
+    if not model:
+        if provider_vision is not None:
+            return provider_vision
+        global_override = getattr(settings, "supports_vision", None)
+        return global_override if isinstance(global_override, bool) else False
+    if provider_vision is not None:
+        return bool(is_vision_model(model, supports_vision=provider_vision))
+    return bool(is_vision_model(model))
 
 
 def get_model_token_limit(model: str) -> int:

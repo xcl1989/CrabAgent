@@ -4,7 +4,7 @@ import codecs
 from typing import Any
 
 from crabagent.core.agent.multimodal import image_file_to_block, is_image_path
-from crabagent.core.agent.token_limits import is_vision_model
+from crabagent.core.agent.token_limits import is_vision_context
 from crabagent.core.agent.tools.path_utils import resolve_tool_path
 from crabagent.core.agent.tools.registry import registry
 from crabagent.core.agent.tools.text_encoding import decode_file
@@ -99,10 +99,7 @@ def read_file(
 
     # ── File reading ────────────────────────────────────────────────────
     if is_image_path(path):
-        model = getattr(context, "model", "") or ""
-        if context is not None:
-            model = context.metadata.get("_resolved_model", model)
-        if model and is_vision_model(model):
+        if is_vision_context(context):
             block = image_file_to_block(path)
             if block:
                 return [

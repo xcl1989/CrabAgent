@@ -1,7 +1,12 @@
 from types import SimpleNamespace
 
 from crabagent.core.agent import token_limits
-from crabagent.core.agent.token_limits import DEFAULT_MODEL_TOKEN_LIMITS, get_model_token_limit, is_vision_model
+from crabagent.core.agent.token_limits import (
+    DEFAULT_MODEL_TOKEN_LIMITS,
+    get_model_token_limit,
+    is_vision_context,
+    is_vision_model,
+)
 
 
 class TestTokenLimits:
@@ -104,3 +109,70 @@ class TestTokenLimits:
         assert get_model_token_limit("deepseek-v4.1-flash") == 1_000_000
         assert get_model_token_limit("deepseek-v4.1-flash-fast") == 1_000_000
         assert get_model_token_limit("openrouter/deepseek/deepseek-v4.1-flash") == 1_000_000
+
+    def test_vision_model_config_overrides_and_precedence(self, monkeypatch):
+        # Per-model override beats hardcoded deny lists and defaults, with or without prefixes.
+        monkeypatch.setattr(
+            token_limits,
+            "settings",
+            SimpleNamespace(
+                model_vision_support={
+                    "deepseek-local-pool": True,
+                    "openai/my-text-lane": False,
+                },
+                supports_vision=None,
+            ),
+        )
+        assert is_vision_model("deepseek-local-pool") is True
+        assert is_vision_model("openai/deepseek-local-pool") is True
+        assert is_vision_model("openai/my-text-lane") is False
+        assert is_vision_model("my-text-lane") is False
+        assert is_vision_model("deepseek-chat") is False
+
+        # Provider-level supports_vision applies when per-model override is absent,
+        # while per-model override still takes precedence over provider-level flag.
+        assert is_vision_model("deepseek-chat", supports_vision=True) is True
+        assert is_vision_model("gpt-4o", supports_vision=False) is False
+        assert is_vision_model("deepseek-local-pool", supports_vision=False) is True
+        assert is_vision_model("my-text-lane", supports_vision=True) is False
+
+        # Global settings.supports_vision acts as fallback after per-model & provider overrides.
+        monkeypatch.setattr(
+            token_limits,
+            "settings",
+            SimpleNamespace(
+                model_vision_support={"my-text-lane": False},
+                supports_vision=True,
+            ),
+        )
+        assert is_vision_model("deepseek-custom-alias") is True
+        assert is_vision_model("deepseek-custom-alias", supports_vision=False) is False
+        assert is_vision_model("my-text-lane") is False
+
+    def test_is_vision_context_prefers_resolved_model_and_provider_flag(self, monkeypatch):
+        from crabagent.core.agent.tools.browser import _is_vision_model_context
+
+        monkeypatch.setattr(
+            token_limits,
+            "settings",
+            SimpleNamespace(model_vision_support={}, supports_vision=None),
+        )
+        # Browser context should follow _resolved_model even if context.model is text-only.
+        ctx = SimpleNamespace(
+            model="deepseek-chat",
+            metadata={"_resolved_model": "henry-local-vision"},
+        )
+        assert is_vision_context(ctx) is True
+        assert _is_vision_model_context(ctx) is True
+
+        # Provider-level supports_vision flag propagated in metadata overrides blacklisted aliases.
+        ctx_provider = SimpleNamespace(
+            model="deepseek-local-pool",
+            metadata={"_resolved_model": "deepseek-local-pool", "_provider_supports_vision": True},
+        )
+        assert is_vision_context(ctx_provider) is True
+        assert _is_vision_model_context(ctx_provider) is True
+
+        # Empty context without overrides stays False.
+        assert is_vision_context(None) is False
+        assert _is_vision_model_context(SimpleNamespace(model="", metadata={})) is False

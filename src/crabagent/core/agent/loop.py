@@ -503,6 +503,12 @@ async def _run_agent(
     context.metadata["resolved_model"] = model.split("/", 1)[-1] if "/" in model else model
     context.metadata["resolved_provider"] = provider.name
     context.metadata["resolved_provider_type"] = provider.provider_type
+    _provider_extra = getattr(provider, "extra", None)
+    _provider_vision = _provider_extra.get("supports_vision") if isinstance(_provider_extra, dict) else None
+    if isinstance(_provider_vision, bool):
+        context.metadata["_provider_supports_vision"] = _provider_vision
+    else:
+        context.metadata.pop("_provider_supports_vision", None)
     if login_error := _subscription_login_error(provider):
         await context.event_bus.emit(
             AgentEvent(
@@ -566,10 +572,10 @@ async def _run_agent(
         locale = context.metadata.get("locale", context.locale)
         excluded_tools: set[str] = set()
         if not _force_text_only:
-            from crabagent.core.agent.token_limits import is_vision_model
+            from crabagent.core.agent.token_limits import is_vision_context
             from crabagent.core.mcp.tools import direct_vision_redundant_tool_names
 
-            if is_vision_model(context.metadata.get("_resolved_model", context.model or "")):
+            if is_vision_context(context):
                 excluded_tools = direct_vision_redundant_tool_names(context.tool_registry)
         tools = context.tool_registry.tool_defs(locale=locale, exclude_names=excluded_tools) or None
         if voice:
@@ -1361,10 +1367,9 @@ _MAX_RECENT_TOOL_IMAGES = 3
 
 
 def _build_messages(context: AgentContext, text_only: bool = False, *, memory_blocks=None) -> list[dict]:
-    from crabagent.core.agent.token_limits import is_vision_model
+    from crabagent.core.agent.token_limits import is_vision_context
 
-    resolved_model = context.metadata.get("_resolved_model", context.model or "")
-    vision = is_vision_model(resolved_model) and not text_only
+    vision = is_vision_context(context) and not text_only
     if text_only:
         logger.info("Rebuilding messages in text-only mode (image blocks stripped)")
 

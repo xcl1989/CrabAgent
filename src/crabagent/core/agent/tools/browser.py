@@ -33,17 +33,10 @@ except ImportError:
 
 
 def _is_vision_model_context(context: Any) -> bool:
-    if context is None:
-        return False
-    model = getattr(context, "model", None) or ""
-    if not model:
-        model = context.metadata.get("_resolved_model", "") if hasattr(context, "metadata") else ""
-    if not model:
-        return False
     try:
-        from crabagent.core.agent.token_limits import is_vision_model
+        from crabagent.core.agent.token_limits import is_vision_context
 
-        return bool(is_vision_model(model))
+        return is_vision_context(context)
     except Exception:
         return False
 

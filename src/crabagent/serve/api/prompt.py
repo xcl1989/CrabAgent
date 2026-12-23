@@ -588,9 +588,25 @@ It uses the most recently attached image automatically; do not use image_generat
         context.metadata["attached_image_paths"] = [path for path in attached_images if path]
 
         from crabagent.core.agent.token_limits import is_vision_model
+        from crabagent.core.provider_store import get_default_provider, get_provider
 
-        resolved = req.model or conv.model or ""
-        if not is_vision_model(resolved):
+        resolved = context.model or req.model or conv.model or ""
+        provider_vision: bool | None = None
+        try:
+            provider_info = (
+                await get_provider(context.provider_name) if context.provider_name else await get_default_provider()
+            )
+            _p_extra = getattr(provider_info, "extra", None) if provider_info else None
+            if isinstance(_p_extra, dict) and isinstance(_p_extra.get("supports_vision"), bool):
+                provider_vision = _p_extra["supports_vision"]
+        except Exception:
+            provider_vision = None
+        vision_ok = (
+            is_vision_model(resolved, supports_vision=provider_vision)
+            if provider_vision is not None
+            else is_vision_model(resolved)
+        )
+        if not vision_ok:
             context.system_prompt += (
                 "\n\nThe user has attached images. This model cannot view images directly. "
                 "The images are saved as local files. "

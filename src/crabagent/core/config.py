@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     bash_block_background: bool = False
 
     model_token_limits: dict[str, int] = {}
+    model_vision_support: dict[str, bool] = {}
+    supports_vision: bool | None = None
     context_compression_threshold: float = 0.8
     context_keep_recent: int = 6
 
