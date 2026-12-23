@@ -157,6 +157,15 @@ async def prune_molts(workspace: Path | None = None) -> int:
     if md_base.exists():
         orphan_count = 0
         for d in md_base.iterdir():
+            # A parallel turn may still be staging files or committing its DB row.
+            import time
+
+            if d.name.startswith(("_staging_", "molt_")):
+                try:
+                    if time.time() - d.stat().st_mtime < 86400:
+                        continue
+                except FileNotFoundError:
+                    continue
             if d.is_dir() and d.name not in db_ids:
                 shutil.rmtree(str(d), ignore_errors=True)
                 orphan_count += 1

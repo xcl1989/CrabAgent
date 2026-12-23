@@ -1,7 +1,12 @@
+import { splitReferences } from "../pages/workspaceReferences";
+import { FileTypeIcon } from "./FileTypeIcon";
+import { TurnStats } from "./TurnStats";
+import { ToolVisualButton } from "./ToolVisualButton";
 import { memoryGroup } from "../lib/memoryKind";
 import { parseApproval, shouldCollapse } from "../lib/toolApproval";
 import { terminalOutput } from "../lib/terminalOutput";
-import { getToolSummary, toolDisplayName } from "../lib/toolSummary";
+import { isResultError } from "../lib/turnActivity";
+import { getToolCaption, toolDisplayName } from "../lib/toolSummary";
 import { countTextUnits, formatCompactCount } from "../lib/textMetrics";
 /**
  * MessageItem — Extracted, memoized message rendering for ChatPanel.
@@ -18,6 +23,7 @@ import { countTextUnits, formatCompactCount } from "../lib/textMetrics";
 import { memo, useState, useEffect, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  Camera, Keyboard, Monitor, MousePointer2,
   Terminal,
   FileText,
   Pencil,
@@ -37,11 +43,14 @@ import {
   GitBranch,
   ClipboardCheck,
   BadgeCheck,
-  PackageOpen,
+  ArrowUpRight,
   ChevronRight,
   Copy,
   RotateCcw,
+  FolderOpen,
+  Calendar,
 } from "lucide-react";
+import { TaskResultSummary } from "./TaskResultSummary";
 import { RichMarkdown } from "./rich-content/RichMarkdown";
 import type { WebCitations } from "./rich-content/webCitations";
 import ToolResultRender from "./ToolResultRender";
@@ -64,6 +73,7 @@ export function toMemoryReference(ref: MemoryReference | string): MemoryReferenc
 }
 
 export interface ChatMessage {
+  replyAnchor?: string;
   id: string;
   role: string;
   content: string;
@@ -79,6 +89,11 @@ export interface ChatMessage {
     totalCached?: number;
     totalCompletion?: number;
     totalConsumed?: number;
+    lastPrompt?: number;
+    lastCached?: number;
+    lastCompletion?: number;
+    toolCount?: number;
+    changes?: import("../components/TurnStats").TurnChanges;
   };
   confirm_id?: string;
   tool_name?: string;
@@ -98,6 +113,7 @@ export interface ChatMessage {
   sub_agent_id?: string;
   sub_agent_name?: string;
   sub_agent_display?: string;
+  sub_agent_error?: string;
   sub_agent_elapsed?: number;
   sub_agent_tokens?: number;
   sub_agent_iterations?: number;
@@ -138,6 +154,7 @@ export interface ChatMessage {
     delay_seconds?: number;
   };
   bashStream?: string;
+  toolVisual?: { messageId?: number; urls?: string[] };
   db_message_id?: number;
 }
 
@@ -145,6 +162,13 @@ export interface ChatMessage {
 
 
 const TOOL_ICONS: Record<string, ReactNode> = {
+  macos_capture: <Camera size={13} />,
+  macos_observe: <Monitor size={13} />,
+  macos_windows: <Monitor size={13} />,
+  macos_key: <Keyboard size={13} />,
+  macos_act: <MousePointer2 size={13} />,
+  macos_click: <MousePointer2 size={13} />,
+  task_update: <ClipboardCheck size={13} />,
   bash: <Terminal size={13} />,
   read: <FileText size={13} />,
   write: <Pencil size={13} />,
@@ -175,62 +199,69 @@ interface MessageCallbacks {
 const ToolCallPairItem = memo(function ToolCallPairItem({
   callMsg,
   resultMsg,
+  sessionId,
   onPreviewImage,
   onToggle,
 }: {
   callMsg: ChatMessage;
   resultMsg: ChatMessage;
+  sessionId?: string | null;
   onPreviewImage?: (url: string) => void;
   onToggle?: () => void;
 }) {
-  const { name, summary } = getToolSummary(callMsg.content);
+  const { name, summary, described } = getToolCaption(callMsg.content);
   const isMcp = callMsg.source === "mcp";
   const displayName = isMcp
     ? name.replace(/^mcp__/, "").replace(/__/g, ": ")
     : toolDisplayName(name);
   const accentVar = isMcp ? "var(--accent-2)" : "var(--accent)";
   const resultText = resultMsg.content || "";
-  const hasError =
-    /^error[:\s]/i.test(resultText.trim()) ||
-    /\bexit code[:\s]+[1-9]\d*/i.test(resultText);
+  const hasError = isResultError(resultText);
 
   return (
     <details
-      className="mb-3 group ml-3 rounded-lg overflow-hidden"
+      className="mb-1.5 group rounded-lg"
       onToggle={(e) => { if (e.currentTarget.open) onToggle?.(); }}
     >
       <summary
         className={cn(
-          "flex items-center gap-2 cursor-pointer py-1.5 px-3 text-xs select-none",
-          "bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg",
-          "hover:border-[var(--border-strong)] transition-colors",
+          "flex items-center gap-2 cursor-pointer py-1.5 px-2 -mx-2 text-xs select-none",
+          "rounded-lg text-[var(--text-secondary)]",
+          "hover:bg-[var(--bg-secondary)]/90 transition-colors",
           "list-none",
         )}
       >
         <span
-          className="flex items-center justify-center w-5 h-5 rounded shrink-0"
-          style={{ color: accentVar, background: isMcp ? "var(--accent-2-bg)" : "var(--accent-bg)" }}
+          className="flex items-center justify-center w-4 h-4 rounded shrink-0 opacity-80"
+          style={{ color: accentVar }}
         >
           {getToolIcon(name, isMcp)}
         </span>
-        <span className="font-medium truncate" style={{ color: accentVar }}>
-          {displayName}
+        <span className="font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)] truncate">
+          <span title={described ? `${summary} · ${name}` : name}>{described ? summary : displayName}</span>
         </span>
         {callMsg.server_name && (
           <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-2-bg)] text-[var(--accent-2)] shrink-0">
             MCP · {callMsg.server_name}
           </span>
         )}
-        {summary && (
-          <span className="text-[var(--text-tertiary)] text-[11px] truncate flex-1 min-w-0" title={summary}>
+        {described ? (
+          <span className="hidden sm:block max-w-[28%] truncate font-mono text-[11px] text-[var(--text-tertiary)]" title={name}>
+            {displayName}
+          </span>
+        ) : summary && (
+          <span className="text-[var(--text-tertiary)] text-[11px] font-mono truncate flex-1 min-w-0" title={summary}>
             {summary}
           </span>
         )}
         <span className="ml-auto flex items-center gap-1.5 shrink-0">
+          {resultMsg.toolVisual && (
+            <ToolVisualButton visual={resultMsg.toolVisual} sessionId={sessionId} />
+          )}
           {hasError ? (
             <XCircle size={12} className="text-[var(--danger)]" />
           ) : (
-            <CheckCircle2 size={12} className="text-[var(--success)] opacity-80" />
+            <CheckCircle2 size={12} className="text-[var(--success)] opacity-75" />
           )}
           <ChevronRight
             size={12}
@@ -239,14 +270,16 @@ const ToolCallPairItem = memo(function ToolCallPairItem({
         </span>
       </summary>
 
-      <ToolResultRender
-        name={name}
-        argsJson={callMsg.content}
-        result={resultMsg.content}
-        images={resultMsg.images}
-        onPreviewImage={onPreviewImage}
-        accentVar={accentVar}
-      />
+      <div className="mt-1 ml-2 pl-3 border-l border-[var(--border)]">
+        <ToolResultRender
+          name={name}
+          argsJson={callMsg.content}
+          result={resultMsg.content}
+          images={resultMsg.images}
+          onPreviewImage={onPreviewImage}
+          accentVar={accentVar}
+        />
+      </div>
     </details>
   );
 });
@@ -259,19 +292,20 @@ const ToolCallItem = memo(function ToolCallItem({
   msg: ChatMessage;
   onToggle?: () => void;
 }) {
-  const { name, summary } = getToolSummary(msg.content);
+  const { name, summary, described } = getToolCaption(msg.content);
   const isMcp = msg.source === "mcp";
   const displayName = isMcp
     ? name.replace(/^mcp__/, "").replace(/__/g, ": ")
     : toolDisplayName(name);
   const accentVar = isMcp ? "var(--accent-2)" : "var(--accent)";
   const bashStream = msg.bashStream;
+  const { t } = useTranslation();
   const isBashStreaming = name === "bash" && Boolean(bashStream);
   const [userCollapsed, setUserCollapsed] = useState(false);
 
   return (
     <details
-      className="mb-3 group ml-3 rounded-lg overflow-hidden"
+      className="mb-1.5 group rounded-lg"
       open={isBashStreaming && !userCollapsed ? true : undefined}
       onToggle={(e) => {
         if (isBashStreaming && !e.currentTarget.open) setUserCollapsed(true);
@@ -281,28 +315,32 @@ const ToolCallItem = memo(function ToolCallItem({
         }
       }}
     >
-      <summary className="flex items-center gap-2 cursor-pointer py-1.5 px-3 text-xs select-none list-none bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg hover:border-[var(--border-strong)] transition-colors">
+      <summary className="flex items-center gap-2 cursor-pointer py-1.5 px-2 -mx-2 text-xs select-none list-none rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)]/90 transition-colors">
         <span
-          className="flex items-center justify-center w-5 h-5 rounded shrink-0"
-          style={{ color: accentVar, background: isMcp ? "var(--accent-2-bg)" : "var(--accent-bg)" }}
+          className="flex items-center justify-center w-4 h-4 rounded shrink-0 opacity-85"
+          style={{ color: accentVar }}
         >
           {getToolIcon(name, isMcp)}
         </span>
-        <span className="font-medium truncate" style={{ color: accentVar }}>
-          {displayName}
+        <span className={cn("font-medium truncate", msg.isStreaming && "agent-shimmer-text")}>
+          <span title={described ? `${summary} · ${name}` : name}>{described ? summary : displayName}</span>
         </span>
         {msg.server_name && (
           <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-2-bg)] text-[var(--accent-2)] shrink-0">
             MCP · {msg.server_name}
           </span>
         )}
-        {summary && (
-          <span className="text-[var(--text-tertiary)] text-[11px] truncate flex-1 min-w-0" title={summary}>
+        {described ? (
+          <span className="hidden sm:block max-w-[28%] truncate font-mono text-[11px] text-[var(--text-tertiary)]" title={name}>
+            {displayName}
+          </span>
+        ) : summary && (
+          <span className="text-[var(--text-tertiary)] text-[11px] font-mono truncate flex-1 min-w-0" title={summary}>
             {summary}
           </span>
         )}
         <span className="ml-auto flex items-center gap-1.5 shrink-0">
-          <Loader2 size={12} className="animate-spin text-[var(--brand)]" />
+          {msg.isStreaming ? <Loader2 size={12} className="animate-spin text-[var(--brand)]" /> : t("chatPanel.noResult")}
           <ChevronRight
             size={12}
             className="text-[var(--text-tertiary)] transition-transform group-open:rotate-90"
@@ -310,10 +348,12 @@ const ToolCallItem = memo(function ToolCallItem({
         </span>
       </summary>
       {isBashStreaming && bashStream && (
-        <div className="mt-1 p-2 rounded-b-lg bg-[var(--code-bg)] border border-t-0 border-[var(--code-border)]">
-          <pre className="whitespace-pre-wrap font-mono text-[11px] text-[var(--text-primary)] leading-relaxed m-0 max-h-64 overflow-y-auto">
-            {terminalOutput(bashStream)}
-          </pre>
+        <div className="mt-1 ml-2 pl-3 border-l border-[var(--border)]">
+          <div className="p-2.5 rounded-lg bg-[var(--code-bg)] border border-[var(--code-border)]">
+            <pre className="whitespace-pre-wrap font-mono text-[11px] text-[var(--text-primary)] leading-relaxed m-0 max-h-64 overflow-y-auto">
+              {terminalOutput(bashStream)}
+            </pre>
+          </div>
         </div>
       )}
     </details>
@@ -342,21 +382,21 @@ const ThinkingItem = memo(function ThinkingItem({
     : "";
   return (
     <details
-      className="mb-3 group ml-3 rounded-lg overflow-hidden"
+      className="mb-1.5 group rounded-lg"
       onToggle={(e) => { if (e.currentTarget.open) onToggle?.(); }}
     >
-      <summary className="cursor-pointer py-1.5 px-3 text-xs rounded-lg select-none list-none bg-[var(--bg-secondary)] border border-[var(--border)] hover:border-[var(--border-strong)] transition-colors text-[var(--text-secondary)] flex items-center gap-2">
+      <summary className="cursor-pointer py-1.5 px-2 -mx-2 text-xs rounded-lg select-none list-none hover:bg-[var(--bg-secondary)]/90 transition-colors text-[var(--text-secondary)] flex items-center gap-2">
         {msg.isStreaming ? (
-          <Loader2 size={12} className="animate-spin text-[var(--accent-2)] shrink-0" />
+          <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)] shrink-0" />
         ) : (
-          <span className="text-[var(--accent-2)]">💭</span>
+          <Sparkles size={12} className="text-[var(--text-tertiary)] shrink-0" />
         )}
-        <span className="font-medium">
+        <span className={cn("font-medium", msg.isStreaming && "agent-shimmer-text")}>
           {msg.isStreaming ? t("chatPanel.thinking") : t("chatPanel.thoughtProcess")}
         </span>
         {countLabel && (
-          <span className="text-[10px] text-[var(--text-tertiary)] tabular-nums">
-            {countLabel}
+          <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
+            · {countLabel}
           </span>
         )}
         <ChevronRight
@@ -364,8 +404,8 @@ const ThinkingItem = memo(function ThinkingItem({
           className="ml-auto text-[var(--text-tertiary)] transition-transform group-open:rotate-90 shrink-0"
         />
       </summary>
-      <div className="mt-1.5 p-3 rounded-lg text-xs leading-relaxed bg-[var(--bg-secondary)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent-2)] max-h-72 overflow-y-auto">
-        <pre className="whitespace-pre-wrap font-mono text-[12px] text-[var(--text-secondary)] m-0 bg-transparent! p-0! border-0!">
+      <div className="mt-1 ml-2 pl-3 py-1 border-l border-[var(--border)] max-h-72 overflow-y-auto">
+        <pre className="whitespace-pre-wrap font-sans text-[12.5px] leading-relaxed text-[var(--text-secondary)] m-0 bg-transparent! p-0! border-0!">
           {msg.content}
         </pre>
       </div>
@@ -702,22 +742,52 @@ const ErrorItem = memo(function ErrorItem({
   );
 });
 
+function openTasksPanel() {
+  window.dispatchEvent(
+    new CustomEvent("crab:command-palette-action", { detail: { type: "open_tasks" } }),
+  );
+}
+
 /** Trusted work system: compact "task accepted" card */
 const TaskCardItem = memo(function TaskCardItem({ msg }: { msg: ChatMessage }) {
   const card = msg.task_card;
   if (!card) return <NoticeItem msg={{ ...msg, role: "notice" }} />;
   return (
-    <div className="mb-3">
-      <div className="flex items-start gap-3 px-4 py-3 rounded-xl text-sm bg-[var(--accent-2-bg,rgba(59,130,246,0.08))] border border-[var(--accent-2-border,rgba(59,130,246,0.2))]">
-        <ClipboardCheck size={16} className="mt-0.5 shrink-0 text-[var(--accent-2,#3b82f6)]" />
-        <div className="min-w-0 flex-1">
-          <div className="font-semibold text-[var(--text-primary)]">已接手：{card.title}</div>
-          <div className="mt-0.5 text-xs text-[var(--text-secondary)] flex items-center gap-2 flex-wrap">
-            {card.project ? <span>📁 {card.project}</span> : null}
-            {card.deadline ? <span>📅 {card.deadline}</span> : null}
-            <span>状态与成果可在任务面板查看</span>
-          </div>
+    <div className="my-3">
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[var(--shadow-sm)] px-3.5 py-2.5">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--brand-bg)] text-[var(--brand)] shrink-0">
+            <ClipboardCheck size={11} />
+            已接手
+          </span>
+          <span className="text-[13px] font-medium text-[var(--text-primary)] truncate flex-1 min-w-0">
+            {card.title}
+          </span>
+          <button
+            type="button"
+            onClick={openTasksPanel}
+            className="inline-flex items-center gap-0.5 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors shrink-0"
+          >
+            任务面板
+            <ArrowUpRight size={11} />
+          </button>
         </div>
+        {(card.project || card.deadline) && (
+          <div className="mt-1.5 text-[11.5px] text-[var(--text-tertiary)] flex items-center gap-3 flex-wrap">
+            {card.project ? (
+              <span className="inline-flex items-center gap-1">
+                <FolderOpen size={11} />
+                {card.project}
+              </span>
+            ) : null}
+            {card.deadline ? (
+              <span className="inline-flex items-center gap-1 tabular-nums">
+                <Calendar size={11} />
+                {card.deadline}
+              </span>
+            ) : null}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -781,7 +851,9 @@ function MemoryReferencesItem({ msg }: { msg: ChatMessage }) {
 }
 
 /** Trusted work system: terminal result / failure card */
-const TaskResultItem = memo(function TaskResultItem({ msg }: { msg: ChatMessage }) {
+const TaskResultItem = memo(function TaskResultItem({ msg, onLocateReply }: { msg: ChatMessage; onLocateReply?: (id: string) => void }) {
+  const { i18n } = useTranslation();
+  const zh = i18n.language?.toLowerCase().startsWith("zh");
   const r = msg.task_result;
   // Seeing the result card in the conversation counts as having opened
   // the result — clears pet "new result" celebration (best-effort).
@@ -793,96 +865,95 @@ const TaskResultItem = memo(function TaskResultItem({ msg }: { msg: ChatMessage 
   const failed = r.status === "failed";
   const partial = r.status === "partial";
   const cancelled = r.status === "cancelled";
+  const completed = r.status === "done" || r.status === "completed";
+  const hasWarning = Boolean(r.warning_summary);
   const tone = failed || cancelled
-    ? {
-        shell: "border-[var(--danger-border)] bg-[var(--danger-bg)]",
-        icon: "bg-red-500/10 text-red-500 ring-red-500/15",
-        eyebrow: "text-red-600 dark:text-red-400",
-        label: cancelled ? "任务已取消" : "任务未完成",
-      }
-    : partial
-      ? {
-          shell: "border-amber-500/25 bg-amber-500/[0.06]",
-          icon: "bg-amber-500/10 text-amber-500 ring-amber-500/15",
-          eyebrow: "text-amber-700 dark:text-amber-400",
-          label: "阶段性成果",
-        }
-      : {
-          shell: "border-emerald-500/25 bg-emerald-500/[0.06]",
-          icon: "bg-emerald-500/10 text-emerald-600 ring-emerald-500/15",
-          eyebrow: "text-emerald-700 dark:text-emerald-400",
-          label: "成果已交付",
-        };
+    ? { dot: "bg-[var(--danger)]", pill: "bg-[var(--danger-bg)] text-[var(--danger)]", label: cancelled ? (zh ? "任务已取消" : "Cancelled") : (zh ? "任务未完成" : "Failed") }
+    : partial || hasWarning
+      ? { dot: "bg-[var(--warning)]", pill: "bg-[var(--warning-bg)] text-[var(--warning)]", label: partial ? (zh ? "阶段性成果" : "Partial result") : (zh ? "成果含提示" : "Result with notes") }
+      : completed
+        ? { dot: "bg-[var(--success)]", pill: "bg-[var(--success-bg)] text-[var(--success)]", label: zh ? "成果已交付" : "Delivered" }
+        : { dot: "bg-[var(--text-tertiary)]", pill: "bg-[var(--bg-secondary)] text-[var(--text-secondary)]", label: r.status || (zh ? "任务结果" : "Task result") };
   const verificationLabel = r.verification_status === "passed"
-    ? r.checks
-      ? `${r.checks.passed}/${r.checks.total} 项验证通过`
-      : "已通过验证"
-    : r.verification_status && r.verification_status !== "unverified"
-      ? `验证状态：${r.verification_status}`
-      : "尚未验证";
+    ? (zh ? "验证通过" : "Verified")
+    : r.verification_status === "failed" ? (zh ? "验证未通过" : "Verification failed")
+    : r.verification_status === "partial" ? (zh ? "部分验证完成" : "Partially verified")
+    : r.verification_status === "not_run" || r.verification_status === "unverified" || !r.verification_status
+      ? (zh ? "尚未验证" : "Not verified")
+      : r.verification_status;
 
   return (
-    <section className={cn("relative mb-5 mt-4 overflow-hidden rounded-2xl border shadow-[0_14px_38px_rgba(15,23,42,0.07)]", tone.shell)}>
-      <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-current to-transparent opacity-30" />
-      <div className="px-4 py-4 sm:px-5">
-        <div className="flex items-start gap-3.5">
-          <div className={cn("mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ring-1", tone.icon)}>
-            {failed || cancelled ? <XCircle size={20} /> : partial ? <AlertTriangle size={20} /> : <PackageOpen size={20} />}
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className={cn("text-[10px] font-bold uppercase tracking-[0.18em]", tone.eyebrow)}>
-              {tone.label}
-            </div>
-            <h3 className="mt-1 text-[15px] font-semibold leading-6 text-[var(--text-primary)] sm:text-base">
-              {r.title || (failed ? "任务执行失败" : "任务执行完成")}
-            </h3>
-            {r.result_summary ? (
-              <p className="mt-2 max-w-3xl whitespace-pre-wrap break-words text-xs leading-5 text-[var(--text-secondary)] line-clamp-6">
-                {r.result_summary}
-              </p>
-            ) : null}
-
-            {r.files && r.files.length > 0 ? (
-              <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                {r.files.map((f, i) => (
-                  <button
-                    key={`${f}-${i}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void openTaskArtifact(r.task_id, f).catch(() => {});
-                    }}
-                    title={`在系统中打开：${f}`}
-                    className="group flex min-w-0 items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-primary)]/75 px-3 py-2.5 text-left transition-colors hover:border-[var(--brand)]"
-                  >
-                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-bg)] text-[var(--brand)]">
-                      <FileText size={14} />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-xs font-medium text-[var(--text-primary)]">{f}</span>
-                      <span className="mt-0.5 block text-[10px] text-[var(--text-tertiary)] group-hover:text-[var(--brand)]">点击打开成果</span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            ) : null}
-
-            {r.warning_summary ? (
-              <div className="mt-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-700 dark:text-amber-400">
-                {r.warning_summary}
-              </div>
-            ) : null}
-
-            <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-[var(--border)] pt-3 text-[10px] text-[var(--text-tertiary)]">
-              <span className="inline-flex items-center gap-1.5">
-                <BadgeCheck size={12} className={r.verification_status === "passed" ? "text-emerald-500" : ""} />
-                {verificationLabel}
-              </span>
-              <span>任务 #{r.task_id}</span>
-              <span>完整记录可在任务面板查看</span>
-            </div>
-          </div>
-        </div>
+    <section className="my-3.5 min-w-0 max-w-full rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[var(--shadow-sm)] px-4 py-3.5">
+      {/* Compact status & meta row */}
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className={cn("inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium", tone.pill)}>
+          <span className={cn("h-1.5 w-1.5 rounded-full shrink-0", tone.dot)} />
+          {tone.label}
+        </span>
+        <span className="text-[11px] font-mono tabular-nums text-[var(--text-tertiary)]">
+          #{r.task_id}
+        </span>
+        <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-tertiary)]">
+          <BadgeCheck
+            size={12}
+            className={r.verification_status === "passed" ? "text-[var(--success)]" : "opacity-70"}
+          />
+          {verificationLabel}
+        </span>
+        {r.checks && <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">{zh ? `检查 ${r.checks.passed}/${r.checks.total}` : `Checks ${r.checks.passed}/${r.checks.total}`}</span>}
+        <button
+          type="button"
+          onClick={openTasksPanel}
+          className="ml-auto inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
+        >
+          {zh ? "任务面板" : "Tasks"}
+          <ArrowUpRight size={11} />
+        </button>
       </div>
+
+      {/* Title & summary */}
+      <h3 className="mt-2 [overflow-wrap:anywhere] text-[14px] font-semibold leading-5 text-[var(--text-primary)]">
+        {r.title || (zh ? "任务结果" : "Task result")}
+      </h3>
+      {msg.replyAnchor && onLocateReply ? (
+        <button type="button" className="mt-1.5 inline-flex items-center gap-1 rounded py-1 text-xs font-medium text-[var(--brand)] hover:underline focus-visible:outline-offset-2"
+          onClick={() => onLocateReply(msg.replyAnchor!)}>
+          <ArrowUpRight size={13} aria-hidden />{zh ? "定位原文" : "Go to reply"}
+        </button>
+      ) : r.result_summary && r.result_summary.trim() !== r.title?.trim() && (
+        <TaskResultSummary text={r.result_summary} title={r.title} />
+      )}
+
+      {/* Deliverable files */}
+      {r.files && r.files.length > 0 ? (
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 text-[11px] font-medium text-[var(--text-tertiary)]">{zh ? "交付文件" : "Files"} · {r.files.length}</span>
+          {r.files.map((f, i) => (
+            <button
+              key={`${f}-${i}`}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void openTaskArtifact(r.task_id, f).catch(() => {});
+              }}
+              title={zh ? `在系统中打开：${f}` : `Open in system: ${f}`}
+              className="group inline-flex items-center gap-1.5 max-w-full rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)]/85 px-2.5 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-tertiary)]/70 transition-colors"
+            >
+              <FileText size={12} className="shrink-0 text-[var(--brand)]" />
+              <span className="truncate max-w-[260px] font-mono text-[11.5px]">{f}</span>
+              <ArrowUpRight size={11} className="shrink-0 opacity-50 group-hover:opacity-100 transition-opacity" />
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Calm subtle warning note */}
+      {r.warning_summary ? (
+        <div className="mt-2.5 flex items-start gap-2 rounded-r-lg border-l-2 border-[var(--warning)] bg-[var(--warning-bg)]/55 px-2.5 py-1.5 text-xs leading-5 text-[var(--text-secondary)]">
+          <AlertTriangle size={13} className="mt-0.5 shrink-0 text-[var(--warning)]" />
+          <span className="min-w-0 flex-1 break-words">{r.warning_summary}</span>
+        </div>
+      ) : null}
     </section>
   );
 });
@@ -976,6 +1047,7 @@ const UserMessageItem = memo(function UserMessageItem({
   onEditMessage?: (content: string) => void;
   replaying?: boolean;
 }) {
+  const { text, references } = splitReferences(msg.content);
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
 
@@ -1015,9 +1087,13 @@ const UserMessageItem = memo(function UserMessageItem({
             ))}
           </div>
         )}
-        <p className="whitespace-pre-wrap leading-relaxed text-[14px]">
-          {msg.content}
-        </p>
+        {references.length > 0 && <div className="flex flex-wrap gap-1.5 mb-1">
+          {references.map(ref => <span key={ref.path} title={ref.path} className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg-secondary)] px-2 py-1 text-xs">
+            {ref.type === "directory" ? <FolderOpen size={14} /> : <FileTypeIcon name={ref.name} />}
+            <span className="truncate">{ref.name}</span>
+          </span>)}
+        </div>}
+        {text && <p className="whitespace-pre-wrap leading-relaxed text-[14px]">{text}</p>}
       </div>
       {!replaying && !msg.isStreaming && (
         <div className="mt-1 flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover/msg:opacity-100 focus-within:opacity-100 transition-opacity">
@@ -1098,8 +1174,8 @@ const AssistantMessageItem = memo(function AssistantMessageItem({
   };
 
   return (
-    <div className="mb-4 group/msg relative flex justify-start">
-      <div className="w-full max-w-full sm:max-w-[min(720px,85%)] flex-1 min-w-0">
+    <div data-reply-id={msg.id} className="mb-5 group/msg relative flex justify-start rounded-lg">
+      <div className="w-full min-w-0">
         <div className="markdown-body">
           <RichMarkdown
             isStreaming={msg.isStreaming}
@@ -1312,6 +1388,7 @@ function UserInputOptions({
 // ── Dispatcher ────────────────────────────────────────────────
 
 export interface MessageItemProps extends MessageCallbacks {
+  onLocateReply?: (id: string) => void;
   item: ChatMessage | [ChatMessage, ChatMessage] | ChatMessage[];
   citations?: WebCitations;
   sessionId?: string | null;
@@ -1340,6 +1417,7 @@ export interface MessageItemProps extends MessageCallbacks {
  */
 function MessageItemBase({
   item,
+  onLocateReply,
   citations,
   sessionId,
   workspace,
@@ -1366,6 +1444,7 @@ function MessageItemBase({
       <ToolCallPairItem
         callMsg={callMsg}
         resultMsg={resultMsg}
+        sessionId={sessionId}
         onPreviewImage={onPreviewImage}
         onToggle={onToggle}
       />
@@ -1385,43 +1464,8 @@ function MessageItemBase({
     case "workspace":
       return null;
 
-    case "stats": {
-      const s = msg.stats;
-      const tipParts: string[] = [];
-      if (s?.totalPrompt) {
-        const turnTotal = s.totalPrompt + (s.totalCompletion || 0);
-        const hitRate = s.totalCached ? Math.round((s.totalCached / s.totalPrompt) * 100) : 0;
-        tipParts.push(
-          `本轮累计 ${turnTotal.toLocaleString()} tokens（输入 ${s.totalPrompt.toLocaleString()}${
-            s.totalCached ? ` · 缓存 ${hitRate}%` : ""
-          } · 输出 ${(s.totalCompletion || 0).toLocaleString()}）`
-        );
-      }
-      return (
-        <div className="mb-4 ml-3">
-          <div
-            title={tipParts.join(" ") || undefined}
-            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-mono bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-secondary)]"
-          >
-            <CheckCircle2 size={12} className="text-[var(--success)]" />
-            {s && (() => {
-              const parts: string[] = [];
-              if (s.model) parts.push(s.model);
-              if (s.elapsed) parts.push(`${s.elapsed}s`);
-              if (s.tokens) parts.push(`${s.tokens.toLocaleString()} tokens`);
-              if (s.iterations) parts.push(`${s.iterations} iter`);
-              return parts.map((p, idx) => (
-                <span key={idx}>
-                  {idx > 0 && <span className="text-[var(--border-strong)] mx-1">·</span>}
-                  {p}
-                </span>
-              ));
-            })()}
-            {executionTreeToggle}
-          </div>
-        </div>
-      );
-    }
+    case "stats":
+      return <TurnStats stats={msg.stats}>{executionTreeToggle}</TurnStats>;
 
     case "compress":
       return <CompressItem msg={msg} />;
@@ -1443,17 +1487,18 @@ function MessageItemBase({
         : msg.content;
       return (
         <SubAgentCard
+          agentId={msg.sub_agent_id}
           agentName={msg.sub_agent_name}
           agentDisplay={msg.sub_agent_display || msg.sub_agent_name}
           task={msg.sub_agent_task}
           model={msg.sub_agent_model}
-          status={completed ? "completed" : "running"}
+          status={msg.sub_agent_error ? "error" : completed ? "completed" : "running"}
           iterations={msg.sub_agent_iterations}
           elapsed={msg.sub_agent_elapsed}
           tokens={msg.sub_agent_tokens}
-          content={liveContent || msg.content}
+          content={msg.sub_agent_error || (completed ? msg.content : liveContent || msg.content)}
           isActive={isActive}
-          expanded={isActive ? true : undefined}
+          expanded={isActive}
           onToggleExpand={isActive ? () => onSubAgentClick?.(null) : undefined}
           onClick={() => {
             if (isActive) onSubAgentClick?.(null);
@@ -1473,7 +1518,7 @@ function MessageItemBase({
       return <MemoryReferencesItem msg={msg} />;
 
     case "task_result":
-      return <TaskResultItem msg={msg} />;
+      return <TaskResultItem msg={msg} onLocateReply={onLocateReply} />;
 
     case "retry":
       return <RetryItem msg={msg} />;

@@ -132,6 +132,35 @@ describe("ChatPanel smart auto-scroll", () => {
     });
   }
 
+  it("shows a delayed idle indicator between chunks and clears it on output or stop", () => {
+    const msg = { id: "a", role: "assistant", content: "one", isStreaming: true };
+    const wait = () => container.querySelector("[data-model-wait]");
+    renderPanel([msg]);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(wait()).toBeNull();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(wait()).not.toBeNull();
+    renderPanel([{ ...msg, content: "one two" }]);
+    expect(wait()).toBeNull();
+    renderPanel([{ ...msg, isStreaming: false }]);
+    act(() => vi.advanceTimersByTime(400));
+    expect(wait()).not.toBeNull();
+    renderPanel([msg], false);
+    expect(wait()).toBeNull();
+  });
+
+  it("does not duplicate tool progress and resumes after a completed group", () => {
+    const msgs = [{ id: "t", role: "thinking", content: "plan" },
+      { id: "c", role: "tool_call", content: "{}", tool_call_id: "x" }];
+    renderPanel(msgs);
+    act(() => vi.advanceTimersByTime(2000));
+    expect(container.querySelector("[data-model-wait]")).toBeNull();
+    const done = { id: "r", role: "tool_result", content: "ok", tool_call_id: "x" };
+    renderPanel([...msgs, done]);
+    act(() => vi.advanceTimersByTime(400));
+    expect(container.querySelector("[data-model-wait]")).not.toBeNull();
+  });
+
   function getScrollEl(): HTMLDivElement {
     const el = container.querySelector(".chat-scroll") as HTMLDivElement | null;
     if (!el) throw new Error("Missing .chat-scroll container");

@@ -28,6 +28,11 @@ export interface ChatMessage {
     totalCached?: number;
     totalCompletion?: number;
     totalConsumed?: number;
+    lastPrompt?: number;
+    lastCached?: number;
+    lastCompletion?: number;
+    toolCount?: number;
+    changes?: import("../components/TurnStats").TurnChanges;
   };
   confirm_id?: string;
   tool_name?: string;
@@ -48,10 +53,12 @@ export interface ChatMessage {
   server_name?: string;
   images?: string[];
   lazy_images?: boolean; // true when images need to be fetched separately
+  toolVisual?: { messageId?: number; urls?: string[] };
   db_message_id?: number; // original DB message ID for lazy image fetching
   sub_agent_id?: string;
   sub_agent_name?: string;
   sub_agent_display?: string;
+  sub_agent_error?: string;
   sub_agent_elapsed?: number;
   sub_agent_tokens?: number;
   sub_agent_iterations?: number;

@@ -50,10 +50,18 @@ def write_file(file_path: str, content: str, context=None, expected_version: str
                 return f"Error: read {file_path} before overwriting, or provide expected_version."
             version = "missing"
         track = context is not None and context.metadata.get("_collaboration_bound")
-        original = path.read_bytes() if track and version != "missing" else b""
+        changes = context.metadata.get("_turn_changes") if context is not None else None
+        original = path.read_bytes() if (track or changes) and version != "missing" else b""
         new_version = replace_if_version(
             path, content.encode("utf-8"), version, lock_root=Path.home() / ".crabagent" / "collaboration-locks"
         )
+        if changes:
+            from crabagent.core.collaboration.write_coordinator import version_bytes
+
+            if version == "missing" or version_bytes(original) == version:
+                changes.record(path, None if version == "missing" else original, content.encode("utf-8"))
+            else:
+                changes.incomplete = True
         if context is not None:
             versions[str(path.resolve())] = new_version
             if track:

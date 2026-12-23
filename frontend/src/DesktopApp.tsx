@@ -4,6 +4,7 @@ import LoginPage from "./pages/LoginPage";
 import { VoiceAssistantProvider } from "./components/VoiceAssistant";
 import ChatPage from "./pages/ChatPage";
 import { NavBar } from "./components/NavBar";
+import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { cn } from "./lib/cn";
 import { WorkStatusProvider } from "./hooks/useWorkStatus";
 import { toast } from "./components/ui/Toast";
@@ -37,6 +38,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
   });
   const [browserTabActive, setBrowserTabActive] = useState(() => pageFromHash() === "browser");
   const [agentToOpen, setAgentToOpen] = useState<string>();
+  const [chatWorkspace, setChatWorkspace] = useState("");
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [collaborationEnabled, setCollaborationEnabled] = useState(false);
   const [activeBranch, setActiveBranch] = useState<string | undefined>();
@@ -52,6 +54,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
   } | null>(null);
   const [stoppingControl, setStoppingControl] = useState(false);
   const [enteringCurtain, setEnteringCurtain] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   // Lightweight health poll — only for FTS progress, never blocks the UI.
   // Stops polling once startup grace window has elapsed and FTS is idle so we
@@ -184,6 +187,24 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
     return () => window.removeEventListener("hashchange", handleHashChange);
   }, []);
 
+  // Global ⌘K / Ctrl+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.shiftKey) return;
+      if (!commandPaletteOpen && document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [commandPaletteOpen]);
+
+  const handlePaletteAction = useCallback((action: CommandPaletteAction) => {
+    window.dispatchEvent(new CustomEvent<CommandPaletteAction>("crab:command-palette-action", { detail: action }));
+  }, []);
+
   // Notify when FTS completes
   const ftsInProgress = ftsStatus?.in_progress;
   useEffect(() => {
@@ -241,7 +262,15 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
   return (
     <WorkStatusProvider>
     <div className="flex flex-col h-dvh overflow-hidden">
-      <NavBar currentPage={browserTabActive ? "browser" : page} onNavigate={handleNavigate} onLogout={onLogout} sessionId={activeSessionId} />
+      <NavBar
+        currentPage={browserTabActive ? "browser" : page}
+        onNavigate={handleNavigate}
+        onLogout={onLogout}
+        sessionId={activeSessionId}
+        indexing={ftsInProgress && ftsStatus && ftsStatus.total > 0
+          ? <FtsStatusBar done={ftsStatus.done} total={ftsStatus.total} /> : null}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+      />
       {computerControl?.active && !takeoverNotice && (
         <div
           role="status"
@@ -252,11 +281,11 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75" />
               <span className="relative inline-flex rounded-full h-2 w-2 bg-orange-500" />
             </span>
-            <span className="px-1.5 py-0.5 rounded bg-orange-500/20 font-semibold shrink-0">
+            <span className="px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-950 dark:text-orange-100 font-semibold shrink-0">
               {computerControl.surface === "macos" ? "CrabClaw · macOS 控制中" : "CrabClaw · 协作浏览器控制中"}
             </span>
-            <span className="font-medium truncate">{computerControl.label}</span>
-            <span className="text-orange-800/75 dark:text-orange-200/75 hidden sm:inline shrink-0">
+            <span className="font-medium text-orange-950 dark:text-orange-100 truncate">{computerControl.label}</span>
+            <span className="text-orange-900/80 dark:text-orange-200/80 hidden sm:inline shrink-0">
               · 移动鼠标或双击 Esc 可立即接管
             </span>
           </div>
@@ -360,6 +389,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
         <div className={cn("absolute inset-0", page !== "chat" && "hidden")}>
           <ChatPage
             visible={page === "chat"}
+            onWorkspaceChange={setChatWorkspace}
             onActiveSessionChange={setActiveSessionId}
             onCollaborationChange={setCollaborationEnabled}
             onActiveBranchChange={setActiveBranch}
@@ -384,10 +414,13 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
         </Suspense>
       </div>
 
-      {/* Non-blocking FTS indexing progress — bottom-right floating pill */}
-      {ftsInProgress && ftsStatus && ftsStatus.total > 0 && (
-        <FtsStatusBar done={ftsStatus.done} total={ftsStatus.total} />
-      )}
+      <CommandPalette
+        workspace={chatWorkspace}
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onNavigate={handleNavigate}
+        onAction={handlePaletteAction}
+      />
     </div>
     </WorkStatusProvider>
   );

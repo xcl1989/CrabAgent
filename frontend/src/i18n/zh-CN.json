@@ -1,4 +1,22 @@
 {
+  "workspaceCanvas": {
+    "filesTab": "文档与代码"
+  },
+  "commandPalette": {
+    "open": "命令面板",
+    "quickActions": "快捷操作",
+    "navigation": "页面导航",
+    "sessions": "近期会话",
+    "workspaces": "切换工作区",
+    "triggerHint": "搜索或命令…",
+    "placeholder": "搜索命令、工作区或历史对话内容…",
+    "history": "历史会话",
+    "searching": "正在搜索会话…",
+    "failed": "历史检索暂不可用",
+    "select": "选择",
+    "run": "执行",
+    "total": "{{total}} 项"
+  },
   "nav": {
     "collaboration": "项目协作",
     "chat": "对话",
@@ -17,6 +35,8 @@
     "logout": "退出登录"
   },
   "common": {
+    "clear": "清空",
+    "later": "稍后",
     "resetView": "重置筛选",
     "clearQuery": "清除搜索",
     "delete": "删除",
@@ -52,9 +72,19 @@
     "passwordPlaceholder": "至少 6 个字符",
     "createAccount": "创建账号",
     "defaultHint": "默认：admin / xcl1989",
-    "version": "v0.20.7 · 本地优先的 AI Agent 平台"
+    "version": "v0.22.0 · 本地优先的 AI Agent 平台"
   },
   "chat": {
+    "attachFile": "添加附件",
+    "confirmFailed": "审批失败或已过期",
+    "imageReadFailed": "无法读取图片",
+    "goalSaveFailed": "无法保存目标",
+    "sendFailed": "消息发送失败",
+    "imageTooLarge": "图片不能超过 5 MB",
+    "inputFailed": "回答提交失败",
+    "tooManyImages": "每条消息最多 5 张图片",
+    "unsupportedFileType": "不支持的文件类型：{{name}}",
+    "uploadFailed": "文件上传失败",
     "memoryReferences": "本轮引用 · {{count}} 条记忆",
     "memoryReferences_one": "本轮引用 · {{count}} 条记忆",
     "memoryReferences_other": "本轮引用 · {{count}} 条记忆",
@@ -290,6 +320,7 @@
     "deleteProviderDesc": "这将永久删除该提供商及其加密的 API Key。"
   },
   "session": {
+    "group": {"pinned": "置顶", "today": "今天", "yesterday": "昨天", "thisWeek": "本周", "lastWeek": "上周", "earlier": "更早", "voice": "语音任务"},
     "newChat": "新对话",
     "deleteSession": "删除会话",
     "deleteConfirm": "删除对话「{{title}}」？",
@@ -404,6 +435,17 @@
     "noTask": "任务进行中"
   },
   "chatPanel": {
+    "modelWait": "等待模型响应…",
+    "viewScreenshot": "查看截图",
+    "loadingScreenshot": "正在加载截图…",
+    "missingScreenshot": "截图暂时无法加载",
+    "retryScreenshot": "重试",
+    "noPreview": "暂无可预览的内容",
+    "hiddenRemoved": "另有 {{total}} 行删除内容",
+    "hiddenAdded": "另有 {{total}} 行新增内容",
+    "approvalRequired": "待审批",
+    "questionRequired": "待回答",
+    "noResult": "未返回结果",
     "older": "加载更早的消息",
     "toolRequiresPermission": "{{tool}} 需要授权",
     "typeAnswer": "输入你的回答…",
@@ -451,6 +493,7 @@
     "delegateTo": "委派给 {{count}} 个 Agent"
   },
   "toolResult": {
+    "tool": "工具",
     "edit": "编辑",
     "write": "写入",
     "read": "读取",
@@ -565,6 +608,7 @@
     "acpRuntimeConfig": "运行时"
   },
   "chatPage": {
+    "reasoningDefault": "默认",
     "model": "模型",
     "effort": "思考强度",
     "modelPlaceholder": "输入模型 ID…",

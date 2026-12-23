@@ -345,7 +345,8 @@ async def test_emit_retry_with_countdown_emits_retry_and_countdown_events():
 
 
 @pytest.mark.asyncio
-async def test_run_agent_executes_tool_call_and_appends_tool_message(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("visual", [False, True])
+async def test_run_agent_executes_tool_call_and_appends_tool_message(monkeypatch: pytest.MonkeyPatch, visual):
     registry = ToolRegistry()
 
     @registry.register(
@@ -354,6 +355,8 @@ async def test_run_agent_executes_tool_call_and_appends_tool_message(monkeypatch
         parameters={"type": "object", "properties": {"text": {"type": "string"}}},
     )
     async def echo_tool(text: str, context=None):
+        if visual:
+            return [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
         return "X" * (loop._MAX_TOOL_RESULT_CHARS + 50)
 
     context = AgentContext(workspace=Path.cwd(), tool_registry=registry, model="gpt-4o", max_iterations=3)
@@ -366,7 +369,8 @@ async def test_run_agent_executes_tool_call_and_appends_tool_message(monkeypatch
     ]
 
     async def fake_acompletion(**kwargs):
-        return _stream(chunks)
+        # One tool call followed by one final response, not a repeated tool loop.
+        return _stream([chunks.pop(0)])
 
     async def fake_provider(provider_name=None):
         return SimpleNamespace(name="mock", provider_type="openai", api_key="k", base_url="", enabled=True)
@@ -381,7 +385,17 @@ async def test_run_agent_executes_tool_call_and_appends_tool_message(monkeypatch
 
     assert any(msg.get("role") == "tool" for msg in messages)
     tool_msg = next(msg for msg in messages if msg.get("role") == "tool")
-    assert "[truncated" in tool_msg["content"]
+    if visual:
+        visual_messages = [m for m in context.messages if m.get("internal")]
+        assert len(visual_messages) == 1
+        assert visual_messages[0]["content"][1]["type"] == "image_url"
+        assert visual_messages[0]["content"][0]["visual_call_id"] == tool_msg["tool_call_id"]
+        assert [
+            e.data["message"] for e in events
+            if e.type == EventType.MESSAGE_CREATED and e.data["message"].get("internal")
+        ] == visual_messages
+    else:
+        assert "[truncated" in tool_msg["content"]
     assert any(event.type == EventType.TOOL_CALL for event in events)
     assert any(event.type == EventType.TOOL_RESULT for event in events)
 
@@ -420,6 +434,8 @@ async def test_run_agent_reads_usage_after_finish_chunk(monkeypatch: pytest.Monk
             "non_cached_tokens": 8,
             "completion_tokens": 5,
             "reasoning_tokens": 1,
+            "context_tokens": 14,
+            "context_limit": 128_000,
         }
     ]
 

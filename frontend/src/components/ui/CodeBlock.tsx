@@ -51,16 +51,16 @@ export function CodeBlock({
       )}
     >
       {(language || !hideCopy) && (
-        <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--code-border)] bg-[var(--bg-secondary)]">
-          <span className="text-[10px] uppercase tracking-wider text-[var(--text-tertiary)] font-mono">
+        <div className="flex items-center justify-between px-3.5 py-2 border-b border-[var(--border-subtle)]/70">
+          <span className="text-[11px] text-[var(--text-tertiary)] font-mono">
             {language || "text"}
           </span>
           {!hideCopy && (
             <button
               onClick={handleCopy}
               className={cn(
-                "flex items-center gap-1 px-1.5 py-0.5 rounded",
-                "text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
+                "flex items-center gap-1 px-1.5 py-0.5 rounded-md",
+                "text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/80",
                 "transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand)]",
               )}
               aria-label={t("codeBlock.copy")}

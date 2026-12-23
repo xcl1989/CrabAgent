@@ -142,6 +142,9 @@ export interface SessionUsageSummary {
   completion_tokens: number;
   reasoning_tokens: number;
   cache_hit_rate: number;
+  context_tokens: number;
+  context_limit: number;
+  context_usage_rate: number;
   calls: number;
   turns: number;
   elapsed: number;

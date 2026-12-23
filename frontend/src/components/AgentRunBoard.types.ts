@@ -8,6 +8,7 @@ export interface TaskInfo {
   status: TaskStatus;
   task: string;
   content: string;
+  activity?: string;
   toolCalls: number;
   elapsed?: number;
   tokens?: number;

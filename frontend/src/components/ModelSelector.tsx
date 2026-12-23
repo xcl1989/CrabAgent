@@ -20,6 +20,7 @@ interface Props {
   dropdownUpward?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  variant?: "default" | "ghost";
 }
 
 export default function ModelSelector({
@@ -32,6 +33,7 @@ export default function ModelSelector({
   dropdownUpward = true,
   open: controlledOpen,
   onOpenChange,
+  variant = "default",
 }: Props) {
   const { t } = useTranslation();
   const [localOpen, setLocalOpen] = useState(false);
@@ -213,16 +215,17 @@ export default function ModelSelector({
         disabled={disabled}
         title={selectedLabel}
         className={cn(
-          "flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md",
-          "bg-[var(--bg-tertiary)] border border-[var(--border)]",
-          "text-[var(--text-primary)] font-mono",
-          "focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30",
+          "flex items-center gap-1 text-xs h-7 pl-2 pr-1.5 rounded-lg",
+          variant === "ghost"
+            ? "bg-transparent border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/80"
+            : "bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono",
+          "focus:outline-none focus-visible:border-[var(--brand)] focus-visible:ring-2 focus-visible:ring-[var(--brand)]/30",
           "transition-colors",
           disabled && "opacity-50 cursor-not-allowed"
         )}
       >
         <span className="truncate max-w-[120px] sm:max-w-[180px]">
-          {selectedLabel}
+          {variant === "ghost" ? selectedModel || selectedLabel : selectedLabel}
         </span>
         <ChevronDown
           size={13}

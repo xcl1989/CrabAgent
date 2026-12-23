@@ -164,7 +164,7 @@ async def judge_task(db: AsyncSession, task_id: int, user_id: int) -> dict:
     elif file_artifacts:
         # Usable file artifacts + no failing required check.
         final_status = TaskStatus.DONE.value
-    elif task.result_summary:
+    elif (task.result_summary or "").strip():
         # No-file task: an explicit result summary counts as the main result.
         final_status = TaskStatus.DONE.value
     elif required_passed is True:

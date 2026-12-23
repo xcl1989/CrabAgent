@@ -1,7 +1,8 @@
-import { lazy, Suspense, useState, useEffect, useCallback, useRef } from "react";
+import { splitReferences, formatReferences, mergeReferences, normalizeReferences, WORKSPACE_PATHS_MIME, type WorkspaceReference } from "./workspaceReferences";
+import { consumeDraftSnapshot, restoreFailedDraft } from "./chatDraft";
+import { lazy, Suspense, useState, useEffect, useCallback, useRef, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useVoiceAssistant, useVoiceDestination } from "../components/VoiceAssistant";
-import ChatInput from "../components/ChatInput";
 import {
   Bot,
   PanelRightOpen,
@@ -10,15 +11,12 @@ import {
   MessageSquare,
   Code,
   Compass,
-  X,
   Menu,
   Loader2,
-  ChevronDown,
-  Check,
   LayoutPanelLeft,
   LayoutPanelTop,
-  FileText,
   Archive,
+  KeyRound,
 } from "lucide-react";
 import * as goalsApi from "../api/goals";
 import { Goal as GoalData, GoalDraft } from "../types/Goal";
@@ -30,6 +28,7 @@ import * as providersApi from "../api/providers";
 import * as mcpServersApi from "../api/mcpServers";
 import { McpServer, McpServerStatus } from "../api/mcpServers";
 import { Session } from "../api/sessions";
+import type { CommandPaletteAction } from "../components/CommandPalette";
 import {
   AgentProfile as AgentProfileType,
   AcpModelCatalogue,
@@ -38,18 +37,16 @@ import {
 } from "../api/agents";
 import SessionList from "../components/SessionList";
 import ChatPanel from "../components/ChatPanel";
+import { ChatComposerBar } from "../components/ChatComposerBar";
+import { WorkspaceCanvasHeader } from "../components/WorkspaceCanvasHeader";
 import McpStatusBar from "../components/McpStatusBar";
 import BranchSelector from "../components/BranchSelector";
 import FileBrowser from "../components/FileBrowser";
 import NotificationBell from "../components/NotificationBell";
-import FloatingMenu from "../components/ui/FloatingMenu";
 import { AgentRunBoard } from "../components/AgentRunBoard";
-import { SessionStatsBar } from "../components/SessionStatsBar";
 import { DelegateModal } from "../components/DelegateModal";
 import { ResultCompare } from "../components/ResultCompare";
 import WorkspaceSwitcher from "../components/WorkspaceSwitcher";
-import ModelSelector from "../components/ModelSelector";
-import AcpModelPicker from "../components/AcpModelPicker";
 import { resolveAcpModel } from "../lib/acpModel";
 import { Modal, Button, toast } from "../components/ui";
 import { useChatState } from "../hooks/useChatState";
@@ -60,14 +57,14 @@ import { sendWithLocale } from "../lib/localeSend";
 import { reasoningOptions, effectiveEffort } from "../lib/reasoningEffort";
 import type { DocState } from "../components/DocumentPanel";
 import { DocOpEvent } from "../components/DocumentTimeline";
-import { CodePanel } from "../components/CodePanel";
-import { PrototypePanel } from "../components/PrototypePanel";
-import { MeetingPanel } from "../components/MeetingPanel";
-import { MarkdownPanel } from "../components/MarkdownPanel";
-import BrowserPanel from "../components/BrowserPanel";
 import { SSEEvent } from "../api/events";
 import * as documentsApi from "../api/documents";
 
+const CodePanel = lazy(() => import("../components/CodePanel").then(m => ({ default: m.CodePanel })));
+const PrototypePanel = lazy(() => import("../components/PrototypePanel").then(m => ({ default: m.PrototypePanel })));
+const MeetingPanel = lazy(() => import("../components/MeetingPanel").then(m => ({ default: m.MeetingPanel })));
+const MarkdownPanel = lazy(() => import("../components/MarkdownPanel").then(m => ({ default: m.MarkdownPanel })));
+const BrowserPanel = lazy(() => import("../components/BrowserPanel"));
 const ProviderPanel = lazy(() => import("../components/ProviderPanel"));
 const McpServerPanel = lazy(() => import("../components/McpServerPanel"));
 const ScheduledTaskPanel = lazy(() => import("../components/ScheduledTaskPanel").then(m => ({ default: m.ScheduledTaskPanel })));
@@ -106,9 +103,10 @@ const STARTER_PROMPTS = [
   { icon: <MessageSquare size={14} />, labelKey: "chat.writeDocLabel", promptKey: "chat.writeDocPrompt" },
 ];
 
-export default function ChatPage({ visible = true, onActiveSessionChange, onCollaborationChange, onActiveBranchChange, enterBrowserSignal, onVerifyAntigravity }: { visible?: boolean; onActiveSessionChange?: (sessionId: string | null) => void; onCollaborationChange?: (enabled: boolean) => void; onActiveBranchChange?: (branch: string) => void; enterBrowserSignal?: number; onVerifyAntigravity?: () => void }) {
+export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSessionChange, onCollaborationChange, onActiveBranchChange, enterBrowserSignal, onVerifyAntigravity }: { visible?: boolean; onWorkspaceChange?: (workspace: string) => void; onActiveSessionChange?: (sessionId: string | null) => void; onCollaborationChange?: (enabled: boolean) => void; onActiveBranchChange?: (branch: string) => void; enterBrowserSignal?: number; onVerifyAntigravity?: () => void }) {
   const { t, i18n } = useTranslation();
   const [workspace, setWorkspace] = useState<string>("");
+  useEffect(() => { onWorkspaceChange?.(workspace); }, [workspace, onWorkspaceChange]);
   const [goal, setGoal] = useState<GoalData | null>(null);
   const [goalComposerOpen, setGoalComposerOpen] = useState(false);
   const [goalTimelineOpen, setGoalTimelineOpen] = useState(false);
@@ -156,8 +154,11 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
   const [openMenu, setOpenMenu] = useState<"agent" | "model" | "effort" | null>(null);
   const agentOpen = openMenu === "agent";
   const effortOpen = openMenu === "effort";
-  const setModelOpen = useCallback((open: boolean) => {
-    setOpenMenu((current) => open ? "model" : current === "model" ? null : current);
+  const handleSelectAgent = useCallback(async (name: string) => {
+    setSelectedAgent(name);
+    if (activeSessionRef.current) {
+      try { await sessionsApi.switchAgent(activeSessionRef.current.session_id, name); } catch {}
+    }
   }, []);
   const onAutoLoadSession = useCallback((session: Session) => {
     setSelectedAgent(session.agent || "default");
@@ -385,7 +386,8 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     if (
       event.type === "iteration_end" ||
       event.type === "sub_agent_end" ||
-      event.type === "agent_end"
+      event.type === "agent_end" ||
+      event.type === "compress_end"
     ) {
       // 该次 LLM 调用 / 轮次的 token usage 刚落库，触发统计条防抖刷新
       setStatsTick((k) => k + 1);
@@ -552,6 +554,8 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
   }, [workspace, clearAgentRunBoard]);
 
   // Sync active session ID to parent (for NavBar language switcher reset)
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
   useEffect(() => {
     onActiveBranchChange?.(activeBranch);
   }, [activeBranch, onActiveBranchChange]);
@@ -578,6 +582,7 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
 
   useEffect(() => {
     let cancelled = false;
+    setGoalSaving(false);
     if (!activeSession) {
       setGoal(null);
       return;
@@ -590,6 +595,8 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     return () => { cancelled = true; };
   }, [activeSession?.session_id]);
 
+  const goalSessionRef = useRef(activeSession?.session_id);
+  goalSessionRef.current = activeSession?.session_id;
   const saveGoal = useCallback(async (draft: GoalDraft) => {
     if (!activeSession) return;
     setGoalSaving(true);
@@ -610,7 +617,7 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
       const result = goal
         ? await goalsApi.updateGoal(activeSession.session_id, draft)
         : await goalsApi.createGoal(activeSession.session_id, { ...draft, ...execution });
-      setGoal(result.goal);
+      if (goalSessionRef.current === activeSession.session_id) setGoal(result.goal);
       if (!goal) {
         await sessionsApi.sendPrompt(
           activeSession.session_id,
@@ -623,7 +630,7 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
         );
       }
     } finally {
-      setGoalSaving(false);
+      if (goalSessionRef.current === activeSession.session_id) setGoalSaving(false);
     }
   }, [
     activeSession,
@@ -642,9 +649,9 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     setGoalSaving(true);
     try {
       const { goal } = await goalsApi.updateGoal(activeSession.session_id, { status, stop_reason: status === "paused" ? "Paused by user" : "" });
-      setGoal(goal);
+      if (goalSessionRef.current === activeSession.session_id) setGoal(goal);
     } finally {
-      setGoalSaving(false);
+      if (goalSessionRef.current === activeSession.session_id) setGoalSaving(false);
     }
   }, [activeSession]);
 
@@ -736,33 +743,36 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
   const [showScheduledTasks, setShowScheduledTasks] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
   const [viewingSubAgent, setViewingSubAgent] = useState<string | null>(null);
+  useEffect(() => setViewingSubAgent(null), [activeSession?.session_id]);
   const [showDelegate, setShowDelegate] = useState(false);
   const [showResultCompare, setShowResultCompare] = useState(false);
   const [showFiles, setShowFiles] = useState(false);
   const [showWorkFiles, setShowWorkFiles] = useState(false);
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [pendingFiles, setPendingFiles] = useState<{ name: string; path: string; size: number }[]>([]);
+  const [pendingReferences, setPendingReferences] = useState<WorkspaceReference[]>([]);
   const [draftText, setDraftText] = useState("");
   const draftsBySessionRef = useRef<
-    Map<string, { text: string; images: string[]; files: { name: string; path: string; size: number }[] }>
+    Map<string, { text: string; images: string[]; files: { name: string; path: string; size: number }[]; references: WorkspaceReference[] }>
   >(new Map());
   const prevDraftSessionRef = useRef<string | null>(null);
-  const draftStateRef = useRef({ text: draftText, images: pendingImages, files: pendingFiles });
-  draftStateRef.current = { text: draftText, images: pendingImages, files: pendingFiles };
+  const draftStateRef = useRef({ text: draftText, images: pendingImages, files: pendingFiles, references: pendingReferences });
+  draftStateRef.current = { text: draftText, images: pendingImages, files: pendingFiles, references: pendingReferences };
 
   // Save/restore composer draft & attachments per session so switching sessions
   // never leaks drafts across conversations and toggling Chat↔Work never loses them.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const nextSid = activeSession?.session_id ?? null;
     const prevSid = prevDraftSessionRef.current;
     if (prevSid === nextSid) return;
     if (prevSid) {
       const cur = draftStateRef.current;
-      if (cur.text || cur.images.length > 0 || cur.files.length > 0) {
+      if (cur.text || cur.images.length > 0 || cur.files.length > 0 || cur.references.length > 0) {
         draftsBySessionRef.current.set(prevSid, {
           text: cur.text,
           images: [...cur.images],
           files: [...cur.files],
+          references: [...cur.references],
         });
       } else {
         draftsBySessionRef.current.delete(prevSid);
@@ -770,10 +780,28 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     }
     prevDraftSessionRef.current = nextSid;
     const restored = nextSid ? draftsBySessionRef.current.get(nextSid) : undefined;
+    draftStateRef.current = restored ?? { text: "", images: [], files: [], references: [] };
     setDraftText(restored?.text ?? "");
     setPendingImages(restored?.images ?? []);
     setPendingFiles(restored?.files ?? []);
+    setPendingReferences(restored?.references ?? []);
   }, [activeSession?.session_id]);
+  const updateSessionDraft = (sid: string, update: (draft: typeof draftStateRef.current) => typeof draftStateRef.current) => {
+    const current = prevDraftSessionRef.current === sid ? draftStateRef.current :
+      draftsBySessionRef.current.get(sid) ?? { text: "", images: [], files: [], references: [] };
+    const next = update(current);
+    draftsBySessionRef.current.set(sid, next);
+    if (prevDraftSessionRef.current === sid) {
+      draftStateRef.current = next;
+      setDraftText(next.text);
+      setPendingImages(next.images);
+      setPendingFiles(next.files);
+      setPendingReferences(next.references);
+    }
+  };
+  const consumeDraft = (sid: string, text: string, images: string[], files: typeof pendingFiles, references: WorkspaceReference[] = []) => {
+    updateSessionDraft(sid, cur => ({ ...consumeDraftSnapshot(cur, { text, images, files, references }), references: cur.references.filter(ref => !references.includes(ref)) }));
+  };
   // 工作模式侧栏与主聊天区各渲染一份 Agent/Effort 工具栏，分别持有锚点 ref；
   // FloatingMenu 经 portal 渲染到 body，portal 菜单 ref 用于外点关闭判断。
   const sidebarAgentRef = useRef<HTMLDivElement>(null);
@@ -783,7 +811,8 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
   const agentMenuRef = useRef<HTMLDivElement>(null);
   const effortMenuRef = useRef<HTMLDivElement>(null);
   const localeSendInProgress = useRef(false);
-  const [localeMismatch, setLocaleMismatch] = useState<{ pendingText: string; pendingImages: string[]; pendingFiles: { name: string; path: string; size: number }[] } | null>(null);
+  const [localeMismatch, setLocaleMismatch] = useState<{ pendingText: string; pendingImages: string[]; pendingFiles: { name: string; path: string; size: number }[]; pendingReferences: WorkspaceReference[] } | null>(null);
+  useEffect(() => { setLocaleMismatch(null); }, [activeSession?.session_id]);
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus[]>([]);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -839,28 +868,6 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     return () => clearInterval(interval);
   }, []);
 
-  // Global keyboard shortcuts: / focus input, Cmd+K new session
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      const isTyping =
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.isContentEditable;
-      if (e.key === "/" && !isTyping) {
-        e.preventDefault();
-        document.querySelector<HTMLTextAreaElement>('[data-chat-input="true"]')?.focus();
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "k" && !isTyping) {
-        e.preventDefault();
-        onNewSession();
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedModel, models]);
-
   // Click outside to close agent/effort dropdowns
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -882,13 +889,16 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return;
+      if (visible && (openMenu === "agent" || openMenu === "effort") && e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         setOpenMenu(null);
       }
     };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, []);
+    window.addEventListener("keydown", handler, true);
+    return () => window.removeEventListener("keydown", handler, true);
+  }, [visible, openMenu]);
 
   const onSelectSession = useCallback(
     async (session: Session) => {
@@ -904,6 +914,68 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     setSelectedAgent("default");
     clearAgentRunBoard();
   }, [newSession, selectedModel, models, setSelectedModel, clearAgentRunBoard]);
+
+  // Global keyboard shortcuts: / focus input, Cmd+Shift+N new session (Cmd+K opens Command Palette)
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (!visible || document.hidden || e.isComposing || e.keyCode === 229 || e.repeat || e.defaultPrevented || openMenu) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open], [role="menu"]')) return;
+      const target = e.target as HTMLElement;
+      const isTyping =
+        target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable;
+      if (e.key === "/" && !isTyping) {
+        e.preventDefault();
+        document.querySelector<HTMLTextAreaElement>('[data-chat-input="true"]')?.focus();
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        onNewSession();
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, openMenu, onNewSession]);
+
+  // Handle global Command Palette (⌘K) actions
+  useEffect(() => {
+    const onPaletteAction = (event: Event) => {
+      // The palette dispatches synchronously before React commits navigation back to chat.
+      const action = (event as CustomEvent<CommandPaletteAction>).detail;
+      if (!action) return;
+      switch (action.type) {
+        case "new_chat":
+          void onNewSession();
+          break;
+        case "open_providers":
+          setShowProviders(true);
+          break;
+        case "open_mcp":
+          setShowMcpServers(true);
+          break;
+        case "open_skills":
+          setShowSkills(true);
+          break;
+        case "open_tasks":
+          setShowTasks(true);
+          break;
+        case "open_scheduled":
+          setShowScheduledTasks(true);
+          break;
+        case "switch_workspace":
+          setWorkspace(action.workspace);
+          break;
+        case "open_session":
+          void handleExternalOpenSession(action.sessionId);
+          break;
+      }
+    };
+    window.addEventListener("crab:command-palette-action", onPaletteAction);
+    return () => window.removeEventListener("crab:command-palette-action", onPaletteAction);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [handleExternalOpenSession, onNewSession, setWorkspace]);
 
   const handleToggleHistorySearchable = useCallback(async (session: Session) => {
     try {
@@ -970,22 +1042,22 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
       toast.error(t("chat.imageTooLarge", "Image exceeds 5MB limit"));
       return;
     }
+    const sid = activeSession?.session_id;
+    if (!sid) return;
     const reader = new FileReader();
     reader.onload = (e) => {
       const dataUrl = e.target?.result as string;
       if (!dataUrl) return;
-      let exceeded = false;
-      setPendingImages((prev) => {
-        if (prev.length >= 5) {
-          exceeded = true;
+      updateSessionDraft(sid, prev => {
+        if (prev.images.length >= 5) {
+          toast.warning(t("chat.tooManyImages", "Up to 5 images per message"));
           return prev;
         }
-        return [...prev, dataUrl];
+        return { ...prev, images: [...prev.images, dataUrl] };
       });
-      if (exceeded) {
-        toast.warning(t("chat.tooManyImages", "Up to 5 images per message"));
-      }
     };
+    reader.onerror = () => toast.error(t("chat.imageReadFailed", "Image could not be read"));
+    reader.onabort = reader.onerror;
     reader.readAsDataURL(file);
   };
 
@@ -996,13 +1068,12 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
       return;
     }
 
+    const sid = activeSession?.session_id;
+    if (!sid) return;
     try {
       const { uploadFile } = await import("../api/files");
       const result = await uploadFile(file);
-      setPendingFiles((prev) => [
-        ...prev,
-        { name: file.name, path: result.path, size: result.size },
-      ]);
+      updateSessionDraft(sid, prev => ({ ...prev, files: [...prev.files, { name: file.name, path: result.path, size: result.size }] }));
     } catch (e) {
       console.error("File upload failed:", e);
       toast.error(e instanceof Error ? e.message : t("chat.uploadFailed", "File upload failed"));
@@ -1045,14 +1116,27 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     el.click();
   };
 
+  const handleReference = (entries: unknown) => {
+    const sid = activeSession?.session_id;
+    if (!sid) return;
+    const refs = normalizeReferences(entries, activeSession?.workspace || workspace);
+    if (!refs.length) { toast.warning(i18n.language.startsWith('zh') ? '未找到当前工作区的有效路径' : 'No valid paths in this workspace'); return; }
+    updateSessionDraft(sid, cur => ({ ...cur, references: mergeReferences(cur.references, refs) }));
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
+    if (Array.from(e.dataTransfer.types).includes(WORKSPACE_PATHS_MIME)) {
+      try { handleReference(JSON.parse(e.dataTransfer.getData(WORKSPACE_PATHS_MIME))); } catch { /* Invalid drag payload. */ }
+      return;
+    }
     const files = e.dataTransfer?.files;
     if (files) Array.from(files).forEach(processFile);
   };
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
+    if (Array.from(e.dataTransfer.types).includes(WORKSPACE_PATHS_MIME)) e.dataTransfer.dropEffect = "copy";
   };
 
   const parseAgentMentions = (text: string, profiles: AgentProfileType[]) => {
@@ -1071,31 +1155,27 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
   const submitAnswer = useCallback(async (sid: string, inputId: string, answer: string) => {
     if (!sid || submitting.current.has(inputId)) return false;
     submitting.current.add(inputId);
-    if (visibleSession.current === sid) setMessages((prev) =>
-      prev.map((m) =>
-        m.confirm_id === inputId ? { ...m, confirmed: true, input_answer: answer } : m,
-      ),
-    );
     try {
       await sessionsApi.submitInput(sid, inputId, answer);
+      if (visibleSession.current === sid) setMessages((prev) =>
+        prev.map((m) =>
+          m.confirm_id === inputId ? { ...m, confirmed: true, input_answer: answer } : m,
+        ),
+      );
       feedback?.current?.resolve(inputId);
       return true;
     } catch (err) {
-      if (visibleSession.current === sid) setMessages((prev) =>
-        prev.map((m) =>
-          m.confirm_id === inputId ? { ...m, confirmed: undefined, input_answer: undefined } : m,
-        ),
-      );
       toast.error(err instanceof Error ? err.message : t("chat.inputFailed", "Failed to submit answer"));
       return false;
     } finally { submitting.current.delete(inputId); }
   }, [setMessages, t]);
   const handleUserInput = useCallback((inputId: string, answer: string) => {
-    if (activeSession) void submitAnswer(activeSession.session_id, inputId, answer);
+    return activeSession ? submitAnswer(activeSession.session_id, inputId, answer) : Promise.resolve(false);
   }, [activeSession, submitAnswer]);
 
-  const doSend = async (rawText: string, images: string[], files: { name: string; path: string; size: number }[] = []) => {
+  const doSend = async (rawText: string, images: string[], files: { name: string; path: string; size: number }[] = [], references: WorkspaceReference[] = []) => {
     if (!activeSession) return;
+    const sid = activeSession.session_id;
     const wasSending = sending;
     let text = rawText;
 
@@ -1111,7 +1191,7 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
       {
         id: localId,
         role: "user",
-        content: text,
+        content: text + (references.length ? `\n\n${formatReferences(references)}` : ""),
         images: images.length > 0 ? images : undefined,
       },
     ]);
@@ -1131,6 +1211,7 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
           text = `[delegate_parallel] tasks=${JSON.stringify(tasksJson)}\n\nOriginal request: ${text}`;
         }
       }
+      if (references.length) text += `\n\n${formatReferences(references)}`;
       const result = await sessionsApi.sendPrompt(
         activeSession.session_id,
         text || "Please analyze this image",
@@ -1145,18 +1226,16 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
       );
       // Adopt persisted user_message_id so post-run DB sync & abort reload keep
       // the same React key and never duplicate the user bubble.
-      if (result?.user_message_id) {
+      if (visibleSession.current === sid && result?.user_message_id) {
         const dbId = `db-${result.user_message_id}`;
         setMessages((prev) => prev.map((m) => (m.id === localId ? { ...m, id: dbId } : m)));
       }
     } catch (error) {
-      if (!wasSending) setSending(false);
+      if (visibleSession.current === sid && !wasSending) setSending(false);
       // Roll back the failed optimistic bubble and restore composer draft/attachments
-      setMessages((prev) => prev.filter((m) => m.id !== localId));
-      setDraftText((cur) => cur || rawText);
-      if (images.length > 0) setPendingImages((cur) => (cur.length > 0 ? cur : images));
-      if (files.length > 0) setPendingFiles((cur) => (cur.length > 0 ? cur : files));
-      toast.error(error instanceof Error ? error.message : "Message could not be sent");
+      if (visibleSession.current === sid) setMessages((prev) => prev.filter((m) => m.id !== localId));
+      updateSessionDraft(sid, cur => ({ ...restoreFailedDraft(cur, { text: rawText, images, files, references }), references: mergeReferences(references, cur.references) }));
+      toast.error(error instanceof Error ? error.message : t("chat.sendFailed"));
     }
   };
 
@@ -1186,20 +1265,24 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
   });
 
   const handleSend = async (text: string) => {
-    if ((!text.trim() && pendingImages.length === 0 && pendingFiles.length === 0) || !activeSession)
+    if ((!text.trim() && pendingImages.length === 0 && pendingFiles.length === 0 && pendingReferences.length === 0) || !activeSession)
       return;
 
     const goalCommand = text.trim().match(/^\/goal(?:\s+([\s\S]+))?$/);
     if (goalCommand) {
-      setDraftText("");
+      if (goalSaving) return;
       if (goalCommand[1]) {
-        await saveGoal({
-          objective: goalCommand[1].trim(),
-          success_criteria: [],
-          constraints: [],
-          auto_continue: false,
-        });
+        try {
+          await saveGoal({
+            objective: goalCommand[1].trim(),
+            success_criteria: [],
+            constraints: [],
+            auto_continue: false,
+          });
+          consumeDraft(activeSession.session_id, text, [], []);
+        } catch (error) { toast.error(error instanceof Error ? error.message : t("chat.goalSaveFailed")); }
       } else {
+        consumeDraft(activeSession.session_id, text, [], []);
         setGoalComposerOpen(true);
       }
       return;
@@ -1208,31 +1291,32 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     // Check locale mismatch (keep draft & attachments intact until user confirms)
     const currentLocale = i18n.language;
     if (activeSession.prompt_locale && activeSession.prompt_locale !== currentLocale) {
-      setLocaleMismatch({ pendingText: text, pendingImages: [...pendingImages], pendingFiles: [...pendingFiles] });
+      setLocaleMismatch({ pendingText: text, pendingImages: [...pendingImages], pendingFiles: [...pendingFiles], pendingReferences: [...pendingReferences] });
       return;
     }
 
     const images = [...pendingImages];
     const files = [...pendingFiles];
-    setDraftText("");
-    setPendingImages([]);
-    setPendingFiles([]);
-    draftsBySessionRef.current.delete(activeSession.session_id);
-    doSend(text, images, files);
+    const references = [...pendingReferences];
+    consumeDraft(activeSession.session_id, text, images, files, references);
+    void doSend(text, images, files, references);
   };
 
   const handleRetryLast = useCallback(() => {
     if (!activeSession || sending) return;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       if (messages[i].role === "user" && messages[i].content) {
-        void doSend(messages[i].content, messages[i].images ?? [], []);
+        const { text, references } = splitReferences(messages[i].content);
+        void doSend(text, messages[i].images ?? [], [], references);
         return;
       }
     }
   }, [activeSession, sending, messages]);
 
   const handleEditMessage = useCallback((content: string) => {
-    setDraftText(content);
+    const { text, references } = splitReferences(content);
+    setDraftText(text);
+    setPendingReferences(prev => mergeReferences(prev, references));
     setTimeout(() => {
       document.querySelector<HTMLTextAreaElement>('[data-chat-input="true"]')?.focus();
     }, 0);
@@ -1244,14 +1328,13 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     const locale = i18n.language;
     try {
       await sendWithLocale(activeSession.session_id, locale, localeMismatch,
-        ({ pendingText, pendingImages, pendingFiles }) => doSend(pendingText, pendingImages, pendingFiles),
+        ({ pendingText, pendingImages, pendingFiles, pendingReferences }) => visibleSession.current === activeSession.session_id ? doSend(pendingText, pendingImages, pendingFiles, pendingReferences) : Promise.resolve(),
         () => {
-          setActiveSession({ ...activeSession, prompt_locale: locale });
-          setDraftText("");
-          setPendingImages([]);
-          setPendingFiles([]);
-          draftsBySessionRef.current.delete(activeSession.session_id);
-          setLocaleMismatch(null);
+          if (visibleSession.current === activeSession.session_id) {
+            setActiveSession({ ...activeSession, prompt_locale: locale });
+            consumeDraft(activeSession.session_id, localeMismatch.pendingText, localeMismatch.pendingImages, localeMismatch.pendingFiles, localeMismatch.pendingReferences);
+            setLocaleMismatch(null);
+          }
         });
     } catch (e) {
       console.error("Failed to synchronize locale or reset system prompt:", e);
@@ -1261,9 +1344,11 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     }
   };
 
+  const pendingApprovals = useRef(new Set<string>());
   const handleToolConfirm = useCallback(async (confirmId: string, approved: boolean) => {
     const sid = activeSession?.session_id;
-    if (!sid) return;
+    if (!sid || !visible || pendingApprovals.current.has(confirmId)) return;
+    pendingApprovals.current.add(confirmId);
     setMessages((prev) =>
       prev.map((m) =>
         m.confirm_id === confirmId ? { ...m, confirmed: approved } : m,
@@ -1272,16 +1357,19 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     try {
       await sessionsApi.confirmTool(sid, confirmId, approved);
     } catch (err) {
+      if (visibleSession.current !== sid) return;
       setMessages((prev) =>
         prev.map((m) =>
           m.confirm_id === confirmId ? { ...m, confirmed: undefined } : m,
         ),
       );
       toast.error(err instanceof Error ? err.message : t("chat.confirmFailed", "Confirmation failed or expired"));
+    } finally {
+      pendingApprovals.current.delete(confirmId);
     }
-  }, [activeSession?.session_id, setMessages, t]);
+  }, [activeSession?.session_id, setMessages, t, visible]);
 
-  const handleSubAgentModalClose = useCallback(() => setViewingSubAgent(null), []);
+
 
   const handleDelegateFromModal = async (
     tasks: { agent_name: string; task: string }[],
@@ -1378,11 +1466,12 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
         const result = await sessionsApi.sendPrompt(targetSid, promptText, activeSession ? promptModel : selectedModel, undefined, activeSession ? selectedAgent : "default", activeSession ? activeEffort : undefined, activeSession ? promptProvider : selectedProvider ?? undefined);
         // Adopt the persisted id so memory receipts (keyed by anchor id) can
         // locate this turn, and the end-of-run DB refresh keeps the same key.
-        if (result?.user_message_id) {
+        if (visibleSession.current === sid && result?.user_message_id) {
           const dbId = `db-${result.user_message_id}`;
           setMessages((prev) => prev.map((m) => (m.id === localId ? { ...m, id: dbId } : m)));
         }
       } catch (err) {
+        if (visibleSession.current !== targetSid) return;
         setSending(false);
         setMessages((prev) => prev.filter((m) => m.id !== localId));
         toast.error(err instanceof Error ? err.message : "Quick action failed");
@@ -1448,6 +1537,7 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
     setCompressionError("");
     try {
       if (!await compressActive(compressionModel, compressionProvider)) return;
+      setStatsTick((k) => k + 1);
       setShowCompression(false);
     } catch (err) {
       setCompressionError(err instanceof Error ? err.message : t("compression.failed"));
@@ -1551,250 +1641,67 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
                     replaying={replaying}
                     loadingMessages={loadingMessages} hasOlder={hasOlder} loadingOlder={loadingOlder} loadOlder={loadOlder}
                     externalSubAgentId={viewingSubAgent}
-                    onSubAgentModalClose={handleSubAgentModalClose}
+                    onSelectAgent={setViewingSubAgent}
                     getSubAgentContent={getSubAgentContent}
                   />
                   <McpStatusBar status={mcpStatus} />
 
-                  <div
-                    className="shrink-0 px-2 pt-1"
-                    style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
+                  <ChatComposerBar
+                    compact
+                    sessionId={activeSession?.session_id ?? null}
+                    messages={messages}
+                    sending={sending}
+                    replaying={replaying}
+                    statsTick={statsTick}
+                    hasGoal={!!goal}
+                    draftText={draftText}
+                    onDraftTextChange={setDraftText}
+                    pendingImages={pendingImages}
+                    onRemoveImage={(i) => setPendingImages((prev) => prev.filter((_, idx) => idx !== i))}
+                    pendingFiles={pendingFiles}
+                    pendingReferences={pendingReferences}
+                    onRemoveReference={(path) => setPendingReferences(prev => prev.filter(ref => ref.path !== path))}
+                    onRemoveFile={(i) => setPendingFiles((prev) => prev.filter((_, idx) => idx !== i))}
+                    onSend={handleSend}
+                    onAbort={handleAbort}
+                    onFileUpload={handleFileUpload}
+                    onFilePaste={handleFilePaste}
+                    onDelegateOpen={() => setShowDelegate(true)}
+                    onGoalOpen={() => setGoalComposerOpen(true)}
+                    onToolConfirm={handleToolConfirm}
+                    onUserInput={handleUserInput}
                     onDrop={handleDrop}
                     onDragOver={handleDragOver}
-                  >
-                    <SessionStatsBar
-                      sessionId={activeSession?.session_id ?? null}
-                      refreshKey={(sending ? 1 : 0) + statsTick}
-                    />
-
-                    {/* Agent + Model selectors */}
-                    <div className="mb-1 flex items-center gap-2 flex-wrap">
-                      {agentProfiles.length > 0 && (
-                        <div ref={sidebarAgentRef} className="flex items-center gap-1.5 relative">
-                          <span className="text-[11px] text-[var(--text-tertiary)]">
-                            Agent
-                          </span>
-                          <button
-                            aria-expanded={agentOpen}
-                            onClick={() => setOpenMenu((v) => v === "agent" ? null : "agent")}
-                            className="flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
-                          >
-                            <span className="truncate max-w-[80px]">
-                              {selectedAgent === "default"
-                                ? "🦀 default"
-                                : (() => {
-                                    const p = agentProfiles.find((a) => a.name === selectedAgent);
-                                    return `${p?.icon || "🤖"} ${p?.display_name || selectedAgent}`;
-                                  })()}
-                            </span>
-                            <ChevronDown size={13} className={cn("text-[var(--text-tertiary)] transition-transform shrink-0", agentOpen && "rotate-180")} />
-                          </button>
-                          {agentOpen && (
-                            <FloatingMenu
-                              open={agentOpen}
-                              anchorRef={sidebarAgentRef}
-                              menuRef={agentMenuRef}
-                              placement="top-end"
-                              gap={6}
-                              className="min-w-[160px] rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] shadow-[var(--shadow-lg)] py-1.5"
-                            >
-                              {[{ name: "default", icon: "🦀", display_name: "default" as const }, ...agentProfiles].map((a) => {
-                                const isSelected = a.name === selectedAgent;
-                                return (
-                                  <button
-                                    key={a.name}
-                                    onClick={async () => {
-                                      setSelectedAgent(a.name);
-                                      setOpenMenu(null);
-                                      if (activeSession) {
-                                        try { await sessionsApi.switchAgent(activeSession.session_id, a.name); } catch {}
-                                      }
-                                    }}
-                                    className={cn(
-                                      "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left transition-colors",
-                                      isSelected ? "bg-[var(--brand-bg)] text-[var(--brand)]" : "text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
-                                    )}
-                                  >
-                                    <span>{a.icon || "🤖"}</span>
-                                    <span className="flex-1 truncate">{a.display_name}</span>
-                                    {isSelected && <Check size={13} className="shrink-0 text-[var(--brand)]" />}
-                                  </button>
-                                );
-                              })}
-                            </FloatingMenu>
-                          )}
-                        </div>
-                      )}
-                      {isAcp ? (
-                        <AcpModelPicker catalogue={acpCatalogue} value={acpModel} open={openMenu === "model"} onOpenChange={setModelOpen} onChange={handleAcpModelChange} label={t("chatPage.model")} onVerifyAccount={selectedAgent === "antigravity" ? onVerifyAntigravity : undefined} />
-                      ) : modelsLoading ? (
-                        <div className="flex items-center gap-1.5">
-                          <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
-                          <span className="text-[11px] text-[var(--text-tertiary)]">Loading…</span>
-                        </div>
-                      ) : providerModels.length > 0 ? (
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] text-[var(--text-tertiary)]">
-                            {t("chatPage.model")}
-                          </span>
-                          <ModelSelector
-                            providerModels={providerModels}
-                            selectedModel={selectedModel}
-                            selectedProvider={selectedProvider}
-                            onChange={handleModelChange}
-                            open={openMenu === "model"}
-                            onOpenChange={setModelOpen}
-                            disabled={modelsLoading}
-                          />
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] text-[var(--text-tertiary)]">
-                            {t("chatPage.model")}
-                          </span>
-                          <input
-                            type="text"
-                            value={selectedModel}
-                            onChange={(e) => handleModelInput(e.target.value)}
-                            placeholder={t("chatPage.modelPlaceholder")}
-                            className="text-xs h-7 px-2 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 w-24 placeholder:text-[var(--text-tertiary)]"
-                          />
-                          {modelsError && (
-                            <span
-                              className="text-[10px] text-[var(--danger)] cursor-pointer"
-                              title={modelsError}
-                              onClick={() => window.location.reload()}
-                            >
-                              {t("chatPage.retry")}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      <div ref={sidebarEffortRef} className="flex items-center gap-1.5 relative">
-                        <span className="text-[11px] text-[var(--text-tertiary)]">
-                          {t("chatPage.effort")}
-                        </span>
-                        <button
-                          disabled={!effortOptions.length}
-                          aria-expanded={effortOpen}
-                          onClick={() => setOpenMenu((v) => v === "effort" ? null : "effort")}
-                          className="flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
-                        >
-                          <span>{activeEffort ? t(`chatPage.reasoning${activeEffort.charAt(0).toUpperCase() + activeEffort.slice(1)}`, { defaultValue: activeEffort }) : t("chatPage.reasoningUnavailable")}</span>
-                          <ChevronDown size={13} className={cn("text-[var(--text-tertiary)] transition-transform shrink-0", effortOpen && "rotate-180")} />
-                        </button>
-                        {effortOpen && (
-                          <FloatingMenu
-                            open={effortOpen}
-                            anchorRef={sidebarEffortRef}
-                            menuRef={effortMenuRef}
-                            placement="top-end"
-                            gap={6}
-                            className="min-w-[120px] rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] shadow-[var(--shadow-lg)] py-1.5"
-                          >
-                            {effortOptions.map((effort) => {
-                              const label = t(`chatPage.reasoning${effort.charAt(0).toUpperCase() + effort.slice(1)}`, { defaultValue: effort });
-                              const isSelected = effort === activeEffort;
-                              return (
-                                <button
-                                  key={effort}
-                                  onClick={() => {
-                                    handleEffortChange(effort);
-                                    setOpenMenu(null);
-                                  }}
-                                  className={cn(
-                                    "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left transition-colors",
-                                    isSelected ? "bg-[var(--brand-bg)] text-[var(--brand)]" : "text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
-                                  )}
-                                >
-                                  <span className="flex-1">{label}</span>
-                                  {isSelected && <Check size={13} className="shrink-0 text-[var(--brand)]" />}
-                                </button>
-                              );
-                            })}
-                          </FloatingMenu>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Pending images */}
-                    {pendingImages.length > 0 && (
-                      <div className="flex gap-2 mb-2 flex-wrap">
-                        {pendingImages.map((img, i) => (
-                          <div key={i} className="relative inline-block">
-                            <img
-                              src={img}
-                              className="h-16 w-16 object-cover rounded-lg border border-[var(--border)]"
-                              alt=""
-                            />
-                            <button
-                              onClick={() =>
-                                setPendingImages((prev) =>
-                                  prev.filter((_, idx) => idx !== i),
-                                )
-                              }
-                              className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-[var(--danger)] text-white hover:bg-[var(--danger-hover)] transition-colors"
-                              aria-label={t("chatPage.removeImage")}
-                            >
-                              <X size={11} />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Pending files (documents, text, etc.) */}
-                    {pendingFiles.length > 0 && (
-                      <div className="flex gap-2 mb-2 flex-wrap">
-                        {pendingFiles.map((f, i) => (
-                          <div key={i} className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] max-w-[200px]">
-                            <FileText size={14} className="shrink-0 text-[var(--accent)]" />
-                            <div className="min-w-0">
-                              <div className="text-xs text-[var(--text-primary)] truncate">{f.name}</div>
-                              <div className="text-[10px] text-[var(--text-tertiary)]">{(f.size / 1024).toFixed(0)}KB</div>
-                            </div>
-                            <button
-                              onClick={() =>
-                                setPendingFiles((prev) =>
-                                  prev.filter((_, idx) => idx !== i),
-                                )
-                              }
-                              className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-[var(--danger)] text-white hover:bg-[var(--danger-hover)] transition-colors"
-                              aria-label="Remove file"
-                            >
-                              <X size={11} />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Input row */}
-                    <div className="flex flex-wrap gap-1.5 items-end sm:flex-nowrap">
-                      <ChatInput
-                        sending={sending}
-                        replaying={replaying}
-                        onSend={handleSend}
-                        onAbort={handleAbort}
-                        onFileUpload={handleFileUpload}
-                        onFilePaste={handleFilePaste}
-                        onDelegateOpen={() => setShowDelegate(true)}
-                        showDelegate={true}
-                        onGoalOpen={() => setGoalComposerOpen(true)}
-                        hasGoal={!!goal}
-                        hasAttachments={pendingImages.length > 0 || pendingFiles.length > 0}
-                        value={draftText}
-                        onValueChange={setDraftText}
-                      />
-                    </div>
-                  </div>
+                    agentProfiles={agentProfiles}
+                    selectedAgent={selectedAgent}
+                    onSelectAgent={handleSelectAgent}
+                    isAcp={isAcp}
+                    acpCatalogue={acpCatalogue}
+                    acpModel={acpModel}
+                    onAcpModelChange={handleAcpModelChange}
+                    onVerifyAntigravity={onVerifyAntigravity}
+                    modelsLoading={modelsLoading}
+                    modelsError={modelsError}
+                    providerModels={providerModels}
+                    selectedModel={selectedModel}
+                    selectedProvider={selectedProvider}
+                    onModelChange={handleModelChange}
+                    onModelInput={handleModelInput}
+                    effortOptions={effortOptions}
+                    activeEffort={activeEffort}
+                    onEffortChange={handleEffortChange}
+                    openMenu={openMenu}
+                    onOpenMenuChange={setOpenMenu}
+                    agentAnchorRef={sidebarAgentRef}
+                    effortAnchorRef={sidebarEffortRef}
+                    agentMenuRef={agentMenuRef}
+                    effortMenuRef={effortMenuRef}
+                  />
                 </>
               ) : (
                 <div className="flex-1 flex items-center justify-center px-4">
                   <div className="text-center">
-                    <div className="w-12 h-12 rounded-2xl mx-auto mb-3 flex items-center justify-center text-2xl"
-                      style={{ background: "linear-gradient(135deg, var(--brand) 0%, var(--brand-active) 100%)" }}
-                    >
+                    <div className="w-11 h-11 rounded-2xl mx-auto mb-3 flex items-center justify-center text-xl bg-[var(--bg-elevated)] border border-[var(--border)] shadow-[var(--shadow-sm)]">
                       🦀
                     </div>
                     <p className="text-xs text-[var(--text-tertiary)]">{t("chatPage.welcome")}</p>
@@ -1806,75 +1713,41 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
 
           {/* Workspace — right side (flex-1) */}
           <div className={cn("flex-1 flex-col min-w-0 bg-[var(--bg-primary)] md:flex", mobileWorkChat ? "hidden" : "flex")}>
-            {/* Work mode toolbar */}
-            <div className="flex items-center gap-2 px-3 h-11 overflow-x-auto overscroll-x-contain border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
-              <button
-                onClick={() => setMode("chat")}
-                className="flex items-center gap-1 px-2 py-1 rounded text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
-              >
-                <MessageSquare size={13} />
-                {t("document.chatMode")}
-              </button>
-              <button
-                onClick={onNewSession}
-                className="flex items-center gap-1 px-2 py-1 rounded text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
-              >
-                <Sparkles size={13} />
-                {t("chat.startNewConversation")}
-              </button>
-              <button
-                onClick={handleStartMeeting}
-                className="flex items-center gap-1 px-2 py-1 rounded text-[11px] text-[var(--text-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--accent-bg)] transition-colors"
-              >
-                📝 {t("chat.startMeeting")}
-              </button>
-              <button
-                onClick={handleEnterBrowserMode}
-                className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors ${browserMode ? "text-[var(--brand)] bg-[var(--brand-bg)]" : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]"}`}
-              >
-                🌐 协作浏览器
-              </button>
-              <div className="flex-1 min-w-0" />
-              <WorkspaceSwitcher current={workspace} onChange={setWorkspace} activeMonitors={activeMonitors} />
-              <Button
-                size="icon"
-                variant="ghost"
-                onClick={() => setShowWorkFiles((v) => !v)}
-                title={showWorkFiles ? t("fileTree.hide") : t("fileTree.show")}
-                className={cn(showWorkFiles ? "text-[var(--brand)] bg-[var(--brand-bg)]" : "")}
-              >
-                {showWorkFiles ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
-              </Button>
-              {docState && (
-                <>
-                  <div className="w-px h-4 bg-[var(--border)]" />
-                  <span className="text-sm font-medium truncate text-[var(--text-primary)]">
-                    {docState.fileName}
-                  </span>
-                  <div className="flex-1" />
-                  <button
-                    onClick={() => { setDocState(null); setCurrentDocPath(null); setMeetingActive(false); }}
-                    className="p-1 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
-                  >
-                    <X size={14} />
-                  </button>
-                </>
-              )}
-              {meetingActive && (
-                <>
-                  <div className="w-px h-4 bg-[var(--border)]" />
-                  <span className="text-sm font-medium text-[var(--text-primary)]">
-                    📝 {t("meeting.titlePlaceholder")}
-                  </span>
-                  <div className="flex-1" />
-                </>
-              )}
-            </div>
+            <WorkspaceCanvasHeader
+              activeTab={workspaceType === "browser" ? "browser" : meetingActive ? "meeting" : "workspace"}
+              activeTitle={
+                docState?.fileName
+                  ?? (currentDocPath ? currentDocPath.split("/").pop() : null)
+                  ?? (meetingActive ? t("meeting.titlePlaceholder") : null)
+              }
+              workspace={workspace}
+              onWorkspaceChange={setWorkspace}
+              activeMonitors={activeMonitors}
+              showFiles={showWorkFiles}
+              onToggleFiles={() => setShowWorkFiles((v) => !v)}
+              onExitWorkMode={() => setMode("chat")}
+              onNewSession={onNewSession}
+              onSelectWorkspaceTab={() => {
+                setBrowserMode(false);
+                setMeetingActive(false);
+                if (workspaceType === "browser" || workspaceType === "meeting") {
+                  setWorkspaceType(currentDocPath ? detectWorkspaceType(currentDocPath) : "document");
+                }
+              }}
+              onStartMeeting={handleStartMeeting}
+              onEnterBrowser={handleEnterBrowserMode}
+              onCloseActiveItem={
+                docState || currentDocPath || meetingActive
+                  ? () => { setDocState(null); setCurrentDocPath(null); setMeetingActive(false); }
+                  : undefined
+              }
+            />
 
             {/* Workspace content — horizontal: content + file list */}
             <div className="flex-1 min-h-0 flex">
               {/* Content area (left) */}
               <div className="flex-1 min-h-0 overflow-hidden">
+                <Suspense fallback={<Loader2 role="status" className="mx-auto mt-8 motion-safe:animate-spin" />}>
                 {workspaceType === "browser" ? (
                   <BrowserPanel />
                 ) : meetingActive && activeSession ? (
@@ -1967,10 +1840,12 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
                     </div>
                   </div>
                 )}
+                </Suspense>
               </div>
 
               {/* File list in work mode — right side */}
               <FileBrowser
+                onReference={activeSession ? handleReference : undefined}
                 collapsed={!showWorkFiles}
                 onToggle={() => setShowWorkFiles((v) => !v)}
                 sessionId={activeSession?.session_id || null}
@@ -1987,8 +1862,8 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
       ) : (
         <>
         <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-          {/* Toolbar */}
-          <div className="flex items-center gap-1 px-2 sm:px-3 h-11 shrink-0 overflow-x-auto overscroll-x-contain border-b border-[var(--border)] bg-[var(--bg-secondary)]">
+          {/* Lightweight session context bar */}
+          <div className="flex items-center gap-1.5 px-3 sm:px-4 h-10 shrink-0 overflow-x-auto overscroll-x-contain border-b border-[var(--border-subtle)] bg-[var(--bg-primary)]/90">
             <Button
               size="icon"
               variant="ghost"
@@ -2094,265 +1969,77 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
               replaying={replaying}
               loadingMessages={loadingMessages} hasOlder={hasOlder} loadingOlder={loadingOlder} loadOlder={loadOlder}
               externalSubAgentId={viewingSubAgent}
-              onSubAgentModalClose={handleSubAgentModalClose}
+              onSelectAgent={setViewingSubAgent}
               getSubAgentContent={getSubAgentContent}
             />
 
             <McpStatusBar status={mcpStatus} />
 
-            <div
-              className="shrink-0 px-2 sm:px-4 pt-1 sm:pt-2"
-              style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
+            <ChatComposerBar
+              sessionId={activeSession?.session_id ?? null}
+              messages={messages}
+              sending={sending}
+              replaying={replaying}
+              statsTick={statsTick}
+              hasGoal={!!goal}
+              draftText={draftText}
+              onDraftTextChange={setDraftText}
+              pendingImages={pendingImages}
+              onRemoveImage={(i) => setPendingImages((prev) => prev.filter((_, idx) => idx !== i))}
+              pendingFiles={pendingFiles}
+                    pendingReferences={pendingReferences}
+                    onRemoveReference={(path) => setPendingReferences(prev => prev.filter(ref => ref.path !== path))}
+              onRemoveFile={(i) => setPendingFiles((prev) => prev.filter((_, idx) => idx !== i))}
+              onSend={handleSend}
+              onAbort={handleAbort}
+              onFileUpload={handleFileUpload}
+              onFilePaste={handleFilePaste}
+              onDelegateOpen={() => setShowDelegate(true)}
+              onGoalOpen={() => setGoalComposerOpen(true)}
+              onToolConfirm={handleToolConfirm}
+              onUserInput={handleUserInput}
               onDrop={handleDrop}
               onDragOver={handleDragOver}
-            >
-              <SessionStatsBar
-                sessionId={activeSession?.session_id ?? null}
-                refreshKey={(sending ? 1 : 0) + statsTick}
-              />
-
-              {/* Agent + Model selectors */}
-              <div className="mb-1 sm:mb-2 flex items-center gap-2 flex-wrap">
-                {agentProfiles.length > 0 && (
-                  <div ref={mainAgentRef} className="flex items-center gap-1.5 relative">
-                    <span className="text-[11px] text-[var(--text-tertiary)] hidden sm:inline">
-                      Agent
-                    </span>
-                    <button
-                      aria-expanded={agentOpen}
-                      onClick={() => setOpenMenu((v) => v === "agent" ? null : "agent")}
-                      className="flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
-                    >
-                      <span className="truncate max-w-[100px]">
-                        {selectedAgent === "default"
-                          ? "🦀 default"
-                          : (() => {
-                              const p = agentProfiles.find((a) => a.name === selectedAgent);
-                              return `${p?.icon || "🤖"} ${p?.display_name || selectedAgent}`;
-                            })()}
-                      </span>
-                      <ChevronDown size={13} className={cn("text-[var(--text-tertiary)] transition-transform shrink-0", agentOpen && "rotate-180")} />
-                    </button>
-                    {agentOpen && (
-                      <FloatingMenu
-                        open={agentOpen}
-                        anchorRef={mainAgentRef}
-                        menuRef={agentMenuRef}
-                        placement="top-end"
-                        gap={6}
-                        className="min-w-[160px] rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] shadow-[var(--shadow-lg)] py-1.5"
-                      >
-                        {[{ name: "default", icon: "🦀", display_name: "default" as const }, ...agentProfiles].map((a) => {
-                          const isSelected = a.name === selectedAgent;
-                          return (
-                            <button
-                              key={a.name}
-                              onClick={async () => {
-                                setSelectedAgent(a.name);
-                                setOpenMenu(null);
-                                if (activeSession) {
-                                  try { await sessionsApi.switchAgent(activeSession.session_id, a.name); } catch {}
-                                }
-                              }}
-                              className={cn(
-                                "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left transition-colors",
-                                isSelected ? "bg-[var(--brand-bg)] text-[var(--brand)]" : "text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
-                              )}
-                            >
-                              <span>{a.icon || "🤖"}</span>
-                              <span className="flex-1 truncate">{a.display_name}</span>
-                              {isSelected && <Check size={13} className="shrink-0 text-[var(--brand)]" />}
-                            </button>
-                          );
-                        })}
-                      </FloatingMenu>
-                    )}
-                  </div>
-                )}
-                {isAcp ? (
-                  <AcpModelPicker catalogue={acpCatalogue} value={acpModel} open={openMenu === "model"} onOpenChange={setModelOpen} onChange={handleAcpModelChange} label={t("chatPage.model")} onVerifyAccount={selectedAgent === "antigravity" ? onVerifyAntigravity : undefined} />
-                ) : modelsLoading ? (
-                  <div className="flex items-center gap-1.5">
-                    <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
-                    <span className="text-[11px] text-[var(--text-tertiary)]">Loading models…</span>
-                  </div>
-                ) : providerModels.length > 0 ? (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] text-[var(--text-tertiary)] hidden sm:inline">
-                      {t("chatPage.model")}
-                    </span>
-                    <ModelSelector
-                      providerModels={providerModels}
-                      selectedModel={selectedModel}
-                      selectedProvider={selectedProvider}
-                      onChange={handleModelChange}
-                      open={openMenu === "model"}
-                      onOpenChange={setModelOpen}
-                      disabled={modelsLoading}
-                    />
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] text-[var(--text-tertiary)] hidden sm:inline">
-                      {t("chatPage.model")}
-                    </span>
-                    <input
-                      type="text"
-                      value={selectedModel}
-                      onChange={(e) => handleModelInput(e.target.value)}
-                      placeholder={t("chatPage.modelPlaceholder")}
-                      className="text-xs h-7 px-2 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 w-28 sm:w-40 placeholder:text-[var(--text-tertiary)]"
-                    />
-                    {modelsError && (
-                      <span
-                        className="text-[10px] text-[var(--danger)] cursor-pointer"
-                        title={modelsError}
-                        onClick={() => window.location.reload()}
-                      >
-                        {t("chatPage.retry")}
-                      </span>
-                    )}
-                  </div>
-                )}
-                <div ref={mainEffortRef} className="flex items-center gap-1.5 relative">
-                  <span className="text-[11px] text-[var(--text-tertiary)] hidden sm:inline">
-                    {t("chatPage.effort")}
-                  </span>
-                  <button
-                    disabled={!effortOptions.length}
-                    aria-expanded={effortOpen}
-                    onClick={() => setOpenMenu((v) => v === "effort" ? null : "effort")}
-                    className="flex items-center gap-1.5 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors"
-                  >
-                    <span>{activeEffort ? t(`chatPage.reasoning${activeEffort.charAt(0).toUpperCase() + activeEffort.slice(1)}`, { defaultValue: activeEffort }) : t("chatPage.reasoningUnavailable")}</span>
-                    <ChevronDown size={13} className={cn("text-[var(--text-tertiary)] transition-transform shrink-0", effortOpen && "rotate-180")} />
-                  </button>
-                  {effortOpen && (
-                    <FloatingMenu
-                      open={effortOpen}
-                      anchorRef={mainEffortRef}
-                      menuRef={effortMenuRef}
-                      placement="top-end"
-                      gap={6}
-                      className="min-w-[120px] rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] shadow-[var(--shadow-lg)] py-1.5"
-                    >
-                      {effortOptions.map((effort) => {
-                        const label = t(`chatPage.reasoning${effort.charAt(0).toUpperCase() + effort.slice(1)}`, { defaultValue: effort });
-                        const isSelected = effort === activeEffort;
-                        return (
-                          <button
-                            key={effort}
-                            onClick={() => {
-                              handleEffortChange(effort);
-                              setOpenMenu(null);
-                            }}
-                            className={cn(
-                              "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left transition-colors",
-                              isSelected ? "bg-[var(--brand-bg)] text-[var(--brand)]" : "text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
-                            )}
-                          >
-                            <span className="flex-1">{label}</span>
-                            {isSelected && <Check size={13} className="shrink-0 text-[var(--brand)]" />}
-                          </button>
-                        );
-                      })}
-                    </FloatingMenu>
-                  )}
-                </div>
-              </div>
-
-              {/* Pending images */}
-              {pendingImages.length > 0 && (
-                <div className="flex gap-2 mb-2 flex-wrap">
-                  {pendingImages.map((img, i) => (
-                    <div key={i} className="relative inline-block">
-                      <img
-                        src={img}
-                        className="h-16 w-16 object-cover rounded-lg border border-[var(--border)]"
-                        alt=""
-                      />
-                      <button
-                        onClick={() =>
-                          setPendingImages((prev) =>
-                            prev.filter((_, idx) => idx !== i),
-                          )
-                        }
-                        className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-[var(--danger)] text-white hover:bg-[var(--danger-hover)] transition-colors"
-                        aria-label={t("chatPage.removeImage")}
-                      >
-                        <X size={11} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Pending files (documents, text, etc.) */}
-              {pendingFiles.length > 0 && (
-                <div className="flex gap-2 mb-2 flex-wrap">
-                  {pendingFiles.map((f, i) => (
-                    <div key={i} className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] max-w-[200px]">
-                      <FileText size={14} className="shrink-0 text-[var(--accent)]" />
-                      <div className="min-w-0">
-                        <div className="text-xs text-[var(--text-primary)] truncate">{f.name}</div>
-                        <div className="text-[10px] text-[var(--text-tertiary)]">{(f.size / 1024).toFixed(0)}KB</div>
-                      </div>
-                      <button
-                        onClick={() =>
-                          setPendingFiles((prev) =>
-                            prev.filter((_, idx) => idx !== i),
-                          )
-                        }
-                        className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-[var(--danger)] text-white hover:bg-[var(--danger-hover)] transition-colors"
-                        aria-label="Remove file"
-                      >
-                        <X size={11} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Input row */}
-              <div className="flex flex-wrap gap-1.5 items-end sm:flex-nowrap sm:gap-2">
-                <ChatInput
-                  sending={sending}
-                  replaying={replaying}
-                  onSend={handleSend}
-                  onAbort={handleAbort}
-                  onFileUpload={handleFileUpload}
-                  onFilePaste={handleFilePaste}
-                  onDelegateOpen={() => setShowDelegate(true)}
-                  showDelegate={true}
-                  onGoalOpen={() => setGoalComposerOpen(true)}
-                  hasGoal={!!goal}
-                  hasAttachments={pendingImages.length > 0 || pendingFiles.length > 0}
-                  value={draftText}
-                  onValueChange={setDraftText}
-                />
-              </div>
-            </div>
+              agentProfiles={agentProfiles}
+              selectedAgent={selectedAgent}
+              onSelectAgent={handleSelectAgent}
+              isAcp={isAcp}
+              acpCatalogue={acpCatalogue}
+              acpModel={acpModel}
+              onAcpModelChange={handleAcpModelChange}
+              onVerifyAntigravity={onVerifyAntigravity}
+              modelsLoading={modelsLoading}
+              modelsError={modelsError}
+              providerModels={providerModels}
+              selectedModel={selectedModel}
+              selectedProvider={selectedProvider}
+              onModelChange={handleModelChange}
+              onModelInput={handleModelInput}
+              effortOptions={effortOptions}
+              activeEffort={activeEffort}
+              onEffortChange={handleEffortChange}
+              openMenu={openMenu}
+              onOpenMenuChange={setOpenMenu}
+              agentAnchorRef={mainAgentRef}
+              effortAnchorRef={mainEffortRef}
+              agentMenuRef={agentMenuRef}
+              effortMenuRef={effortMenuRef}
+            />
           </>
         ) : (
           /* Empty state */
           <div className="flex-1 flex items-center justify-center px-4">
-            <div className="text-center max-w-md animate-fade-in">
-              <div
-                className="w-16 h-16 rounded-2xl mx-auto mb-4 flex items-center justify-center text-3xl shadow-[var(--shadow-md)]"
-                style={{
-                  background:
-                    "linear-gradient(135deg, var(--brand) 0%, var(--brand-active) 100%)",
-                }}
-              >
+            <div className="text-center max-w-lg w-full animate-fade-in">
+              <div className="w-12 h-12 rounded-2xl mx-auto mb-4 flex items-center justify-center text-2xl bg-[var(--bg-elevated)] border border-[var(--border)] shadow-[var(--shadow-sm)]">
                 🦀
               </div>
-              <h2 className="text-xl font-semibold text-[var(--text-primary)] mb-1">
+              <h2 className="text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)] mb-1.5">
                 {t("chatPage.welcome")}
               </h2>
               <p className="text-sm text-[var(--text-tertiary)] mb-6">
                 {t("chat.welcomeSubtitle")}
               </p>
-              <div className="grid grid-cols-2 gap-2 mb-6">
+              <div className="grid grid-cols-2 gap-2.5 mb-6">
                 {STARTER_PROMPTS.map((p, i) => (
                   <button
                     key={i}
@@ -2365,22 +2052,22 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
                       }, 50);
                     }}
                     className={cn(
-                      "flex items-center gap-2 px-3 py-2.5 rounded-xl text-left",
-                      "bg-[var(--bg-secondary)] border border-[var(--border)]",
-                      "hover:border-[var(--border-strong)] hover:bg-[var(--bg-tertiary)]",
-                      "transition-colors group",
+                      "flex items-center gap-2.5 px-3.5 py-3 rounded-xl text-left",
+                      "bg-[var(--bg-secondary)]/80 border border-[var(--border)]",
+                      "hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)]",
+                      "transition-all group",
                     )}
                   >
-                    <span className="text-[var(--brand)] group-hover:scale-110 transition-transform">
+                    <span className="text-[var(--text-tertiary)] group-hover:text-[var(--brand)] transition-colors">
                       {p.icon}
                     </span>
-                    <span className="text-xs text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
+                    <span className="text-xs font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
                       {t(p.labelKey)}
                     </span>
                   </button>
                 ))}
               </div>
-              <Button variant="brand" onClick={onNewSession}>
+              <Button variant="brand" onClick={onNewSession} className="rounded-xl">
                 <Sparkles size={14} /> {t("chat.startNewConversation")}
               </Button>
             </div>
@@ -2389,6 +2076,7 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
         </div>
 
         <FileBrowser
+                onReference={activeSession ? handleReference : undefined}
         collapsed={!showFiles}
         onToggle={() => setShowFiles((v) => !v)}
         sessionId={activeSession?.session_id || null}
@@ -2479,8 +2167,9 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
       )}
 
       <AgentRunBoard
+        selected={viewingSubAgent}
         tasks={agentRunBoardRuns}
-        onTaskClick={(t) => setViewingSubAgent(t.subId)}
+        onTaskClick={(t) => setViewingSubAgent(id => id === t.subId ? null : t.subId)}
       />
 
       {/* No provider onboarding modal (dismissible so users can still open Settings or ACP Agents) */}
@@ -2503,7 +2192,9 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
           }
         >
           <div className="text-center py-2">
-            <div className="text-4xl mb-3">🔑</div>
+            <div className="w-11 h-11 rounded-2xl mx-auto mb-3 flex items-center justify-center bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--brand)]">
+              <KeyRound size={20} />
+            </div>
             <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
               {t("provider.addProviderDesc", "Add at least one LLM provider to start chatting, or configure an external agent in Agents.")}
             </p>
@@ -2638,13 +2329,10 @@ export default function ChatPage({ visible = true, onActiveSessionChange, onColl
               <Button
                 variant="ghost"
                 onClick={async () => {
-                  const { pendingText, pendingImages: imgs, pendingFiles: files } = localeMismatch;
+                  const { pendingText, pendingImages: imgs, pendingFiles: files, pendingReferences: refs } = localeMismatch;
                   setLocaleMismatch(null);
-                  setDraftText("");
-                  setPendingImages([]);
-                  setPendingFiles([]);
-                  if (activeSession) draftsBySessionRef.current.delete(activeSession.session_id);
-                  await doSend(pendingText, imgs, files);
+                  if (activeSession) consumeDraft(activeSession.session_id, pendingText, imgs, files, refs);
+                  await doSend(pendingText, imgs, files, refs);
                 }}
               >
                 {t("localeMismatch.keep")}

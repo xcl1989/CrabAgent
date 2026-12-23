@@ -54,8 +54,46 @@ function finalizeStreamingThinking(messages: ChatMessage[]): void {
   }
 }
 
+// Old rows only have the exact transport marker. New rows also identify the
+// call, so two parallel reads of the same tool cannot swap screenshots.
+function toolVisual(blocks: unknown) {
+  if (!Array.isArray(blocks) || blocks.length < 2 || blocks[0]?.type !== "text" ||
+      !blocks.slice(1).every(b => b?.type === "image_url")) return;
+  const match = /^Visual output returned by tool `([^`\n]+)`\. Inspect it directly\.$/.exec(blocks[0].text);
+  if (!match) return;
+  const urls = blocks.slice(1).map(b => b.image_url?.url).filter((u): u is string =>
+    typeof u === "string" && /^data:image\//i.test(u));
+  return { name: match[1], callId: blocks[0].visual_call_id as string | undefined, urls };
+}
+
+function linkVisual(rows: ChatMessage[], visual: NonNullable<ReturnType<typeof toolVisual>>, messageId?: number) {
+  const { name, callId, urls } = visual;
+  if (!urls.length && !messageId) return;
+  let target = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.role === "user" || row.role === "assistant") break;
+    if (row.role !== "tool_result" || row.tool_name !== name || row.toolVisual) continue;
+    if (callId && row.tool_call_id !== callId) continue;
+    // Legacy text reads have no image block. Never attach an old screenshot to one.
+    if (!callId && name === "read" && !row.content.startsWith("[Image file:")) continue;
+    if (!callId && target >= 0) return; // ambiguous: do not guess
+    target = i;
+    if (callId) break;
+  }
+  if (target >= 0) rows[target] = { ...rows[target], toolVisual: urls.length ? { urls } : { messageId } };
+}
+
 export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): ChatMessage[] {
   const updated = [...messages];
+
+  if (event.type === "message_created") {
+    const msg = event.data.message as { role?: string; internal?: boolean; content?: unknown } | undefined;
+    const visual = msg?.internal && msg.role === "user" && toolVisual(msg.content);
+    if (!visual) return messages;
+    linkVisual(updated, visual);
+    return updated;
+  }
 
   if (event.type === "memory_references") {
     const { anchor_id, keys } = event.data;
@@ -112,10 +150,15 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
 
   if (event.type === "thinking_delta") {
     const text = (event.data.text as string) || "";
-    if (appendToLast(updated, (m) => m.role === "thinking", text)) {
+    if (appendToLast(updated, (m) => m.role === "thinking" && !!m.isStreaming, text)) {
       return updated;
     }
     updated.push({ id: `t-${Date.now()}`, role: "thinking", content: text, isStreaming: true });
+    return updated;
+  }
+
+  if (event.type === "thinking_done") {
+    finalizeStreamingThinking(updated);
     return updated;
   }
 
@@ -513,40 +556,11 @@ export function sseEventToMessages(event: SSEEvent, messages: ChatMessage[]): Ch
     return messages;
   }
 
-  if (event.type === "sub_agent_tool_call") {
-    const subId = (event.data.sub_agent_id as string) || "";
-    const name = (event.data.name as string) || "";
-    const args = JSON.stringify(event.data.arguments || {});
-    const idx = updated.findIndex(m => m.sub_agent_id === subId && m.role === "sub_agent");
+  if (event.type === "sub_agent_error") {
+    const idx = updated.findIndex(m => m.role === "sub_agent" && m.sub_agent_id === event.data.sub_agent_id);
     if (idx < 0) return messages;
-    updated[idx] = { ...updated[idx], content: updated[idx].content + `\n→ ${name}(${args.slice(0, 120)})\n` };
-    return updated;
-  }
-
-  if (event.type === "sub_agent_tool_result") {
-    const subId = (event.data.sub_agent_id as string) || "";
-    const name = (event.data.name as string) || "";
-    const result = (event.data.result as string) || "";
-    const idx = updated.findIndex(m => m.sub_agent_id === subId && m.role === "sub_agent");
-    if (idx < 0) return messages;
-    updated[idx] = { ...updated[idx], content: updated[idx].content + `\n← ${name}: ${result.slice(0, 200)}${result.length > 200 ? "..." : ""}\n` };
-    return updated;
-  }
-
-  if (event.type === "sub_agent_end") {
-    const subId = (event.data.sub_agent_id as string) || "";
-    const resultText = (event.data.result as string) || "";
-    const idx = updated.findIndex(m => m.sub_agent_id === subId && m.role === "sub_agent");
-    if (idx < 0) return messages;
-    updated[idx] = {
-      ...updated[idx],
-      content: resultText || updated[idx].content || "(sub-agent produced no output)",
-      sub_agent_elapsed: event.data.elapsed as number,
-      sub_agent_tokens: event.data.tokens as number,
-      sub_agent_iterations: event.data.iterations as number,
-      sub_agent_task: (event.data.task as string) || updated[idx].sub_agent_task || "",
-      sub_agent_model: (event.data.model as string) || updated[idx].sub_agent_model || "",
-    };
+    const error = String(event.data.error || "Unknown error");
+    updated[idx] = {...updated[idx], sub_agent_error: error, content: error};
     return updated;
   }
 
@@ -649,6 +663,11 @@ export function dbMessagesToChat(msgs: Message[]): ChatMessage[] {
             totalCached: raw.total_cached || undefined,
             totalCompletion: raw.total_completion || undefined,
             totalConsumed: raw.total_consumed || undefined,
+            lastPrompt: raw.last_prompt || undefined,
+            lastCached: raw.last_cached ?? undefined,
+            lastCompletion: raw.last_completion ?? undefined,
+            changes: raw.molt_changes,
+            toolCount: raw.tool_count,
           },
         });
       } catch {
@@ -737,7 +756,8 @@ export function dbMessagesToChat(msgs: Message[]): ChatMessage[] {
             id: `db-${m.id}`,
             role: "sub_agent",
             content: data.detail || data.text,
-            sub_agent_id: subId,
+            sub_agent_id: data.sub_agent_id || subId,
+            sub_agent_error: data.error,
             sub_agent_name: data.agent_name || m.name || "",
             sub_agent_display: data.display_name || data.agent_name || m.name || "",
             sub_agent_elapsed: data.elapsed,
@@ -791,6 +811,11 @@ export function dbMessagesToChat(msgs: Message[]): ChatMessage[] {
         if (Array.isArray(blocks)) {
           const textBlock = blocks.find((b: { type: string }) => b.type === "text");
           const imageBlocks = blocks.filter((b: { type: string }) => b.type === "image_url");
+          const visual = toolVisual(blocks);
+          if (visual) {
+            linkVisual(result, visual, m.has_images ? m.id : undefined);
+            continue;
+          }
           if (textBlock) base.content = textBlock.text || "";
           if (imageBlocks.length > 0) {
             const urls = imageBlocks.map((b: { image_url?: { url?: string } }) => b.image_url?.url || "");
@@ -860,8 +885,11 @@ function sameMessagePayload(a: ChatMessage, b: ChatMessage): boolean {
     a.args_summary !== b.args_summary ||
     a.confirmed !== b.confirmed ||
     Boolean(a.lazy_images) !== Boolean(b.lazy_images) ||
+    a.toolVisual?.messageId !== b.toolVisual?.messageId ||
+    !shallowStringArrayEqual(a.toolVisual?.urls, b.toolVisual?.urls) ||
     a.db_message_id !== b.db_message_id ||
     a.sub_agent_id !== b.sub_agent_id ||
+    a.sub_agent_error !== b.sub_agent_error ||
     a.sub_agent_elapsed !== b.sub_agent_elapsed ||
     a.sub_agent_tokens !== b.sub_agent_tokens ||
     a.sub_agent_iterations !== b.sub_agent_iterations ||

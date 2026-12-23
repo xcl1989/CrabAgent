@@ -1,3 +1,4 @@
+import {stepLabel} from "../lib/agentPresentation";
 import { useCallback, useState } from "react";
 import { SSEEvent } from "../api/events";
 import { TaskInfo } from "../components/AgentRunBoard.types";
@@ -6,6 +7,7 @@ export function useAgentRunBoard() {
   const [agentRunBoardRuns, setAgentRunBoardRuns] = useState<TaskInfo[]>([]);
 
   const handleAgentRunBoardEvent = useCallback((event: SSEEvent) => {
+    if (event.type === "agent_start") setAgentRunBoardRuns([]);
     if (event.type === "sub_agent_start") {
       const subId = (event.data.sub_agent_id as string) || "";
       const name = (event.data.agent_name as string) || "";
@@ -30,7 +32,7 @@ export function useAgentRunBoard() {
 
     if (event.type === "sub_agent_tool_call") {
       const subId = (event.data.sub_agent_id as string) || "";
-      setAgentRunBoardRuns((prev) => prev.map((t) => (t.subId === subId ? { ...t, toolCalls: t.toolCalls + 1 } : t)));
+      setAgentRunBoardRuns((prev) => prev.map((t) => (t.subId === subId ? { ...t, activity: stepLabel(String(event.data.name || ""), (event.data.arguments || {}) as Record<string,unknown>), toolCalls: t.toolCalls + 1 } : t)));
     }
 
     if (event.type === "sub_agent_end") {

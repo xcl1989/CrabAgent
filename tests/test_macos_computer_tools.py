@@ -711,3 +711,39 @@ async def test_macos_act_returns_fresh_screenshot_instead_of_error_when_screen_c
     out = json.loads(raw_out)
     assert out["ok"] is True
     assert calls[-2:] == ["macos_observe_visual", "macos_act"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_slow_key_revalidates_without_renewing_coordinates(monkeypatch, batch):
+    ctx = context()
+    stamp = (7, 42, macos_computer.time.monotonic() - 39)
+    ctx.metadata["_macos_batch_observation"] = stamp
+    calls = []
+
+    async def bridge(command, payload, context=None):
+        calls.append(command)
+        return {"ok": True, "windows": [{"windowId": 7, "pid": 42}]}
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    if batch:
+        await macos_computer.macos_act(7, 42, [{"type": "key", "key": "cmd+k"}], context=ctx, observe_after=False)
+    else:
+        await macos_computer.macos_key(7, "cmd+k", ctx)
+    assert calls == ["macos_windows", "macos_act" if batch else "macos_key"]
+    assert ctx.metadata["_macos_batch_observation"] == stamp
+    with pytest.raises(RuntimeError, match="STALE_OBSERVATION"):
+        macos_computer._input_preconditions(ctx, 7, 42)
+
+
+@pytest.mark.parametrize("age", [35, 95])
+async def test_slow_key_rejects_replaced_window_or_expired_grace(monkeypatch, age):
+    ctx = context()
+    ctx.metadata["_macos_batch_observation"] = (7, 42, macos_computer.time.monotonic() - age)
+
+    async def bridge(command, payload, context=None):
+        assert command == "macos_windows" and age == 35
+        return {"ok": True, "windows": [{"windowId": 7, "pid": 99}]}
+
+    monkeypatch.setattr(macos_computer, "_call_bridge", bridge)
+    with pytest.raises(RuntimeError, match="STALE_OBSERVATION"):
+        await macos_computer.macos_key(7, "cmd+k", ctx)

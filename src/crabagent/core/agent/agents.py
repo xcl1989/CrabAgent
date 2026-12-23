@@ -719,6 +719,8 @@ async def spawn_sub_agent(
         "sub_agent_id": sub_id,
     }
     if not background:
+        if "_turn_changes" in parent_context.metadata:
+            sub_context.metadata["_turn_changes"] = parent_context.metadata["_turn_changes"]
         gate = parent_context.metadata.get("_voice_control") or parent_context.metadata.get("_voice_parent")
         if gate:
             sub_context.metadata["_voice_parent"] = gate
@@ -1048,6 +1050,7 @@ async def spawn_sub_agent(
             {
                 "text": last_text,
                 "detail": detail_str,
+                "sub_agent_id": sub_id,
                 "agent_name": agent_name,
                 "display_name": agent_def["display_name"],
                 "elapsed": elapsed,
@@ -1139,6 +1142,19 @@ async def spawn_sub_agent(
                 },
             )
         )
+        if not background:
+            failed_card = {
+                "sub_agent_id": sub_id,
+                "agent_name": agent_name,
+                "display_name": agent_def["display_name"],
+                "task": task[:200],
+                "text": str(e)[:1000],
+                "error": str(e)[:1000] or "Agent failed",
+                "elapsed": error_elapsed,
+            }
+            parent_context.metadata.setdefault("_pending_sub_agent_messages", []).append(
+                {"role": "sub_agent", "name": agent_name, "content": _json.dumps(failed_card, ensure_ascii=False)}
+            )
         if sub_id in _running_sub_agents:
             _running_sub_agents[sub_id].update({"status": "error"})
         error = f"Error: sub-agent '{agent_name}' failed: {e}"

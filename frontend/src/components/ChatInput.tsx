@@ -1,6 +1,7 @@
-import { memo, useState, useRef, useCallback } from "react";
+import { memo, useState, useRef, useCallback, type ReactNode } from "react";
 import { ArrowUp, Square, Paperclip, Bot, Target } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { cn } from "../lib/cn";
 import { Button, Textarea } from "./ui";
 
 interface Props {
@@ -18,6 +19,10 @@ interface Props {
   /** Optional controlled draft value (e.g. per-session draft persistence) */
   value?: string;
   onValueChange?: (value: string) => void;
+  /** Optional slots embedded inside the unified composer card */
+  topSlot?: ReactNode;
+  toolbarLeft?: ReactNode;
+  toolbarRight?: ReactNode;
 }
 
 function ChatInputBase({
@@ -34,6 +39,9 @@ function ChatInputBase({
   hasAttachments = false,
   value,
   onValueChange,
+  topSlot,
+  toolbarLeft,
+  toolbarRight,
 }: Props) {
   const { t } = useTranslation();
   const [internalInput, setInternalInput] = useState("");
@@ -71,45 +79,13 @@ function ChatInputBase({
     [handleSend],
   );
 
+  const iconBtnClass =
+    "h-7 w-7 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/80 border-transparent shadow-none";
+
   return (
-    <>
-      <Button
-        size="icon"
-        variant="outline"
-        onClick={onFileUpload}
-        disabled={sending || replaying}
-        title={t("chat.attachFile")}
-        aria-label={t("chat.attachFile")}
-        className="h-9 w-9 sm:h-10 sm:w-10"
-      >
-        <Paperclip size={15} />
-      </Button>
-      {onGoalOpen && (
-        <Button
-          size="icon"
-          variant="outline"
-          onClick={onGoalOpen}
-          disabled={sending || replaying}
-          title={hasGoal ? "管理目标" : "创建目标"}
-          aria-label={hasGoal ? "管理目标" : "创建目标"}
-          className={`h-9 w-9 sm:h-10 sm:w-10 ${hasGoal ? "text-[var(--brand)] border-[var(--brand)]/40" : ""}`}
-        >
-          <Target size={15} />
-        </Button>
-      )}
-      {showDelegate && (
-        <Button
-          size="icon"
-          variant="outline"
-          onClick={onDelegateOpen}
-          disabled={sending || replaying}
-          title={t("chat.delegate")}
-          aria-label={t("chat.delegate")}
-          className="flex h-9 w-9 sm:h-10 sm:w-10 text-[var(--accent-2)] hover:text-[var(--accent-2)] hover:bg-[var(--accent-2-bg)] border-[var(--border)]"
-        >
-          <Bot size={15} />
-        </Button>
-      )}
+    <div className="chat-composer-card w-full min-w-0 flex flex-col">
+      {topSlot && <div className="px-3.5 pt-3 pb-0.5">{topSlot}</div>}
+
       <Textarea
         value={input}
         onChange={(e) => setInput(e.target.value)}
@@ -128,33 +104,89 @@ function ChatInputBase({
         autoGrow
         minRows={1}
         maxRows={6}
-        wrapperClassName="order-first basis-full sm:order-none sm:basis-auto sm:flex-1"
-        className="min-h-[36px] sm:min-h-[40px]"
+        wrapperClassName="w-full min-w-0"
+        className="min-h-[42px] px-4 pt-3 pb-1.5 border-0! bg-transparent! focus:bg-transparent! focus:ring-0! text-[14px] leading-relaxed"
       />
-      {sending ? (
-        <Button
-          variant="danger"
-          onClick={onAbort}
-          className="h-9 w-9 sm:h-10 sm:w-10"
-          size="icon"
-          title={t("common.stop")}
-          aria-label={t("common.stop")}
-        >
-          <Square size={14} fill="currentColor" />
-        </Button>
-      ) : null}
-      <Button
-        variant="brand"
-        onClick={handleSend}
-        disabled={!canSend}
-        className="h-9 w-9 sm:h-10 sm:w-10 shrink-0 ml-auto sm:ml-0"
-        size="icon"
-        title={t("common.send")}
-        aria-label={t("common.send")}
-      >
-        <ArrowUp size={16} />
-      </Button>
-    </>
+
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 pb-2.5 pt-1">
+        <div className="flex items-center gap-0.5 flex-wrap min-w-0">
+          <Button
+            size="icon"
+            variant="ghost"
+            onClick={onFileUpload}
+            disabled={sending || replaying}
+            title={t("chat.attachFile")}
+            aria-label={t("chat.attachFile")}
+            className={iconBtnClass}
+          >
+            <Paperclip size={15} />
+          </Button>
+          {onGoalOpen && (
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={onGoalOpen}
+              disabled={sending || replaying}
+              title={hasGoal ? "管理目标" : "创建目标"}
+              aria-label={hasGoal ? "管理目标" : "创建目标"}
+              className={cn(iconBtnClass, hasGoal && "text-[var(--brand)] bg-[var(--brand-bg)]")}
+            >
+              <Target size={15} />
+            </Button>
+          )}
+          {showDelegate && (
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={onDelegateOpen}
+              disabled={sending || replaying}
+              title={t("chat.delegate")}
+              aria-label={t("chat.delegate")}
+              className={cn(iconBtnClass, "hover:text-[var(--accent-2)] hover:bg-[var(--accent-2-bg)]")}
+            >
+              <Bot size={15} />
+            </Button>
+          )}
+          {toolbarLeft && (
+            <>
+              <span className="h-3.5 w-px bg-[var(--border)] mx-1 hidden sm:inline-block shrink-0" />
+              <div className="flex items-center gap-0.5 flex-wrap min-w-0">
+                {toolbarLeft}
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 ml-auto shrink-0">
+          {toolbarRight}
+          {sending ? (
+            <Button
+              variant="danger"
+              onClick={onAbort}
+              className="h-8 w-8 rounded-full!"
+              size="icon"
+              title={t("common.stop")}
+              aria-label={t("common.stop")}
+            >
+              <Square size={11} fill="currentColor" />
+            </Button>
+          ) : null}
+          {(!sending || canSend) && (
+            <Button
+              variant="brand"
+              onClick={handleSend}
+              disabled={!canSend}
+              className="h-8 w-8 rounded-full! shrink-0"
+              size="icon"
+              title={t("common.send")}
+              aria-label={t("common.send")}
+            >
+              <ArrowUp size={15} strokeWidth={2.25} />
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 

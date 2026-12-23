@@ -1,0 +1,30 @@
+.management-header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  min-width: 0; min-height: 60px; padding: 12px 20px; flex-shrink: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-secondary); color: var(--text-primary);
+}
+.management-header__identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.management-header__icon { display: flex; color: var(--brand); flex: none; }
+.management-header__title { font-size: 16px; line-height: 1.35; font-weight: 600; }
+.management-header__actions { display: flex; flex: 1 1 auto; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.management-header__actions > [role="status"] { line-height: 1.5; }
+@media (max-width: 640px) {
+  .management-header { padding: 10px 16px; }
+  .management-header__actions { justify-content: flex-start; }
+}
+
+.management-header__title { min-width: 0; overflow-wrap: anywhere; }
+.management-header__icon { align-self: center; }
+.management-header__actions > * { max-width: 100%; }
+.management-header :is(button, select, input):focus-visible {
+  outline: 2px solid var(--brand); outline-offset: 2px;
+}
+.management-header.management-header--compact {
+  padding: 8px 4px; min-height: 48px; gap: 8px; border: none;
+}
+.management-header--compact .management-header__actions { justify-content: space-between; }
+@media (max-width: 480px) {
+  .management-header:not(.management-header--compact) .management-header__actions { flex-basis: 100%; }
+  .management-header__actions button { min-height: 32px; }
+}

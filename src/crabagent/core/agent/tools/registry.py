@@ -157,7 +157,7 @@ class ToolRegistry:
         try:
             from pathlib import Path as _Path
 
-            resolved = _Path(raw).resolve()
+            resolved = (context.workspace / _Path(raw).expanduser()).resolve()
             ws = context.workspace.resolve()
             rel = str(resolved.relative_to(ws))
         except (ValueError, Exception):
@@ -171,7 +171,10 @@ class ToolRegistry:
         # Copy the file content NOW (before the tool modifies it)
         import shutil
 
-        staging = ws / ".crabagent" / "molts" / "_staging"
+        from uuid import uuid4
+
+        stage_id = context.metadata.setdefault("_molt_stage", uuid4().hex)
+        staging = ws / ".crabagent" / "molts" / ("_staging_" + stage_id)
         src = ws / rel
         if src.exists() and src.is_file():
             try:
@@ -197,7 +200,7 @@ class ToolRegistry:
         files = sorted(pending)
         desc = f"Before: {', '.join(files[:3])}" + (f" +{len(files) - 3} more" if len(files) > 3 else "")
         ws = context.workspace.resolve()
-        staging = ws / ".crabagent" / "molts" / "_staging"
+        staging = ws / ".crabagent" / "molts" / ("_staging_" + context.metadata.pop("_molt_stage"))
 
         # Check if any staged files exist
         staged_files = []
@@ -283,6 +286,7 @@ class ToolRegistry:
                     file_count=len(snap["files"]),
                     workspace=str(ws),
                 )
+                context.metadata["_turn_molt_id"] = mid
                 await prune_molts(workspace=ws)
         except Exception:
             logger.warning(

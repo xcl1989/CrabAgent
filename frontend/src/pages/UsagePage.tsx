@@ -176,9 +176,9 @@ export default function UsagePage() {
           </div>
         </header>
 
-        <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-primary)] py-2">
-          <div className="flex w-full sm:w-fit gap-1 p-1 rounded-xl bg-[var(--bg-tertiary)]">
-          {rangeOptions.map((option) => <button key={option.days} aria-pressed={days === option.days} onClick={() => setDays(option.days)} className={cn("flex-1 sm:flex-none px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors", days === option.days ? "bg-[var(--bg-secondary)] text-[var(--text-primary)] shadow-sm" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]")}>{option.label}</button>)}
+        <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-primary)]/92 backdrop-blur-md py-2">
+          <div className="flex w-full sm:w-fit gap-0.5 p-1 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)]">
+          {rangeOptions.map((option) => <button key={option.days} aria-pressed={days === option.days} onClick={() => setDays(option.days)} className={cn("flex-1 sm:flex-none px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all", days === option.days ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]")}>{option.label}</button>)}
           </div>
           {!loading && !loadError && !!overview?.total_calls && <nav aria-label={t("usage.title")} className="flex max-w-full gap-1 overflow-auto">
             {sections.map(([label, target]) => <button key={label} className="shrink-0 rounded-md px-2 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--brand-bg)] hover:text-[var(--brand)] focus-visible:ring-2 focus-visible:ring-[var(--brand)]"

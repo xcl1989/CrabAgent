@@ -5,6 +5,74 @@ export type Theme = "light" | "dark";
 export type ThemeMode = Theme | "system";
 export const DEFAULT_COLORS = {
   "light": {
+    "bg-primary": "#faf9f7",
+    "bg-secondary": "#f3f2ee",
+    "bg-tertiary": "#eae8e2",
+    "bg-elevated": "#ffffff",
+    "text-primary": "#1c1b19",
+    "text-secondary": "#68655e",
+    "text-tertiary": "#706c64",
+    "text-on-accent": "#ffffff",
+    "text-on-brand": "#ffffff",
+    "border": "#e5e2da",
+    "border-subtle": "#eeece6",
+    "border-strong": "#d1cdc3",
+    "brand": "#2b9489",
+    "brand-hover": "#36ab9f",
+    "brand-active": "#217a71",
+    "accent": "#2563eb",
+    "accent-hover": "#3b82f6",
+    "accent-2": "#7c5cbf",
+    "accent-2-hover": "#9172d4",
+    "success": "#3d8b5f",
+    "warning": "#c28524",
+    "danger": "#c94f4d",
+    "danger-hover": "#d86563",
+    "agent-researcher": "#3b78b5",
+    "agent-analyst": "#7c5cbf",
+    "agent-coder": "#3d8b5f",
+    "agent-writer": "#c97a16",
+    "agent-plan_creater": "#0e8ba8",
+    "code-bg": "#f4f3ef",
+    "code-border": "#e5e2da",
+  },
+  "dark": {
+    "bg-primary": "#141413",
+    "bg-secondary": "#1a1918",
+    "bg-tertiary": "#21201e",
+    "bg-elevated": "#292825",
+    "text-primary": "#f2f0ec",
+    "text-secondary": "#9c9890",
+    "text-tertiary": "#a09b92",
+    "text-on-accent": "#ffffff",
+    "text-on-brand": "#ffffff",
+    "border": "#2b2926",
+    "border-subtle": "#21201d",
+    "border-strong": "#3b3834",
+    "brand": "#3aafa3",
+    "brand-hover": "#49c2b5",
+    "brand-active": "#2d9288",
+    "accent": "#60a5fa",
+    "accent-hover": "#7cb8fc",
+    "accent-2": "#a78bfa",
+    "accent-2-hover": "#bda6fc",
+    "success": "#52b788",
+    "warning": "#e2a94b",
+    "danger": "#e66a6a",
+    "danger-hover": "#f08080",
+    "agent-researcher": "#6ba0d8",
+    "agent-analyst": "#a78bfa",
+    "agent-coder": "#52b788",
+    "agent-writer": "#e5a93c",
+    "agent-plan_creater": "#38bdf8",
+    "code-bg": "#10100f",
+    "code-border": "#252421",
+  }
+} as const;
+
+/** 旧版经典暖棕配色预设，保留供偏爱老版配色的用户一键切换 */
+export const CLASSIC_WARM_COLORS = {
+  "light": {
     "bg-primary": "#f8f2e7",
     "bg-secondary": "#fffcf5",
     "bg-tertiary": "#f0e6d2",
@@ -35,7 +103,6 @@ export const DEFAULT_COLORS = {
     "agent-plan_creater": "#0f92b5",
     "code-bg": "#f5edda",
     "code-border": "#e4d5bc",
- 
   },
   "dark": {
     "bg-primary": "#221b14",
@@ -68,7 +135,6 @@ export const DEFAULT_COLORS = {
     "agent-plan_creater": "#2cc4de",
     "code-bg": "#191309",
     "code-border": "#332a20",
- 
   }
 } as const;
 export type ColorKey = keyof typeof DEFAULT_COLORS.light;

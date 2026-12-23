@@ -1,3 +1,4 @@
+import { ManagementHeader } from "./ManagementHeader";
 import { ListSearch } from "./ListSearch";
 import MemoryHealth from "../components/MemoryHealth";
 import MemoryHistory from "../components/MemoryHistory";
@@ -394,10 +395,7 @@ export default function MemoryPage() {
   return (
     <div className="h-full flex flex-col overflow-auto bg-[var(--bg-primary)] text-[var(--text-primary)]">
       {/* Header */}
-      <div className="flex flex-wrap items-center gap-2 px-4 py-3 shrink-0 border-b border-[var(--border)] bg-[var(--bg-secondary)]">
-        <Brain size={19} className="text-[var(--brand)]" />
-        <h1 className="text-base font-semibold">{t("memory.title")}</h1>
-        <div className="flex-1" />
+      <ManagementHeader title={t("memory.title")} icon={<Brain size={18} />}>
         <span className="text-xs text-[var(--text-tertiary)]" role="status">
           {statusError ? "无法获取整理状态，将自动重试" : consolidation?.status === "running" ?
             `整理中：${({ starting: "准备", configuring: "配置", embedding: "分析记忆", matching: "匹配候选", deciding: "模型判断", merging: "保存结果" } as Record<string, string>)[consolidation.progress?.stage || ""] || "处理中"}${consolidation.progress?.total ? ` ${consolidation.progress.completed || 0}/${consolidation.progress.total}` : ""}（可切换页面）` :
@@ -418,7 +416,7 @@ export default function MemoryPage() {
           try { setArchives(await listMemoryArchives()); setArchiveName(""); setArchiveEntries([]); setShowArchives(true); }
           catch { toast.error("无法加载记忆归档"); }
         }}>归档与恢复</Button>
-      </div>
+      </ManagementHeader>
 
       {historyEntry && <MemoryHistory entry={historyEntry} entries={entries} close={() => setHistoryEntry(null)} refresh={() => void fetchEntries()} />}
       {preview && <MemoryPreview agents={allAgentNames} workspaces={workspaces.map(w => w.workspace)}
@@ -432,13 +430,13 @@ export default function MemoryPage() {
         }} />}
 
       <div className="flex flex-1 flex-col lg:min-h-0 lg:flex-row">
-        <nav aria-label="记忆分类" className="flex shrink-0 gap-1 overflow-x-auto border-[var(--border)] bg-[var(--bg-secondary)] p-3 lg:w-56 lg:flex-col lg:border-r lg:pt-5">
+        <nav aria-label="记忆分类" className="flex shrink-0 gap-1 overflow-x-auto border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 lg:w-56 lg:flex-col lg:border-r lg:pt-4">
           {(Object.keys(TAB_KEYS) as MemoryTab[]).map(tabId => {
             const Icon = TAB_ICONS[tabId];
             return <button key={tabId} aria-pressed={tab === tabId} onClick={() => setTab(tabId)}
-              className="flex shrink-0 items-center gap-2 rounded-lg px-3 py-2.5 text-left text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] aria-pressed:bg-[var(--brand-bg)] aria-pressed:font-semibold aria-pressed:text-[var(--brand)]">
-              <Icon size={16} className="shrink-0" />{tabId === "all" ? "全部记忆" : t(TAB_KEYS[tabId])}
-              {tabId !== "review" && <span className="ml-auto text-xs tabular-nums">{lists[tabId].length}</span>}
+              className="flex shrink-0 items-center gap-2 rounded-lg border border-transparent px-3 py-2 text-left text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]/70 aria-pressed:border-[var(--border-subtle)] aria-pressed:bg-[var(--bg-elevated)] aria-pressed:font-medium aria-pressed:text-[var(--text-primary)] aria-pressed:shadow-[var(--shadow-sm)] transition-all">
+              <Icon size={15} className="shrink-0" />{tabId === "all" ? "全部记忆" : t(TAB_KEYS[tabId])}
+              {tabId !== "review" && <span className="ml-auto text-xs tabular-nums text-[var(--text-tertiary)]">{lists[tabId].length}</span>}
             </button>;
           })}
           <div className="mt-auto hidden border-t border-[var(--border)] px-3 py-4 text-xs text-[var(--text-secondary)] lg:block">

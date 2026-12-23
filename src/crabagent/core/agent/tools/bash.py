@@ -1,12 +1,14 @@
 import asyncio
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any
 
+from crabagent.core.agent.tools.path_utils import get_workspace_root, resolve_tool_path
 from crabagent.core.agent.tools.registry import registry
 from crabagent.core.agent.tools.sandbox import truncate_output, validate_command
 from crabagent.core.agent.tools.text_encoding import StreamDecoder, windows_output_encoding
@@ -40,6 +42,19 @@ def _build_subprocess_kwargs(workdir: str | None = None) -> dict:
     else:
         kwargs["start_new_session"] = True
     return kwargs
+
+
+def _with_profile(command: str, workdir: str | None) -> str:
+    """Restore the requested cwd after sourcing profiles that may run cd."""
+    profile = (
+        "export SHELL=$(echo $SHELL 2>/dev/null || echo /bin/sh); "
+        "[ -f ~/.zprofile ] && . ~/.zprofile; "
+        "[ -f ~/.bash_profile ] && . ~/.bash_profile; "
+        "[ -f ~/.profile ] && . ~/.profile; "
+    )
+    if workdir:
+        profile += f"cd {shlex.quote(workdir)} || exit 1; "
+    return profile + command
 
 
 def _get_subprocess_env() -> dict[str, str]:
@@ -95,7 +110,7 @@ else:
             },
             "workdir": {
                 "type": "string",
-                "description": "Working directory for the command. Default: current directory.",
+                "description": "Defaults to the session workspace. Relative paths are resolved from that workspace.",
             },
             "timeout": {
                 "type": "integer",
@@ -138,21 +153,19 @@ async def bash_command(
         else:
             return block_reason
 
+    # Never silently fall back to the server cwd for a malformed workspace.
+    if getattr(context, "workspace", None) and get_workspace_root(context) is None:
+        return f"Error: invalid workspace: {context.workspace}"
+    directory, error = resolve_tool_path(workdir or ".", context)
+    if error:
+        return error
+    if directory is None or not directory.is_dir():
+        return f"Error: working directory does not exist or is not a directory: {directory}"
+    workdir = str(directory)
     if background:
         return await _run_background(command, workdir, context)
 
-    # On Unix, source user profile to get correct PATH (homebrew, etc.)
-    # On Windows, profiles don't apply — just run the command directly.
-    if IS_WINDOWS:
-        full_command = command
-    else:
-        _profile_cmd = (
-            "export SHELL=$(echo $SHELL 2>/dev/null || echo /bin/sh); "
-            "[ -f ~/.zprofile ] && . ~/.zprofile; "
-            "[ -f ~/.bash_profile ] && . ~/.bash_profile; "
-            "[ -f ~/.profile ] && . ~/.profile; "
-        )
-        full_command = _profile_cmd + command
+    full_command = command if IS_WINDOWS else _with_profile(command, workdir)
 
     try:
         proc = await asyncio.create_subprocess_shell(
@@ -451,13 +464,8 @@ async def _run_background(
         shell_executable = "powershell"
         shell_prefix = ["-NoProfile", "-Command", wrapped]
     else:
-        _profile_cmd = (
-            "export SHELL=$(echo $SHELL 2>/dev/null || echo /bin/sh); "
-            "[ -f ~/.zprofile ] && . ~/.zprofile; "
-            "[ -f ~/.bash_profile ] && . ~/.bash_profile; "
-            "[ -f ~/.profile ] && . ~/.profile; "
-        )
-        wrapped = f"nohup {_profile_cmd} {command} > {log_file} 2>&1 & echo $!"
+        script = _with_profile(command, workdir)
+        wrapped = f"nohup /bin/sh -c {shlex.quote(script)} > {shlex.quote(log_file)} 2>&1 & echo $!"
         shell_executable = None
         shell_prefix = None
 

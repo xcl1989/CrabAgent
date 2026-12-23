@@ -492,6 +492,11 @@ class TestSpawnSubAgent:
         all_subs = agents_module.get_all_session_subs("sess-1")
         assert len(all_subs) == 1
         assert next(iter(all_subs.values()))["status"] == "error"
+        import json
+
+        card = json.loads(parent.metadata["_pending_sub_agent_messages"][0]["content"])
+        assert card["sub_agent_id"] in all_subs
+        assert card["error"] == "sub failed"
 
     @pytest.mark.asyncio
     async def test_spawn_sub_agent_failure_persists_lesson_with_workspace_scope(

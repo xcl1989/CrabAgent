@@ -392,3 +392,45 @@ async def test_stream_output_preserves_split_utf8_and_terminal_controls(monkeypa
     assert "".join(stdout) == raw.decode("utf-8")
     assert "".join(text for text, _ in events) == raw.decode("utf-8")
     assert all(call_id == "call-1" for _, call_id in events)
+
+
+class TestBashWorkspace:
+    async def test_concurrent_workspaces(self, tmp_path):
+        original = Path.cwd()
+        contexts = []
+        for name in ('first', 'second'):
+            root = tmp_path / name
+            root.mkdir()
+            (root / 'ROADMAP.md').write_text(name)
+            contexts.append(AgentContext(workspace=root))
+        command = 'type ROADMAP.md' if os.name == 'nt' else 'cat ROADMAP.md'
+        results = await asyncio.gather(*(bash_command(command, context=c) for c in contexts))
+        assert [r.strip() for r in results] == ['first', 'second']
+        assert Path.cwd() == original
+
+    @pytest.mark.parametrize('absolute', [False, True])
+    async def test_explicit_directory(self, tmp_path, absolute):
+        sub = tmp_path / 'sub dir'
+        sub.mkdir()
+        workdir = str(sub) if absolute else sub.name
+        ctx = AgentContext(workspace=tmp_path)
+        result = await bash_command('cd' if os.name == 'nt' else 'pwd', workdir=workdir, context=ctx)
+        assert Path(result.strip()).resolve() == sub.resolve()
+
+    @pytest.mark.parametrize('background', [False, True])
+    async def test_missing_workspace(self, tmp_path, background):
+        ctx = AgentContext(workspace=tmp_path / 'missing')
+        result = await bash_command('echo unexpected', background=background, context=ctx)
+        assert 'Error:' in result and str(ctx.workspace) in result
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Unix shell profiles')
+    @pytest.mark.parametrize('background', [False, True])
+    async def test_profile_cannot_change_directory(self, tmp_path, monkeypatch, background):
+        root = tmp_path / "project's folder"
+        root.mkdir()
+        monkeypatch.setenv('HOME', str(tmp_path))
+        monkeypatch.setattr(bash_tool.tempfile, 'gettempdir', lambda: str(tmp_path))
+        (tmp_path / '.profile').write_text('cd "$HOME"\n')
+        result = await bash_command('pwd > actual.txt', background=background, context=AgentContext(workspace=root))
+        assert (root / 'actual.txt').exists(), result
+        assert Path((root / 'actual.txt').read_text().strip()).resolve() == root.resolve()

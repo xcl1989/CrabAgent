@@ -116,3 +116,18 @@ def test_get_current_content_reads_file(tmp_path: Path):
     f.write_text("hello world")
     result = molt_store.get_current_content(tmp_path, "test.py")
     assert result == "hello world"
+
+@pytest.mark.asyncio
+async def test_molt_api_requires_snapshot_session_and_workspace(db, tmp_path):
+    from fastapi import HTTPException
+    from crabagent.serve.api.molt import _owned_molt
+
+    await molt_store.create_molt(
+        db, molt_id="molt_owned", session_id="s1", branch_id="main",
+        description="", method="copy", file_count=1, workspace=str(tmp_path),
+    )
+    assert (await _owned_molt(db, "s1", "molt_owned", tmp_path))["molt_id"] == "molt_owned"
+    for session, workspace in [("s2", tmp_path), ("s1", tmp_path / "other")]:
+        with pytest.raises(HTTPException) as exc:
+            await _owned_molt(db, session, "molt_owned", workspace)
+        assert exc.value.status_code == 404

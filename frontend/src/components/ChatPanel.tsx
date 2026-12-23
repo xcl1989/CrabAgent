@@ -10,6 +10,10 @@ import {
 import { Modal } from "./ui";
 import ExecutionTreePanel from "./ExecutionTreePanel";
 import { MessageItem } from "./MessageItem";
+import { TurnActivityGroup } from "./TurnActivityGroup";
+import { groupTurnActivities, isActivityGroup } from "../lib/turnActivity";
+import { matchesTaskReply } from "../lib/taskResultText";
+import { isPendingActionMessage } from "./PendingActionDock";
 import { citationsByMessage, citationsSignature, type WebCitations } from "./rich-content/webCitations";
 
 // Preserve [toolCall, toolResult] tuple referential identity across renders so
@@ -24,6 +28,8 @@ function stableToolPair(call: ChatMessage, result: ChatMessage): [ChatMessage, C
 }
 
 interface ChatMessage {
+  replyAnchor?: string;
+  task_result?: import("../types/ChatMessage").ChatMessage["task_result"];
   id: string;
   role: string;
   content: string;
@@ -39,6 +45,11 @@ interface ChatMessage {
     totalCached?: number;
     totalCompletion?: number;
     totalConsumed?: number;
+    lastPrompt?: number;
+    lastCached?: number;
+    lastCompletion?: number;
+    toolCount?: number;
+    changes?: import("../components/TurnStats").TurnChanges;
   };
   confirm_id?: string;
   tool_name?: string;
@@ -52,10 +63,12 @@ interface ChatMessage {
   server_name?: string;
   images?: string[];
   lazy_images?: boolean;
+  toolVisual?: { messageId?: number; urls?: string[] };
   db_message_id?: number;
   sub_agent_id?: string;
   sub_agent_name?: string;
   sub_agent_display?: string;
+  sub_agent_error?: string;
   sub_agent_elapsed?: number;
   sub_agent_tokens?: number;
   sub_agent_iterations?: number;
@@ -92,11 +105,21 @@ interface Props {
   loadOlder?: (beforeCommit: () => void) => Promise<void>;
   externalSubAgentId?: string | null;
   onSubAgentModalClose?: () => void;
+  onSelectAgent?: (id: string | null) => void;
   getSubAgentContent?: (subId: string) => string;
 }
 
 const BOTTOM_THRESHOLD = 24;
 const WHEEL_UNPIN_MIN_DELTA = 4;
+
+// Shared across panel remounts, bounded to avoid retaining every visited session.
+const readingPositions = new Map<string, { top: number; pinned: boolean }>();
+function rememberPosition(key: string, position: { top: number; pinned: boolean }) {
+  readingPositions.delete(key);
+  readingPositions.set(key, position);
+  if (readingPositions.size > 100) readingPositions.delete(readingPositions.keys().next().value!);
+}
+
 
 /**
  * Return true if an inner scrollable descendant between `target` and `container`
@@ -124,6 +147,31 @@ function isHandledByInnerScroller(
   return false;
 }
 
+// Isolate the idle timer from the timeline so elapsed seconds never rerender history.
+function ModelWait({ streamingText }: { streamingText?: string }) {
+  const { t } = useTranslation();
+  const [elapsed, setElapsed] = useState<number | null>(null);
+  useEffect(() => {
+    setElapsed(null);
+    const start = performance.now();
+    let tick: number | undefined;
+    const show = window.setTimeout(() => {
+      const update = () => setElapsed(Math.floor((performance.now() - start) / 1000));
+      update();
+      tick = window.setInterval(update, 1000);
+    }, streamingText ? 1800 : 300);
+    return () => { window.clearTimeout(show); window.clearInterval(tick); };
+  }, [streamingText]);
+  if (elapsed === null) return null;
+  return (
+    <div data-model-wait className="flex items-center gap-2 py-2 text-xs text-[var(--text-secondary)]">
+      <Loader2 size={14} aria-hidden className="text-[var(--brand)] motion-safe:animate-spin" />
+      <span role="status">{t("chatPanel.modelWait", "Waiting for model…")}</span>
+      {elapsed >= 5 && <span aria-hidden className="text-[var(--text-tertiary)] tabular-nums">{elapsed}s</span>}
+    </div>
+  );
+}
+
 /* ---------- Main component ---------- */
 
 const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
@@ -143,7 +191,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       replaying,
       loadingMessages, hasOlder, loadingOlder, loadOlder,
       externalSubAgentId,
-      onSubAgentModalClose,
+      onSubAgentModalClose, onSelectAgent,
       getSubAgentContent,
     },
     _ref,
@@ -368,17 +416,41 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       }
     }, [getDistanceFromBottom, clearProgrammaticScrollGuard]);
 
-    // Reset scroll state on session change (runs before the messages effect below)
+    // Persist across switches and remounts. Wait for history before restoring.
+    const positionKey = sessionId ? JSON.stringify([workspace ?? "", sessionId]) : null;
+    const pendingRestoreRef = useRef<{ top: number; pinned: boolean } | null>(null);
     useLayoutEffect(() => {
-      isPinnedRef.current = true;
-      prevMsgCountRef.current = 0;
-      setShowJumpBtn(false);
+      pendingRestoreRef.current = (positionKey && readingPositions.get(positionKey)) || { top: 0, pinned: true };
+      isPinnedRef.current = pendingRestoreRef.current.pinned;
+      prevMsgCountRef.current = messages.length;
+      prepend.current = null;
+      clearProgrammaticScrollGuard(false);
+      setShowJumpBtn(!isPinnedRef.current);
       setNewMsgHint(0);
-      scrollToBottom("auto");
-    }, [sessionId, scrollToBottom]);
+      const el = scrollRef.current;
+      return () => {
+        if (positionKey && el) rememberPosition(positionKey, pendingRestoreRef.current ?? {
+          top: el.scrollTop, pinned: isPinnedRef.current,
+        });
+      };
+    }, [positionKey, clearProgrammaticScrollGuard]);
+
+    useLayoutEffect(() => {
+      const pending = pendingRestoreRef.current;
+      const el = scrollRef.current;
+      if (!pending || !el || loadingMessages) return;
+      pendingRestoreRef.current = null;
+      prevMsgCountRef.current = messages.length;
+      if (pending.pinned) scrollToBottom("auto");
+      else {
+        el.scrollTop = pending.top;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    }, [positionKey, loadingMessages, messages, scrollToBottom]);
 
     // Auto-scroll on messages / sending changes — runs before browser paint.
     useLayoutEffect(() => {
+      if (pendingRestoreRef.current) return;
       const delta = messages.length - prevMsgCountRef.current;
       prevMsgCountRef.current = messages.length;
       const snapshot = prepend.current;
@@ -416,7 +488,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       const el = contentRef.current;
       if (!el) return;
       const observer = new ResizeObserver(() => {
-        if (!isPinnedRef.current) return;
+        if (!isPinnedRef.current || pendingRestoreRef.current) return;
         scheduleAutoScroll();
       });
       observer.observe(el);
@@ -452,12 +524,43 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     }, [scrollToBottom]);
     const modalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    const resolvedSubAgentId = externalSubAgentId ?? activeSubAgentId;
+    const resolvedSubAgentId = onSelectAgent ? externalSubAgentId : externalSubAgentId ?? activeSubAgentId;
     const onSubAgentClick = useCallback((sid: string | null) => {
-      setActiveSubAgentId(sid || null);
-      if (!sid) onSubAgentModalClose?.();
-    }, [onSubAgentModalClose]);
-    const closeSubAgent = useCallback(() => onSubAgentClick(null), [onSubAgentClick]);
+      if (onSelectAgent) return onSelectAgent(sid);
+      setActiveSubAgentId(sid);
+      onSubAgentModalClose?.();
+    }, [onSubAgentModalClose, onSelectAgent]);
+    const available = !!resolvedSubAgentId && messages.some(m=>m.role==='sub_agent' && m.sub_agent_id===resolvedSubAgentId);
+    useLayoutEffect(() => {
+      if (!available || !resolvedSubAgentId) return;
+      const root = scrollRef.current;
+      const card = Array.from(root?.querySelectorAll<HTMLElement>('[data-agent-id]') || [])
+        .find(el=>el.dataset.agentId === resolvedSubAgentId);
+      if (!root || !card) return;
+      clearProgrammaticScrollGuard();
+      isPinnedRef.current = false;
+      const bounds = card.getBoundingClientRect(), viewport = root.getBoundingClientRect();
+      if (bounds.top < viewport.top || bounds.bottom > viewport.bottom) {
+        root.scrollTo({top:root.scrollTop + bounds.top - viewport.top - 12, behavior:'auto'});
+      }
+      setShowJumpBtn(getDistanceFromBottom() > BOTTOM_THRESHOLD);
+      card.querySelector('button')?.focus({preventScroll:true});
+    }, [available, resolvedSubAgentId, clearProgrammaticScrollGuard, getDistanceFromBottom]);
+    const locateReply = useCallback((id: string) => {
+      const root = scrollRef.current;
+      const target = Array.from(root?.querySelectorAll<HTMLElement>("[data-reply-id]") ?? [])
+        .find(el => el.dataset.replyId === id);
+      if (!root || !target) return;
+      clearProgrammaticScrollGuard();
+      isPinnedRef.current = false;
+      root.scrollTop += target.getBoundingClientRect().top - root.getBoundingClientRect().top - 16;
+      if (!target.hasAttribute("tabindex")) {
+        target.tabIndex = -1;
+        target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
+      }
+      target.focus({ preventScroll: true });
+      setShowJumpBtn(getDistanceFromBottom() > BOTTOM_THRESHOLD);
+    }, [clearProgrammaticScrollGuard, getDistanceFromBottom]);
     const onPreviewImage = useCallback((url: string) => setPreviewImage(url), []);
 
     // Poll the live content ref ONLY while the viewed sub-agent is still running
@@ -469,7 +572,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
           m.role === "sub_agent" &&
           (m.sub_agent_id === resolvedSubAgentId || m.id === resolvedSubAgentId),
       );
-      return Boolean(card && card.sub_agent_elapsed === undefined);
+      return Boolean(card && !card.sub_agent_error && card.sub_agent_elapsed === undefined);
     }, [messages, resolvedSubAgentId]);
 
     useEffect(() => {
@@ -505,8 +608,23 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       return next;
     }, [messages]);
 
-    // O(N) tool_call / tool_result pairing with stable tuple identities.
+    // Most stream updates replace only the last assistant object. Preserve the
+    // expensive pairing/grouping work when the historical prefix is identical.
+    const groupingCache = useRef<{ messages: ChatMessage[]; grouped: (ChatMessage | ChatMessage[])[] } | null>(null);
     const grouped = useMemo(() => {
+      const cached = groupingCache.current;
+      const last = messages[messages.length - 1];
+      const oldLast = cached?.messages[cached.messages.length - 1];
+      const oldGroupedLast = cached?.grouped[cached.grouped.length - 1];
+      if (cached && last && oldLast && last.role === "assistant" && oldLast.role === "assistant" &&
+          last.id === oldLast.id && !Array.isArray(oldGroupedLast) && oldGroupedLast === oldLast &&
+          cached.messages.length === messages.length &&
+          messages.every((m, i) => i === messages.length - 1 || m === cached.messages[i])) {
+        const next = cached.grouped.slice();
+        next[next.length - 1] = last;
+        groupingCache.current = { messages, grouped: next };
+        return next;
+      }
       const resultsByCallId = new Map<string, { msg: ChatMessage; idx: number }[]>();
       for (let i = 0; i < messages.length; i += 1) {
         const m = messages[i];
@@ -548,27 +666,48 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
         if (msg.role === "tool_result" && consumedToolResults.has(msg.id)) {
           continue;
         }
+        // Unresolved tool approvals and user questions are rendered exclusively
+        // by PendingActionDock above the composer; once resolved they appear inline.
+        if (isPendingActionMessage(msg)) {
+          continue;
+        }
         result.push(msg);
       }
       // Completion events can arrive as soon as task_done finishes, before the
       // assistant's final response. Defer each result card to the end of its
       // turn, but keep it before the next user message in historical chats.
       const ordered: (ChatMessage | ChatMessage[])[] = [];
-      let pendingResults: ChatMessage[] = [];
+      const pendingResults: ChatMessage[] = [];
+      const finalParts: ChatMessage[] = [];
+      const flushResults = () => {
+        const reply = pendingResults.length ? finalParts.map(part => part.content).join("\n\n") : "";
+        for (const card of pendingResults) {
+          const summary = card.task_result?.result_summary;
+          ordered.push(summary && matchesTaskReply(summary, reply)
+            ? { ...card, replyAnchor: finalParts[0].id } : card);
+        }
+        pendingResults.length = 0;
+        finalParts.length = 0;
+      };
       for (const item of result) {
         if (!Array.isArray(item) && item.role === "task_result") {
           pendingResults.push(item);
           continue;
         }
-        if (!Array.isArray(item) && item.role === "user" && pendingResults.length > 0) {
-          ordered.push(...pendingResults);
-          pendingResults = [];
+        if (!Array.isArray(item) && item.role === "user") flushResults();
+        else if (Array.isArray(item) || item.role === "tool_call" || item.role === "tool_result" || item.tool_calls?.length) {
+          finalParts.length = 0;
+        } else if (item.role === "assistant" && !item.isStreaming && item.content.trim()) {
+          finalParts.push(item);
         }
         ordered.push(item);
       }
-      ordered.push(...pendingResults);
+      flushResults();
+      groupingCache.current = { messages, grouped: ordered };
       return ordered;
     }, [messages]);
+
+    const feedEntries = useMemo(() => groupTurnActivities(grouped), [grouped]);
 
     const executionTreeToggle = useMemo(
       () => (sessionId ? <ExecutionTreeToggle sessionId={sessionId} /> : undefined),
@@ -628,9 +767,9 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
         onWheel={onWheelIntent}
         onTouchStart={onTouchStartRecord}
         onTouchMove={onTouchMoveIntent}
-        className="chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3 sm:px-6 py-3 sm:py-4 relative"
+        className="chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3 sm:px-6 pt-4 pb-6 relative"
       >
-        <div ref={contentRef}>
+        <div ref={contentRef} className="w-full max-w-[780px] mx-auto">
         {hasOlder && !replaying && (
           <button type="button" disabled={loadingOlder} onClick={fetchOlder}
             className="mx-auto flex h-8 items-center gap-2 px-3 text-xs text-[var(--text-secondary)] hover:text-[var(--brand)]">
@@ -658,58 +797,84 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
           </div>
         )}
 
-        {grouped.map((item) => {
-          const isPair = Array.isArray(item);
-          const key = isPair ? item[0].id : item.id;
-          const isSubAgent = !isPair && item.role === "sub_agent";
-          const hasLazyImages = isPair
-            ? item.some((m) => m.lazy_images && m.db_message_id)
-            : Boolean(item.lazy_images && item.db_message_id);
-          const itemTick =
-            isSubAgent && (resolvedSubAgentId === item.sub_agent_id || item.sub_agent_elapsed === undefined)
-              ? liveTick
-              : undefined;
-          const isTurnEndAssistant = !isPair && item.role === "assistant" && turnEndIds.has(item.id);
-          const isErrorMsg = !isPair && item.role === "error";
-          const msgProps = {
-            item,
-            citations: isPair ? undefined : citations.get(item.id),
-            sessionId,
-            workspace,
-            replaying,
-            activeSubAgentId: isSubAgent ? resolvedSubAgentId : undefined,
-            getSubAgentContent: isSubAgent ? getSubAgentContent : undefined,
-            onSubAgentClick,
-            onPreviewImage,
-            onToolConfirm,
-            onUserInput,
-            onBranch,
-            onRetry: (isTurnEndAssistant && item.id === lastTurnEndId) || isErrorMsg ? onRetry : undefined,
-            onEditMessage,
-            showAssistantActions: isTurnEndAssistant,
-            onToggle: maybeScrollOnToggle,
-            liveTick: itemTick,
-            executionTreeToggle: !isPair && item.role === "stats" ? executionTreeToggle : undefined,
+        {feedEntries.map((entry, entryIdx) => {
+          const renderSingle = (item: ChatMessage | ChatMessage[]) => {
+            const isPair = Array.isArray(item);
+            const key = isPair ? item[0].id : item.id;
+            const isSubAgent = !isPair && item.role === "sub_agent";
+            const hasLazyImages = isPair
+              ? item.some((m) => m.lazy_images && m.db_message_id)
+              : Boolean(item.lazy_images && item.db_message_id);
+            const itemTick =
+              isSubAgent && (resolvedSubAgentId === item.sub_agent_id || item.sub_agent_elapsed === undefined)
+                ? liveTick
+                : undefined;
+            const isTurnEndAssistant = !isPair && item.role === "assistant" && turnEndIds.has(item.id);
+            const isErrorMsg = !isPair && item.role === "error";
+            const activeTail = Boolean(sending && !replaying && entryIdx === feedEntries.length - 1);
+            const msgProps = {
+              onLocateReply: !isPair && item.role === "task_result" ? locateReply : undefined,
+              item: !isPair && (item.role === "tool_call" || (item.role === "thinking" && item.isStreaming))
+                ? { ...item, isStreaming: activeTail } : item,
+              citations: isPair ? undefined : citations.get(item.id),
+              sessionId,
+              workspace,
+              replaying,
+              activeSubAgentId: isSubAgent ? resolvedSubAgentId : undefined,
+              getSubAgentContent: isSubAgent ? getSubAgentContent : undefined,
+              onSubAgentClick,
+              onPreviewImage,
+              onToolConfirm,
+              onUserInput,
+              onBranch,
+              onRetry: (isTurnEndAssistant && item.id === lastTurnEndId) || isErrorMsg ? onRetry : undefined,
+              onEditMessage,
+              showAssistantActions: isTurnEndAssistant,
+              onToggle: maybeScrollOnToggle,
+              liveTick: itemTick,
+              executionTreeToggle: !isPair && item.role === "stats" ? executionTreeToggle : undefined,
+            };
+            if (hasLazyImages) {
+              return (
+                <VisibleMessage
+                  key={key}
+                  item={item}
+                  sessionId={sessionId}
+                  onVisibleImage={onVisibleImage}
+                  msgProps={msgProps}
+                />
+              );
+            }
+            return <MessageItem key={key} {...msgProps} />;
           };
-          if (hasLazyImages) {
+
+          if (isActivityGroup(entry)) {
             return (
-              <VisibleMessage
-                key={key}
-                item={item}
-                sessionId={sessionId}
-                onVisibleImage={onVisibleImage}
-                msgProps={msgProps}
+              <TurnActivityGroup
+                key={entry.id}
+                group={entry}
+                isTailActive={Boolean(sending && !replaying && entryIdx === feedEntries.length - 1)}
+                renderItem={(subItem) => renderSingle(subItem)}
+                onToggle={maybeScrollOnToggle}
               />
             );
           }
-          return <MessageItem key={key} {...msgProps} />;
+
+          return renderSingle(entry);
         })}
 
-        {sending && !replaying && (
-          <div className="flex items-center px-1 py-1">
-            <span className="text-[var(--brand)] animate-pulse select-none">🦀</span>
-          </div>
-        )}
+        {sending && connected && !replaying && (() => {
+          const tail = feedEntries[feedEntries.length - 1];
+          if (tail && isActivityGroup(tail) && tail.hasUnresolvedActivity) return null;
+          const last = messages[messages.length - 1];
+          if (last?.role === "sub_agent" && !last.sub_agent_error && last.sub_agent_elapsed == null) return null;
+          if (last?.role === "tool_call" || (last?.role === "compress" && last.isStreaming)) return null;
+          if (messages.some(m => !m.id.startsWith("db-") && m.confirm_id && m.confirmed === undefined &&
+              (m.role === "tool_confirm" || (m.role === "user_input" && m.input_answer === undefined)))) return null;
+          if (last?.role === "thinking" && last.isStreaming) return null;
+          return <ModelWait key={`${sessionId}:${last?.id}`}
+            streamingText={last?.role === "assistant" && last.isStreaming ? last.content : undefined} />;
+        })()}
 
         {/* Scroll sentinel — also serves as CSS scroll-anchor target */}
         <div ref={bottomRef} className="chat-scroll-sentinel" />
@@ -721,11 +886,11 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
         <div className="absolute bottom-4 inset-x-0 flex justify-center z-30 pointer-events-none">
           <button
             onClick={jumpToBottom}
-            className="pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-[var(--brand)] text-white shadow-lg hover:bg-[var(--brand-hover)] transition-all"
+            className="pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-primary)] shadow-[var(--shadow-md)] hover:border-[var(--border-strong)] transition-all"
           >
             <ArrowDown size={13} />
             {newMsgHint > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px]">
+              <span className="px-1.5 py-0.5 rounded-full bg-[var(--brand-bg-strong)] text-[var(--brand)] text-[10px] tabular-nums">
                 {newMsgHint > 9 ? "9+" : newMsgHint}
               </span>
             )}

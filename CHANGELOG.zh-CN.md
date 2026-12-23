@@ -8,6 +8,29 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.22.0] — 前端重大改版与工作区升级：全新暖中性视觉、命令面板、轮次活动折叠、悬浮待办审批坞、本轮差异视图与文件树重构 (2026-12-23)
+
+### 前端重大改版与对话体验
+- **全新暖中性设计系统与桌面外观**：默认双主题升级为更克制的暖炭黑（`#141413`）与暖雪白（`#faf9f7`）配色系统（`index.css`、`theme.tsx`、`theme-colors.ts`），同时在主题设置中保留「经典暖棕」一键预设（`CLASSIC_WARM_COLORS`）。统一了 Agents、记忆、协作、用量等管理页顶栏（`ManagementHeader`），精简顶部导航栏（`NavBar`）并内联全文索引进度条（`FtsStatusBar`），为 macOS Electron 窗口启用了 `hiddenInset` 融合标题栏（`electron/main.js`）。
+- **全局命令面板（`⌘K` / `Ctrl+K`）**：新增 `CommandPalette`（支持从顶栏入口或 `⌘K` / `Ctrl+K` 随时呼出），一站式支持页面跳转、快捷操作（新对话、模型提供商、MCP、技能、任务、定时任务、明暗切换）、工作区切换、近期会话与历史会话全文检索。
+- **轮次活动折叠与阅读体验**：新增 `TurnActivityGroup`（`turnActivity.ts`），将单轮连续的工具调用、思考过程与文件写入聚合成清晰紧凑的摘要条，并内联展示改动文件；新增独立计时的「等待模型响应」提示（`ModelWait`），切会话时记忆阅读滚动位置；会话侧栏升级为按时间自然分组（`sessionGroups.ts`：置顶、今天、昨天、本周、上周、更早、语音任务）。
+- **悬浮待审批 / 待回答坞（`PendingActionDock`）**：将未处理的工具授权与 Agent 提问固定锚定在输入框上方，回看历史消息时也不会错过待处理请求；支持多请求切换、草稿保留以及快捷键操作（`⌘↵` / `Ctrl+↵` 同意、`Esc` 拒绝）。
+- **统一输入栏与草稿容错（`ChatComposerBar` / `chatDraft.ts`）**：整合 Agent、模型、思考强度选择器以及附件、工作区文件引用标签与拖拽投递，发送失败时自动保留并合并草稿内容，防止误丢输入。
+- **轮次统计、实时上下文占比与按需截图预览**：推出 `TurnStats` 展示末步调用的输入 / 缓存 / 输出明细（多步迭代悬停可看累计消耗）、工具调用次数以及可展开的「本轮受管写入（Molt）」统一差异视图；在 `TokenUsage` 中持久化 `context_tokens` 与 `context_limit`（同时覆盖标准循环与 ACP 会话），使 `SessionStatsBar` 准确反映当前上下文占用并在压缩后正确清零；工具截图改为按需懒加载的 `ToolVisualButton` 弹窗（支持失败重试），保持对话流清爽。
+- **任务成果卡片与原文定位**：`TaskResultItem` 新增 `TaskResultSummary`（可折叠的惰性 Markdown 摘要 + 全屏「大窗阅读」视图）、真实校验/检查状态徽章，以及一键「定位原文」跳转（同时移除了普通点击助手消息时误触发的焦点绿框）。
+- **Agent 运行看板与子 Agent 优化**：改版 `AgentRunBoard`、`AgentRunCard` 与 `SubAgentCard`，新增状态筛选（全部 / 进行中 / 完成 / 失败）、实时耗时计时、更简洁的任务与步骤文案（`agentPresentation.ts`），并在对话历史中持久化失败的同步子 Agent 卡片。
+
+### 工作区与文件树全面升级
+- **工作模式统一画布顶栏（`WorkspaceCanvasHeader`）**：将「文档与代码」「会议记录」「协作浏览器」收拢为分段标签页，配以当前打开文件胶囊与工作区切换控制。
+- **文件浏览器与文件树重构（`FileBrowser` / `FileTree`）**：新增目录展开状态持久化、子目录懒加载、按扩展名区分的文件类型图标（`FileTypeIcon`）、Git 变更角标（`gitMarks`）、可折叠「收藏」与「最近打开」列表、缓存目录显隐切换、行内新建 / 重命名 / 删除、拖拽移动以及一键全部折叠。
+- **零抖动文件引用体验（`workspaceReferences.ts`）**：悬停任意文件或文件夹即可通过行内「添加到对话」图标一键引用，也支持右键菜单与直接拖入输入框（带工作区路径越界校验）；按住 `Cmd/Ctrl` 或 `Shift` 多选 ≥2 项时，批量操作栏改为在文件树底部贴底浮出，展开目录或点选单项再也不会把文件树往下推。
+
+### 后端可靠性、安全与工具加固
+- **不可变本轮差异与 Molt 归属校验**：新增 `TurnChanges`（`core/molt/turn.py`），接入 `write_file`、`edit_file`、`prompt.py` 与同步 `spawn_sub_agent`，记录有界的本轮受管文件差异（自动排除终端副作用及 `.env`/密钥等敏感文件）；加固 `/api/sessions/{session_id}/molts/*`，校验快照必须归属当前会话与工作区（`_owned_molt`）。
+- **`bash` 工具工作目录严格校验**：`core/agent/tools/bash.py` 强制按当前会话工作区解析 `workdir`，遇到非法工作区直接报错而非静默回退到服务端目录，并在加载 Unix 登录配置后显式恢复目标目录（覆盖前台与后台命令）。
+- **任务成果摘要跨轮隔离**：修复 `TaskLifecycleLinker`（`core/task/service.py`）收尾时误回读历史轮次助手消息的问题，避免不同轮次的成果摘要串台。
+- **macOS 桌面控制慢轮次输入宽限**：为不依赖坐标的窗口级输入（`macos_type`、`macos_key`、居中 `macos_scroll` 及非坐标 `macos_act`）增加 90 秒宽限期（`_WINDOW_INPUT_TTL`），在复核实时窗口与 PID 匹配后放行，减少慢响应模型触发误报 `STALE_OBSERVATION`，同时保持坐标类操作的新鲜度约束不变。
+
 ## [0.21.6] — Link 设备互联（实验性）、受管 pip 升级与共享审批 (2026-12-22)
 
 - **Link 设备配对**：设置新增「设备互联」页面，支持通过 Tailscale IPv4 对端的 5210 端口直接连接 CrabAgent。配对码一次性、五分钟有效，委派任务、审批委派任务、管理升级分别授权。桌面凭据独立于普通登录和手机设备 Token；出站凭据加密保存，入站凭据摘要保存。控制端离线时也应在目标端撤销授权。

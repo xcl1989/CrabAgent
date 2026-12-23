@@ -35,7 +35,8 @@ import {
 import { useTranslation } from "react-i18next";
 import { Session, SessionUpdate, SearchResult, listSessions, searchSessions } from "../api/sessions";
 import { AgentMonitorInfo } from "../api/monitor";
-import { formatDate } from "../api/time";
+import { sessionStamp } from "../lib/sessionStamp";
+import { groupSessions, sessionGroupKeys, type SessionGroupKey } from "./sessionGroups";
 import { Button, EmptyState, ConfirmDialog } from "./ui";
 import FloatingMenu from "./ui/FloatingMenu";
 import { cn } from "../lib/cn";
@@ -86,7 +87,32 @@ export default function SessionList({
   activeMonitors = [],
 }: Props) {
   const { t } = useTranslation();
+  const stamp = (value: string | null) => sessionStamp(value, t("session.yesterday"));
   const [collapsed, setCollapsed] = useState(false);
+  const [dayNow, setDayNow] = useState(() => new Date());
+  const [collapsedGroups, setCollapsedGroups] = useState<SessionGroupKey[]>(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem("session-list-collapsed-groups") || "[]");
+      return Array.isArray(stored) ? stored.filter((key): key is SessionGroupKey => sessionGroupKeys.includes(key)) : [];
+    } catch { return []; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("session-list-collapsed-groups", JSON.stringify(collapsedGroups)); } catch { /* storage unavailable */ }
+  }, [collapsedGroups]);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = () => {
+      const now = new Date();
+      setDayNow(now);
+      const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      clearTimeout(timer);
+      timer = setTimeout(refresh, next.getTime() - now.getTime() + 50);
+    };
+    refresh();
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", refresh); window.removeEventListener("focus", refresh); };
+  }, []);
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<SearchResult[] | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
@@ -200,11 +226,13 @@ export default function SessionList({
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
+      ++searchSeqRef.current;
       setSearchResults(null);
       setSearchLoading(false);
       return;
     }
     const seq = ++searchSeqRef.current;
+    setSearchResults(null);
     setSearchLoading(true);
     const timer = setTimeout(async () => {
       try {
@@ -220,7 +248,7 @@ export default function SessionList({
     }, 300);
     return () => {
       clearTimeout(timer);
-      if (seq === searchSeqRef.current) setSearchLoading(false);
+      if (seq === searchSeqRef.current) ++searchSeqRef.current;
     };
   }, [query, workspace]);
 
@@ -238,8 +266,16 @@ export default function SessionList({
     return () => window.removeEventListener('voice-settings-changed', reload);
   }, []);
   const grouped = groupVoice && !query.trim();
-  const voiceRows = grouped ? filtered.filter(s => s.source === 'voice' && !s.pinned) : [];
-  const regularRows = grouped ? filtered.filter(s => s.source !== 'voice' || s.pinned) : filtered;
+  const { voiceRows, regularRows } = useMemo(() => {
+    const voiceRows: Session[] = [];
+    if (!grouped) return { voiceRows, regularRows: filtered };
+    const regularRows: Session[] = [];
+    for (const session of filtered) {
+      (session.source === 'voice' && !session.pinned ? voiceRows : regularRows).push(session);
+    }
+    return { voiceRows, regularRows };
+  }, [grouped, filtered]);
+  const timeGroups = useMemo(() => groupSessions(regularRows, dayNow), [regularRows, dayNow]);
   const handleSelect = (s: Session) => {
     onSelect(s);
     if (onMobileClose) onMobileClose();
@@ -359,7 +395,7 @@ export default function SessionList({
           size="icon"
           variant="brand"
           onClick={handleNew}
-          title={`${t("session.newChat")} (⌘K)`}
+          title={`${t("session.newChat")} (⌘⇧N)`}
           className="my-1"
         >
           <Plus size={16} />
@@ -389,7 +425,7 @@ export default function SessionList({
           size="icon"
           variant="brand"
           onClick={handleNew}
-          title={`${t("session.newChat")} (⌘K)`}
+          title={`${t("session.newChat")} (⌘⇧N)`}
           aria-label={t("session.newChat")}
         >
           <Plus size={14} />
@@ -404,17 +440,19 @@ export default function SessionList({
         </button>
       </div>
       {/* Desktop header */}
-      <div className="hidden md:flex p-2.5 items-center gap-2 border-b border-[var(--border-subtle)]">
-        <span className="text-sm font-semibold text-[var(--text-primary)] flex-1">
+      <div className="hidden md:flex px-3 py-2.5 items-center gap-2 border-b border-[var(--border-subtle)]">
+        <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] flex-1">
           {t("session.sessions")}
         </span>
         <Button
-          size="icon"
-          variant="brand"
+          size="xs"
+          variant="outline"
           onClick={handleNew}
-          title={`${t("session.newChat")} (⌘K)`}
+          title={`${t("session.newChat")} (⌘⇧N)`}
+          className="h-7 px-2 bg-[var(--bg-elevated)] border-[var(--border)] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] shadow-[var(--shadow-sm)]"
         >
-          <Plus size={14} />
+          <Plus size={13} />
+          <span className="text-[11px]">{t("session.newChat")}</span>
         </Button>
         <button
           onClick={() => setCollapsed(true)}
@@ -427,7 +465,7 @@ export default function SessionList({
 
       {/* Search */}
       {(sessions.length > 2 || query.length > 0 || showArchived) && (
-        <div className="p-2 border-b border-[var(--border-subtle)]">
+        <div className="px-2.5 py-2 border-b border-[var(--border-subtle)]">
           <div className="relative">
             {searchLoading ? (
               <Loader2
@@ -444,7 +482,7 @@ export default function SessionList({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t("session.searchPlaceholder")}
-              className="w-full h-7 pl-7 pr-6 text-xs rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30"
+              className="w-full h-8 pl-8 pr-6 text-xs rounded-lg bg-[var(--bg-primary)]/75 border border-[var(--border)] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-elevated)] transition-colors"
             />
             {query && (
               <button
@@ -461,7 +499,7 @@ export default function SessionList({
       )}
 
       {/* List */}
-      <div className="flex-1 overflow-y-auto">
+      <div className="flex-1 overflow-y-auto py-1.5">
         {searchResults !== null ? (
           /* ── Search results ── */
           searchResults.length === 0 ? (
@@ -499,11 +537,10 @@ export default function SessionList({
                     }
                   }}
                   className={cn(
-                    "group relative px-3 py-2 cursor-pointer transition-colors",
-                    "border-l-2",
+                    "group relative mx-2 my-0.5 px-2.5 py-2 rounded-lg cursor-pointer transition-all border",
                     isActive
-                      ? "bg-[var(--bg-tertiary)] border-l-[var(--brand)]"
-                      : "border-l-transparent hover:bg-[var(--bg-tertiary)]/60",
+                      ? "bg-[var(--bg-elevated)] border-[var(--border-subtle)] shadow-[var(--shadow-sm)]"
+                      : "border-transparent hover:bg-[var(--bg-tertiary)]/65",
                   )}
                 >
                   <div className="min-w-0">
@@ -522,7 +559,7 @@ export default function SessionList({
                       </div>
                     )}
                     <div className="text-[10px] mt-0.5 text-[var(--text-tertiary)] font-mono">
-                      {r.updated_at ? formatDate(r.updated_at) : ""}
+                      {r.updated_at ? stamp(r.updated_at) : ""}
                     </div>
                   </div>
                 </div>
@@ -541,10 +578,17 @@ export default function SessionList({
             {t("common.noResults")}
           </div>
         ) : (
-          [...regularRows, ...(voiceRows.length ? [null] : []), ...(showVoice ? voiceRows : [])].map((s) => {
+          [...(query.trim() ? regularRows : sessionGroupKeys.flatMap(key => timeGroups[key].length ? [key, ...(collapsedGroups.includes(key) ? [] : timeGroups[key])] : [])), ...(voiceRows.length ? [null] : []), ...(showVoice ? voiceRows : [])].map((s) => {
+            if (typeof s === "string") {
+              const isOpen = !collapsedGroups.includes(s);
+              return <button key={s} type="button" aria-expanded={isOpen} onClick={() => setCollapsedGroups(prev => isOpen ? [...prev, s] : prev.filter(key => key !== s))}
+                className="flex w-full items-center gap-2 px-3 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]">
+                {isOpen ? <ChevronDown size={13}/> : <ChevronRight size={13}/>} {t(`session.group.${s}`)} · {timeGroups[s].length}
+              </button>;
+            }
             if (!s) return <button key="voice-group" aria-expanded={showVoice} onClick={() => setShowVoice(!showVoice)}
               className="flex w-full items-center gap-2 px-3 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]">
-              {showVoice ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}语音任务 · {voiceRows.length}
+              {showVoice ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}{t("session.group.voice")} · {voiceRows.length}
             </button>;
             const isActive = activeId === s.session_id;
             return (
@@ -552,11 +596,10 @@ export default function SessionList({
                 key={s.session_id}
                 onClick={() => handleSelect(s)}
                 className={cn(
-                  "group relative px-3 py-2 cursor-pointer transition-colors",
-                  "border-l-2",
+                  "group relative mx-2 my-0.5 px-2.5 py-2 rounded-lg cursor-pointer transition-all border",
                   isActive
-                    ? "bg-[var(--bg-tertiary)] border-l-[var(--brand)]"
-                    : "border-l-transparent hover:bg-[var(--bg-tertiary)]/60",
+                    ? "bg-[var(--bg-elevated)] border-[var(--border-subtle)] shadow-[var(--shadow-sm)]"
+                    : "border-transparent hover:bg-[var(--bg-tertiary)]/65",
                 )}
               >
                 {renaming?.session_id === s.session_id ? (
@@ -639,8 +682,8 @@ export default function SessionList({
                         </span>
                       )}
                     </div>
-                    <div className="text-[10px] mt-0.5 text-[var(--text-tertiary)] font-mono">
-                      {formatDate(s.updated_at)}
+                    <div title={s.updated_at || undefined} className="text-[11px] mt-0.5 text-[var(--text-tertiary)] tabular-nums">
+                      {stamp(s.updated_at)}
                     </div>
                   </div>
                   <div className="flex items-center gap-0.5">
@@ -736,8 +779,8 @@ export default function SessionList({
                       {s.pinned && <Pin size={11} className="shrink-0 text-[var(--brand)]" />}
                       <span className="truncate">{s.title || `(${t("session.untitled")})`}</span>
                     </div>
-                    <div className="text-[10px] mt-0.5 text-[var(--text-tertiary)] font-mono">
-                      {formatDate(s.updated_at)}
+                    <div title={s.updated_at || undefined} className="text-[11px] mt-0.5 text-[var(--text-tertiary)] tabular-nums">
+                      {stamp(s.updated_at)}
                     </div>
                   </div>
                   {/* Archived rows: restore or delete only — no pin/rename here. */}

@@ -1,3 +1,4 @@
+import { ManagementHeader } from "./ManagementHeader";
 import { ListSearch } from "./ListSearch";
 import { useTranslation } from "react-i18next";
 import { lazy, Suspense, useRef, useState, useEffect } from "react";
@@ -583,21 +584,16 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
-      <header className="flex items-center justify-between gap-2 px-3 sm:px-6 h-12 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
-        <div className="flex items-center gap-3">
-          <h1 className="text-sm font-semibold text-[var(--text-primary)]">
-            {tr("agentsPage.title")}
-          </h1>
-          <span className="text-[10px] px-1.5 py-0.5 rounded-full font-medium bg-[var(--bg-tertiary)] text-[var(--text-secondary)]">
-            {tr("agentsPage.activeCount", { active: activeCount, total: agents.length })}
-          </span>
-        </div>
+      <ManagementHeader title={tr("agentsPage.title")} icon={<Bot size={18} />}>
+        <span className="text-xs px-2 py-1 rounded-full font-medium bg-[var(--bg-tertiary)] text-[var(--text-secondary)]">
+          {tr("agentsPage.activeCount", { active: activeCount, total: agents.length })}
+        </span>
         {!showCreate && !editing && (
           <Button variant="brand" size="sm" onClick={startCreate}>
             <Plus size={14} /> {tr("agentsPage.newAgent")}
           </Button>
         )}
-      </header>
+      </ManagementHeader>
 
       {/* Body: left-right split */}
       <div className="flex-1 flex overflow-hidden">
@@ -777,11 +773,7 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
           {!selected && !showCreate && !editingDefault && (
             <div className="flex items-center justify-center h-full">
               <EmptyState
-                icon={
-                  <span className="text-3xl">
-                    {agents.length > 0 ? "👈" : "🤖"}
-                  </span>
-                }
+                icon={<Bot size={26} className="text-[var(--text-tertiary)]" />}
                 title={agents.length > 0 ? tr("agentsPage.selectAgent") : tr("agentsPage.noAgents")}
                 description={
                   agents.length > 0

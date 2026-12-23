@@ -73,6 +73,8 @@ def edit_file(file_path: str, old_string: str, new_string: str, context=None) ->
     except OSError as exc:
         return f"Error writing file: {exc}"
     if context is not None:
+        if changes := context.metadata.get("_turn_changes"):
+            changes.record(path, original, new_content.encode("utf-8"))
         context.metadata.setdefault("_file_versions", {})[str(path.resolve())] = new_version
         if context.metadata.get("_collaboration_bound"):
             context.metadata.setdefault("_pending_change_diffs", {})[str(path.resolve())] = (

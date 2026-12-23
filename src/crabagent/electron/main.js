@@ -2651,6 +2651,11 @@ function createWindow() {
     minHeight: 600,
     title: 'CrabAgent',
     show: false,  // show after ready
+    backgroundColor: '#141413',
+    ...(isMac ? {
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { x: 14, y: 14 },
+    } : {}),
     // On Windows, use a consistent icon
     ...(isWin ? { icon: path.join(__dirname, 'build', 'icon.png') } : {}),
     webPreferences: {

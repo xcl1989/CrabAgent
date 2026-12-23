@@ -1,12 +1,35 @@
-import { useState, useEffect } from "react";
-import { PanelRightClose, X, RefreshCw, ChevronDown, ChevronRight, Search, Folder, FileText, ImageIcon, Copy, Check } from "lucide-react";
+import { useState, useEffect, useRef, useMemo } from "react";
+import {
+  PanelRightClose,
+  X,
+  RefreshCw,
+  ChevronDown,
+  ChevronRight,
+  Search,
+  Folder,
+  FileText,
+  ImageIcon,
+  Copy,
+  Check,
+  FilePlus,
+  FolderPlus,
+  ChevronsUp,
+  Eye,
+  EyeOff,
+  Star,
+  Trash2,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import i18n from "../i18n";
 import { FileEntry, FileContent } from "../api/files";
 import { getTree, readFile, searchFiles, isImageFile, getImageUrl } from "../api/files";
 import FileTree from "./FileTree";
+import { isCacheEntry } from "./fileTreeHelper";
 import MoltTimeline from "./MoltTimeline";
-import GitChanges from "./GitChanges";
+import GitChanges, { useGitStatus } from "./GitChanges";
+import { FileTypeIcon } from "./FileTypeIcon";
+import { readPreferences, writePreferences, uniqueEntries, gitMarks } from "./fileBrowserHelpers";
+import type { BrowserPreferences } from "./fileBrowserHelpers";
 import { Modal } from "./ui";
 import { cn } from "../lib/cn";
 
@@ -17,6 +40,7 @@ interface Props {
   workspace?: string;
   onOpenDoc?: (path: string, name: string) => void;
   refreshTrigger?: number;
+  onReference?: (entries: FileEntry[]) => void;
 }
 
 function useIsDesktop(): boolean {
@@ -43,6 +67,19 @@ function useFileTree(workspace?: string, enabled: boolean = true) {
   const [fileError, setFileError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [treeError, setTreeError] = useState(false);
+  const request = useRef(0);
+  const currentWorkspace = useRef(workspace);
+  if (currentWorkspace.current !== workspace) {
+    currentWorkspace.current = workspace;
+    request.current++;
+  }
+  useEffect(
+    () => () => {
+      request.current++;
+    },
+    [],
+  );
 
   const isAbsolute = !!workspace;
   const rootPath = workspace || "";
@@ -50,17 +87,14 @@ function useFileTree(workspace?: string, enabled: boolean = true) {
   useEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
-    // Clear entries immediately to avoid showing stale files from previous workspace
-    setEntries([]);
-    setSelectedPath(null);
-    setFileContent(null);
+    setTreeError(false);
     setLoading(true);
     getTree(rootPath, 2, isAbsolute, controller.signal)
       .then((data) => {
         if (!controller.signal.aborted) setEntries(data);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setEntries([]);
+        if (!controller.signal.aborted) setTreeError(true);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -68,15 +102,24 @@ function useFileTree(workspace?: string, enabled: boolean = true) {
     return () => controller.abort();
   }, [workspace, rootPath, isAbsolute, refreshKey, enabled]);
 
+  useEffect(() => {
+    setEntries([]);
+    setSelectedPath(null);
+    setFileContent(null);
+    setFileError(null);
+  }, [workspace]);
+
   const refresh = () => setRefreshKey((k) => k + 1);
 
   const clearSelected = () => {
+    request.current++;
     setSelectedPath(null);
     setFileContent(null);
     setFileError(null);
   };
 
   const handleSelect = async (path: string) => {
+    const id = ++request.current;
     setSelectedPath(path);
     setFileContent(null);
     setFileError(null);
@@ -84,19 +127,34 @@ function useFileTree(workspace?: string, enabled: boolean = true) {
     if (isImageFile(path)) return;
     try {
       const result: FileContent = await readFile(path, isAbsolute);
+      if (id !== request.current) return;
       if (result.truncated) {
         setFileContent(result.message || "(truncated)");
       } else {
         setFileContent(result.content);
       }
     } catch (e: unknown) {
+      if (id !== request.current) return;
       // ApiError 的 message 即后端 detail，透传便于排查
       const detail = e instanceof Error && e.message && e.message !== "Unauthorized" ? e.message : null;
-      setFileError(detail ? `${i18n.t("fileBrowser.readFailed")}: ${detail}` : i18n.t("fileBrowser.readFailed"));
+      setFileError(
+        detail ? `${i18n.t("fileBrowser.readFailed")}: ${detail}` : i18n.t("fileBrowser.readFailed"),
+      );
     }
   };
 
-  return { entries, selectedPath, fileContent, fileError, loading, handleSelect, clearSelected, refresh, absolute: isAbsolute };
+  return {
+    entries,
+    selectedPath,
+    fileContent,
+    fileError,
+    loading,
+    treeError,
+    handleSelect,
+    clearSelected,
+    refresh,
+    absolute: isAbsolute,
+  };
 }
 
 // --- Collapsible Section ---
@@ -143,15 +201,23 @@ function FilePreview({
   fileContent,
   fileError,
   absolute,
+  onRetry,
 }: {
   selectedPath: string | null;
   fileContent: string | null;
   fileError: string | null;
   absolute: boolean;
+  onRetry: () => void;
 }) {
   const { t } = useTranslation();
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [imageError, setImageError] = useState(false);
+  const [imageVersion, setImageVersion] = useState(0);
+  useEffect(() => {
+    setImageError(false);
+    setPreviewImage(null);
+  }, [selectedPath, absolute]);
   const copyContent = async () => {
     if (fileContent === null) return;
     await navigator.clipboard.writeText(fileContent);
@@ -165,14 +231,50 @@ function FilePreview({
       <div className="border-t border-[var(--border)] flex flex-col" style={{ maxHeight: "30%" }}>
         <div className="flex items-center gap-1 border-b border-[var(--border)] p-2 text-xs font-medium text-[var(--accent)]">
           <span className="min-w-0 flex-1 truncate">{selectedPath}</span>
-          {fileContent !== null && <button type="button" onClick={copyContent} className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]" title="复制全部内容">{copied ? <Check size={13} className="text-[var(--success)]" /> : <Copy size={13} />}{copied ? "已复制" : "复制全部"}</button>}
+          {fileContent !== null && (
+            <button
+              type="button"
+              onClick={copyContent}
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]"
+              title={i18n.language.startsWith("zh") ? "复制全部内容" : "Copy all"}
+            >
+              {copied ? <Check size={13} className="text-[var(--success)]" /> : <Copy size={13} />}
+              {copied
+                ? i18n.language.startsWith("zh")
+                  ? "已复制"
+                  : "Copied"
+                : i18n.language.startsWith("zh")
+                  ? "复制全部"
+                  : "Copy all"}
+            </button>
+          )}
         </div>
         <div className="overflow-y-auto p-2 flex-1">
           {fileError ? (
-            <div className="text-xs text-[var(--danger)]">{fileError}</div>
+            <div className="text-xs text-[var(--danger)]">
+              {fileError}{" "}
+              <button className="underline" onClick={onRetry}>
+                {i18n.language.startsWith("zh") ? "重试" : "Retry"}
+              </button>
+            </div>
+          ) : isImageFile(selectedPath) && imageError ? (
+            <div className="text-xs text-[var(--danger)]">
+              {t("fileBrowser.readFailed")}{" "}
+              <button
+                className="underline"
+                onClick={() => {
+                  setImageError(false);
+                  setImageVersion((v) => v + 1);
+                }}
+              >
+                {i18n.language.startsWith("zh") ? "重试" : "Retry"}
+              </button>
+            </div>
           ) : isImageFile(selectedPath) ? (
             <img
-              src={getImageUrl(selectedPath, absolute)}
+              key={imageVersion}
+              onError={() => setImageError(true)}
+              src={`${getImageUrl(selectedPath, absolute)}&previewRetry=${imageVersion}`}
               alt={selectedPath}
               className="max-w-full max-h-[200px] object-contain rounded-lg mx-auto cursor-zoom-in"
               onClick={() => setPreviewImage(getImageUrl(selectedPath, absolute))}
@@ -199,7 +301,11 @@ function FilePreview({
           style={{ minHeight: "70vh" }}
         >
           {previewImage && (
-            <img src={previewImage} alt="Preview" className="max-w-full max-h-[80vh] object-contain rounded-lg" />
+            <img
+              src={previewImage}
+              alt="Preview"
+              className="max-w-full max-h-[80vh] object-contain rounded-lg"
+            />
           )}
         </div>
       </Modal>
@@ -224,10 +330,35 @@ function SearchResults({
   onOpenDoc?: (path: string, name: string) => void;
 }) {
   const WORKSPACE_EXTS = new Set([
-    ".xlsx", ".docx", ".pptx", ".html", ".md",
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".go", ".rs", ".java",
-    ".c", ".cpp", ".h", ".css", ".scss", ".vue", ".svelte", ".sh", ".bash",
-    ".yaml", ".yml", ".toml", ".sql", ".txt", ".xml",
+    ".xlsx",
+    ".docx",
+    ".pptx",
+    ".html",
+    ".md",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".json",
+    ".go",
+    ".rs",
+    ".java",
+    ".c",
+    ".cpp",
+    ".h",
+    ".css",
+    ".scss",
+    ".vue",
+    ".svelte",
+    ".sh",
+    ".bash",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".sql",
+    ".txt",
+    ".xml",
   ]);
   const isWorkspaceFile = (name: string) => {
     const ext = name.split(".").pop()?.toLowerCase();
@@ -309,7 +440,10 @@ function FileSearchBar({ value, onChange }: { value: string; onChange: (v: strin
   return (
     <div className="px-2 py-1.5 border-b border-[var(--border)]">
       <div className="relative">
-        <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] pointer-events-none" />
+        <Search
+          size={12}
+          className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] pointer-events-none"
+        />
         <input
           type="text"
           value={value}
@@ -330,23 +464,187 @@ function FileSearchBar({ value, onChange }: { value: string; onChange: (v: strin
   );
 }
 
-export default function FileBrowser({
+export default function FileBrowser(props: Props) {
+  return <WorkspaceBrowser key={props.workspace || ""} {...props} />;
+}
+
+function WorkspaceBrowser({
   collapsed,
   onToggle,
   sessionId,
   workspace,
   onOpenDoc,
   refreshTrigger,
+  onReference,
 }: Props) {
   const { t } = useTranslation();
   const isDesktop = useIsDesktop();
   const tree = useFileTree(workspace, !collapsed);
-
+  const git = useGitStatus(workspace, !!sessionId && !collapsed);
+  const marks = useMemo(() => gitMarks(git.status, workspace), [git.status, workspace]);
+  const [preferenceState, setPreferenceState] = useState(() => ({
+    workspace,
+    value: readPreferences(workspace),
+  }));
+  const preferences =
+    preferenceState.workspace === workspace ? preferenceState.value : readPreferences(workspace);
+  const updatePreferences = (update: (value: BrowserPreferences) => BrowserPreferences) => {
+    const next = update(preferences);
+    writePreferences(workspace, next);
+    setPreferenceState({ workspace, value: next });
+  };
+  useEffect(() => {
+    if (!collapsed) setPreferenceState({ workspace, value: readPreferences(workspace) });
+  }, [collapsed, workspace]);
+  const [reveal, setReveal] = useState<{ path: string }>();
+  const [collapseKey, setCollapseKey] = useState(0);
+  const [createRequest, setCreateRequest] = useState<{ id: number; type: "file" | "directory" }>();
+  const zh = i18n.language.startsWith("zh");
+  const label = (cn: string, en: string) => (zh ? cn : en);
+  const toggleFavorite = (entry: FileEntry) =>
+    updatePreferences((p) => ({
+      ...p,
+      favorites: p.favorites.some((e) => e.path === entry.path)
+        ? p.favorites.filter((e) => e.path !== entry.path)
+        : uniqueEntries([entry, ...p.favorites]),
+    }));
+  const remember = (path: string) => {
+    const entry: FileEntry = { path, name: path.split("/").pop() || path, type: "file" };
+    updatePreferences((p) => ({ ...p, recent: uniqueEntries([entry, ...p.recent]).slice(0, 20) }));
+  };
+  const openDocument =
+    onOpenDoc &&
+    ((path: string, name: string) => {
+      remember(path);
+      onOpenDoc(path, name);
+    });
+  const select = (path: string) => {
+    if (searchResults?.some((e) => e.path === path && e.type === "directory")) return;
+    remember(path);
+    void tree.handleSelect(path);
+  };
   // ── File search ──
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<FileEntry[] | null>(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const isAbsolute = !!workspace;
+
+  const toolbar = (
+    <>
+      {(
+        [
+          [
+            FilePlus,
+            label("新建文件", "New file"),
+            () => setCreateRequest((r) => ({ id: (r?.id || 0) + 1, type: "file" })),
+          ],
+          [
+            FolderPlus,
+            label("新建文件夹", "New folder"),
+            () => setCreateRequest((r) => ({ id: (r?.id || 0) + 1, type: "directory" })),
+          ],
+          [
+            ChevronsUp,
+            label("全部折叠", "Collapse all"),
+            () => {
+              setReveal(undefined);
+              setCollapseKey((k) => k + 1);
+            },
+          ],
+          [
+            preferences.showCaches ? EyeOff : Eye,
+            preferences.showCaches ? label("隐藏缓存", "Hide caches") : label("显示缓存", "Show caches"),
+            () => updatePreferences((p) => ({ ...p, showCaches: !p.showCaches })),
+          ],
+        ] as const
+      ).map(([Icon, title, action]) => (
+        <button
+          key={title}
+          type="button"
+          disabled={!!searchResults || tree.loading}
+          title={title}
+          aria-label={title}
+          onClick={action}
+          className="p-1 rounded text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]"
+        >
+          <Icon size={14} />
+        </button>
+      ))}
+    </>
+  );
+  const lists = (
+    <>
+      {(
+        [
+          [label("收藏", "Favorites"), preferences.favorites, true],
+          [label("最近打开", "Recent"), preferences.recent, false],
+        ] as const
+      ).map(
+        ([title, entries, favorite]) =>
+          entries.length > 0 && (
+            <CollapsibleSection
+              key={title}
+              defaultOpen={false}
+              title={`${title} · ${entries.length}`}
+              extra={
+                !favorite && entries.length > 0 ? (
+                  <button
+                    title={label("清空最近", "Clear recent")}
+                    aria-label={label("清空最近", "Clear recent")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updatePreferences((p) => ({ ...p, recent: [] }));
+                    }}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                ) : undefined
+              }
+            >
+              {entries.map((entry) => (
+                <div
+                  key={entry.path}
+                  className="group flex items-center gap-1 px-3 py-1 text-xs hover:bg-[var(--bg-tertiary)]"
+                >
+                  <button
+                    className="flex flex-1 min-w-0 items-center gap-1 text-left text-[var(--text-primary)]"
+                    title={entry.path}
+                    onClick={() => {
+                      if (entry.type === "directory") {
+                        setSearchQuery("");
+                        if (
+                          entry.path
+                            .split("/")
+                            .some((name) => isCacheEntry({ name, path: name, type: "directory" }))
+                        )
+                          updatePreferences((p) => ({ ...p, showCaches: true }));
+                        setReveal({ path: entry.path });
+                      } else select(entry.path);
+                    }}
+                  >
+                    {entry.type === "directory" ? (
+                      <Folder size={14} className="text-[var(--warning)]" />
+                    ) : (
+                      <FileTypeIcon name={entry.name} />
+                    )}
+                    <span className="truncate">{entry.name}</span>
+                  </button>
+                  {favorite && (
+                    <button
+                      title={label("取消收藏", "Remove favorite")}
+                      aria-label={label("取消收藏", "Remove favorite")}
+                      onClick={() => toggleFavorite(entry)}
+                    >
+                      <Star size={12} className="text-[var(--warning)]" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </CollapsibleSection>
+          ),
+      )}
+    </>
+  );
 
   // Debounced search with request cancellation
   useEffect(() => {
@@ -387,8 +685,9 @@ export default function FileBrowser({
   useEffect(() => {
     if (refreshTrigger !== undefined && refreshTrigger > 0) {
       tree.refresh();
+      void git.load();
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshTrigger]);
 
   if (collapsed) return null;
@@ -401,8 +700,12 @@ export default function FileBrowser({
         <div className="p-2 flex items-center justify-between border-b border-[var(--border)]">
           <span className="text-xs font-semibold text-[var(--text-primary)]">{t("fileBrowser.files")}</span>
           <div className="flex items-center gap-0.5">
+            {toolbar}
             <button
-              onClick={tree.refresh}
+              onClick={() => {
+                tree.refresh();
+                void git.load();
+              }}
               className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
               title={i18n.t("fileBrowser.refresh")}
             >
@@ -423,27 +726,60 @@ export default function FileBrowser({
 
         {/* Files / Search results */}
         <div className="overflow-y-auto" style={{ flex: "1 1 auto" }}>
+          {lists}
+          {tree.treeError && (
+            <div className="p-2 text-xs text-[var(--danger)]">
+              {label("加载失败", "Loading failed")}{" "}
+              <button
+                className="underline"
+                onClick={() => {
+                  tree.refresh();
+                  void git.load();
+                }}
+              >
+                {label("重试", "Retry")}
+              </button>
+            </div>
+          )}
           {searchResults ? (
             <SearchResults
               results={searchResults}
               busy={searchBusy}
               query={searchQuery.trim()}
-              onSelect={tree.handleSelect}
+              onSelect={select}
               selectedPath={tree.selectedPath}
-              onOpenDoc={onOpenDoc}
+              onOpenDoc={openDocument}
             />
-          ) : tree.loading ? (
+          ) : tree.loading && tree.entries.length === 0 ? (
             <div className="text-xs p-3 text-[var(--text-secondary)]">{t("common.loading")}</div>
           ) : (
             <FileTree
+              key={workspace || ""}
               entries={tree.entries}
-              onSelect={tree.handleSelect}
+              onSelect={select}
               onClearSelection={tree.clearSelected}
               selectedPath={tree.selectedPath}
               absolute={tree.absolute}
               rootPath={workspace || ""}
-              onOpenDoc={onOpenDoc}
-              onRefresh={tree.refresh}
+              onOpenDoc={openDocument}
+              onRefresh={() => {
+                tree.refresh();
+                void git.load();
+              }}
+              reveal={reveal}
+              showCaches={preferences.showCaches}
+              collapseKey={collapseKey}
+              createRequest={createRequest}
+              gitMarks={marks}
+              favorites={preferences.favorites}
+              onFavorite={toggleFavorite}
+              onReference={
+                onReference &&
+                ((entries) => {
+                  onReference(entries);
+                  if (!isDesktop) onToggle();
+                })
+              }
             />
           )}
         </div>
@@ -454,91 +790,136 @@ export default function FileBrowser({
           fileContent={tree.fileContent}
           fileError={tree.fileError}
           absolute={tree.absolute}
+          onRetry={() => tree.selectedPath && tree.handleSelect(tree.selectedPath)}
         />
 
         {/* Git Changes */}
         <ErrorBoundary>
-          {sessionId && <GitChanges workspace={workspace} collapsible />}
+          {sessionId && <GitChanges workspace={workspace} collapsible sharedStatus={git} />}
         </ErrorBoundary>
 
         {/* Molts */}
-        <ErrorBoundary>
-          {sessionId && <MoltTimeline sessionId={sessionId} collapsible />}
-        </ErrorBoundary>
+        <ErrorBoundary>{sessionId && <MoltTimeline sessionId={sessionId} collapsible />}</ErrorBoundary>
       </div>
     );
   }
 
   return (
-      /* Mobile: overlay drawer */
-      <div className="md:hidden">
-        <div
-          className="fixed inset-0 z-40 bg-[var(--bg-overlay)] backdrop-blur-sm animate-fade-in"
-          onClick={onToggle}
-        />
-        <div className="fixed bottom-0 left-0 right-0 z-50 bg-[var(--bg-secondary)] border-t border-[var(--border)] rounded-t-2xl shadow-[var(--shadow-lg)] animate-slide-up max-h-[75vh] flex flex-col">
-          <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
-            <span className="text-sm font-semibold text-[var(--text-primary)]">{t("fileBrowser.files")}</span>
-            <div className="flex items-center gap-1">
-              <button
-                onClick={tree.refresh}
-                className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
-                title={i18n.t("fileBrowser.refresh")}
-              >
-                <RefreshCw size={15} />
-              </button>
-              <button
-                onClick={onToggle}
-                className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
-              >
-                <X size={16} />
-              </button>
-            </div>
-          </div>
-          <FileSearchBar value={searchQuery} onChange={setSearchQuery} />
-          <div className="flex-1 overflow-y-auto">
-            {/* Mobile: show search results or file tree */}
-            {searchResults ? (
-              <SearchResults
-                results={searchResults}
-                busy={searchBusy}
-                query={searchQuery.trim()}
-                onSelect={tree.handleSelect}
-                selectedPath={tree.selectedPath}
-                onOpenDoc={onOpenDoc}
-              />
-            ) : tree.loading ? (
-              <div className="text-xs p-3 text-[var(--text-secondary)]">{t("common.loading")}</div>
-            ) : (
-              <FileTree
-                entries={tree.entries}
-                onSelect={tree.handleSelect}
-                onClearSelection={tree.clearSelected}
-                selectedPath={tree.selectedPath}
-                absolute={tree.absolute}
-                rootPath={workspace || ""}
-                onOpenDoc={onOpenDoc}
-                onRefresh={tree.refresh}
-              />
-            )}
-            <ErrorBoundary>
-              {sessionId && <GitChanges workspace={workspace} />}
-            </ErrorBoundary>
-            <ErrorBoundary>
-              {sessionId && <MoltTimeline sessionId={sessionId} />}
-            </ErrorBoundary>
+    /* Mobile: overlay drawer */
+    <div className="md:hidden">
+      <div
+        className="fixed inset-0 z-40 bg-[var(--bg-overlay)] backdrop-blur-sm animate-fade-in"
+        onClick={onToggle}
+      />
+      <div className="fixed bottom-0 left-0 right-0 z-50 bg-[var(--bg-secondary)] border-t border-[var(--border)] rounded-t-2xl shadow-[var(--shadow-lg)] animate-slide-up max-h-[75vh] flex flex-col">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
+          <span className="text-sm font-semibold text-[var(--text-primary)]">{t("fileBrowser.files")}</span>
+          <div className="flex items-center gap-1">
+            {toolbar}
+            <button
+              onClick={() => {
+                tree.refresh();
+                void git.load();
+              }}
+              className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
+              title={i18n.t("fileBrowser.refresh")}
+            >
+              <RefreshCw size={15} />
+            </button>
+            <button
+              onClick={onToggle}
+              className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors"
+            >
+              <X size={16} />
+            </button>
           </div>
         </div>
+        <FileSearchBar value={searchQuery} onChange={setSearchQuery} />
+        <div className="flex-1 overflow-y-auto">
+          {/* Mobile: show search results or file tree */}
+          {lists}
+          {tree.treeError && (
+            <div className="p-2 text-xs text-[var(--danger)]">
+              {label("加载失败", "Loading failed")}{" "}
+              <button
+                className="underline"
+                onClick={() => {
+                  tree.refresh();
+                  void git.load();
+                }}
+              >
+                {label("重试", "Retry")}
+              </button>
+            </div>
+          )}
+          {searchResults ? (
+            <SearchResults
+              results={searchResults}
+              busy={searchBusy}
+              query={searchQuery.trim()}
+              onSelect={select}
+              selectedPath={tree.selectedPath}
+              onOpenDoc={openDocument}
+            />
+          ) : tree.loading && tree.entries.length === 0 ? (
+            <div className="text-xs p-3 text-[var(--text-secondary)]">{t("common.loading")}</div>
+          ) : (
+            <FileTree
+              key={workspace || ""}
+              entries={tree.entries}
+              onSelect={select}
+              onClearSelection={tree.clearSelected}
+              selectedPath={tree.selectedPath}
+              absolute={tree.absolute}
+              rootPath={workspace || ""}
+              onOpenDoc={openDocument}
+              onRefresh={() => {
+                tree.refresh();
+                void git.load();
+              }}
+              reveal={reveal}
+              showCaches={preferences.showCaches}
+              collapseKey={collapseKey}
+              createRequest={createRequest}
+              gitMarks={marks}
+              favorites={preferences.favorites}
+              onFavorite={toggleFavorite}
+              onReference={
+                onReference &&
+                ((entries) => {
+                  onReference(entries);
+                  if (!isDesktop) onToggle();
+                })
+              }
+            />
+          )}
+          <FilePreview
+            selectedPath={tree.selectedPath}
+            fileContent={tree.fileContent}
+            fileError={tree.fileError}
+            absolute={tree.absolute}
+            onRetry={() => tree.selectedPath && tree.handleSelect(tree.selectedPath)}
+          />
+          <ErrorBoundary>
+            {sessionId && <GitChanges workspace={workspace} sharedStatus={git} />}
+          </ErrorBoundary>
+          <ErrorBoundary>{sessionId && <MoltTimeline sessionId={sessionId} />}</ErrorBoundary>
+        </div>
       </div>
+    </div>
   );
 }
 
 // Minimal error boundary
 import { Component, ReactNode } from "react";
-interface EBState { hasError: boolean }
+interface EBState {
+  hasError: boolean;
+}
 class ErrorBoundary extends Component<{ children: ReactNode }, EBState> {
   state: EBState = { hasError: false };
-  static getDerivedStateFromError(): EBState { return { hasError: true }; }
+  static getDerivedStateFromError(): EBState {
+    return { hasError: true };
+  }
   render() {
     if (this.state.hasError) return null;
     return this.props.children;

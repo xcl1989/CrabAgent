@@ -32,7 +32,9 @@ export function toolDisplayName(name: string): string {
   return labels[kind] ?? name;
 }
 
-export function getToolSummary(content: string): { name: string; summary: string } {
+const MAX_SUMMARY_LEN = 64;
+
+export function getToolCaption(content: string): { name: string; summary: string; described?: boolean } {
   try {
     const data = JSON.parse(content);
     const name = data.name || "unknown";
@@ -45,7 +47,7 @@ export function getToolSummary(content: string): { name: string; summary: string
       (value): value is string => typeof value === "string" && value.trim().length > 0,
     );
     if (meta !== undefined) {
-      return { name, summary: meta.replace(/\s+/g, " ").trim().slice(0, 40) };
+      return { name, described: true, summary: meta.replace(/\s+/g, " ").trim().slice(0, MAX_SUMMARY_LEN) };
     }
     // Otherwise show the most telling argument — never agy's internal flags, which
     // used to surface as a bare "true" in the card header.
@@ -56,8 +58,13 @@ export function getToolSummary(content: string): { name: string; summary: string
     );
     const val = firstKey ? args[firstKey] : undefined;
     const summary = typeof val === "string" ? val : JSON.stringify(val);
-    return { name, summary: (summary || "").slice(0, 40) };
+    return { name, summary: (summary || "").slice(0, MAX_SUMMARY_LEN) };
   } catch {
-    return { name: "unknown", summary: content.slice(0, 40) };
+    return { name: "unknown", summary: content.slice(0, MAX_SUMMARY_LEN) };
   }
+}
+
+export function getToolSummary(content: string) {
+  const { name, summary } = getToolCaption(content);
+  return { name, summary };
 }

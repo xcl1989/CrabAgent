@@ -1,4 +1,22 @@
 {
+  "workspaceCanvas": {
+    "filesTab": "Documents & code"
+  },
+  "commandPalette": {
+    "open": "Command palette",
+    "quickActions": "Quick actions",
+    "navigation": "Navigation",
+    "sessions": "Recent chats",
+    "workspaces": "Switch workspace",
+    "triggerHint": "Search or run…",
+    "placeholder": "Search commands, workspaces and chat history…",
+    "history": "Chat history",
+    "searching": "Searching chats…",
+    "failed": "History unavailable",
+    "select": "Select",
+    "run": "Run",
+    "total": "Results: {{total}}"
+  },
   "nav": {
     "collaboration": "Collaboration",
     "chat": "Chat",
@@ -17,6 +35,8 @@
     "logout": "Logout"
   },
   "common": {
+    "clear": "Clear",
+    "later": "Later",
     "resetView": "Reset filters",
     "clearQuery": "Clear search",
     "delete": "Delete",
@@ -52,9 +72,19 @@
     "passwordPlaceholder": "At least 6 characters",
     "createAccount": "Create Account",
     "defaultHint": "Default: admin / xcl1989",
-    "version": "v0.20.7 · Local-first AI agent platform"
+    "version": "v0.22.0 · Local-first AI agent platform"
   },
   "chat": {
+    "attachFile": "Attach file",
+    "confirmFailed": "Confirmation failed or expired",
+    "imageReadFailed": "Image could not be read",
+    "goalSaveFailed": "Goal could not be saved",
+    "sendFailed": "Message could not be sent",
+    "imageTooLarge": "Image exceeds 5 MB limit",
+    "inputFailed": "Failed to submit answer",
+    "tooManyImages": "Up to 5 images per message",
+    "unsupportedFileType": "Unsupported file type: {{name}}",
+    "uploadFailed": "File upload failed",
     "memoryReferences": "Memory sent with this turn ({{count}})",
     "memoryReferences_one": "Memory sent with this turn ({{count}})",
     "memoryReferences_other": "Memories sent with this turn ({{count}})",
@@ -290,6 +320,7 @@
     "deleteProviderDesc": "This will permanently remove the provider and its encrypted API key."
   },
   "session": {
+    "group": {"pinned": "Pinned", "today": "Today", "yesterday": "Yesterday", "thisWeek": "This week", "lastWeek": "Last week", "earlier": "Earlier", "voice": "Voice tasks"},
     "newChat": "New Chat",
     "deleteSession": "Delete session",
     "deleteConfirm": "Delete conversation \"{{title}}\"?",
@@ -404,6 +435,17 @@
     "noTask": "Working…"
   },
   "chatPanel": {
+    "modelWait": "Waiting for model…",
+    "viewScreenshot": "View screenshot",
+    "loadingScreenshot": "Loading screenshot…",
+    "missingScreenshot": "Screenshot unavailable",
+    "retryScreenshot": "Retry",
+    "noPreview": "No preview available",
+    "hiddenRemoved": "{{total}} more removed lines",
+    "hiddenAdded": "{{total}} more added lines",
+    "approvalRequired": "Pending approval",
+    "questionRequired": "Pending question",
+    "noResult": "No result",
     "older": "Load earlier messages",
     "toolRequiresPermission": "{{tool}} requires permission",
     "typeAnswer": "Type your answer…",
@@ -451,6 +493,7 @@
     "delegateTo": "Delegate to {{count}} agent(s)"
   },
   "toolResult": {
+    "tool": "Tool",
     "edit": "Edit",
     "write": "Write",
     "read": "Read",
@@ -565,6 +608,7 @@
     "acpRuntimeConfig": "Runtime"
   },
   "chatPage": {
+    "reasoningDefault": "Default",
     "model": "Model",
     "effort": "Effort",
     "modelPlaceholder": "type model id…",

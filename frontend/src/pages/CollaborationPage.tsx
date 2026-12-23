@@ -1,3 +1,4 @@
+import { ManagementHeader } from "./ManagementHeader";
 import { FolderGit2, GitPullRequest, ArrowRightLeft, FilePenLine, Plus, UsersRound } from "lucide-react";
 import { ListSearch } from "./ListSearch";
 import { useEffect, useRef, useState } from "react";
@@ -97,13 +98,11 @@ export default function CollaborationPage({ sessionId, onBindingChange }: { sess
   const project = projects.find(p => p.id === selected);
   return <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-primary)] text-[var(--text-primary)] md:flex-row">
     <aside className="shrink-0 overflow-y-auto border-b border-[var(--border)] bg-[var(--bg-secondary)] p-3 max-md:max-h-[42%] md:w-60 md:border-b-0 md:border-r lg:w-64">
-      <header className="flex items-center gap-2 px-1 py-2">
-        <UsersRound size={19} className="text-[var(--brand)]" />
-        <h1 className="text-base font-semibold">项目协作</h1>
+      <ManagementHeader className="management-header--compact" title="项目协作" icon={<UsersRound size={19} />}>
         <span className="text-xs tabular-nums text-[var(--text-secondary)]">{projects.length}</span>
         <button hidden={!projects.length} aria-label={creating ? "收起新建项目" : "新建项目"} title={creating ? "收起新建项目" : "新建项目"} aria-expanded={creating} onClick={() => setCreating(!creating)}
           className="ml-auto grid size-8 place-items-center rounded-lg text-[var(--brand)] hover:bg-[var(--brand-bg)] [&[hidden]]:hidden"><Plus size={18} className={creating ? "rotate-45" : undefined} /></button>
-      </header>
+      </ManagementHeader>
       {(!loading && (!projects.length || creating)) && (
       <section className="mb-3 grid gap-2 border-b border-[var(--border)] pb-3">
         <div className="min-w-0"><Input aria-label="项目名称" placeholder="项目名称" value={name} onChange={(e) => setName(e.target.value)} /></div>
@@ -116,8 +115,8 @@ export default function CollaborationPage({ sessionId, onBindingChange }: { sess
           <p className="text-xs text-[var(--text-tertiary)]">{error ? <button className="underline" onClick={() => perform(loadProjects)}>重新加载项目</button> : "暂无协作项目，请先创建一个项目。"}</p>
         ) : (
           projects.map(p => <button key={p.id} disabled={busy} aria-pressed={selected === p.id} title={p.workspace}
-            onClick={() => choose(p.id)} className="flex shrink-0 items-center gap-2 rounded-lg px-3 py-2.5 text-left text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] aria-pressed:bg-[var(--brand-bg)] aria-pressed:font-semibold aria-pressed:text-[var(--brand)] max-md:max-w-60">
-            <FolderGit2 size={16} className="shrink-0" /><span className="truncate">{p.name}</span>
+            onClick={() => choose(p.id)} className="flex shrink-0 items-center gap-2 rounded-lg border border-transparent px-3 py-2 text-left text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]/70 aria-pressed:border-[var(--border-subtle)] aria-pressed:bg-[var(--bg-elevated)] aria-pressed:font-medium aria-pressed:text-[var(--text-primary)] aria-pressed:shadow-[var(--shadow-sm)] max-md:max-w-60">
+            <FolderGit2 size={15} className="shrink-0" /><span className="truncate">{p.name}</span>
           </button>)
         )}
       </nav>
@@ -156,7 +155,7 @@ export default function CollaborationPage({ sessionId, onBindingChange }: { sess
           <div className="flex flex-wrap gap-1">
             {[["all", "全部"], ["active", "进行中的认领"], ["handoff", "交接"], ["mine", "当前对话"]].map(([key, label]) => (
               <button key={key} disabled={key === "mine" && !sessionId} aria-pressed={filter === key} onClick={() => setFilter(key)}
-                className="rounded-lg px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] aria-pressed:bg-[var(--brand-bg)] aria-pressed:text-[var(--brand)] disabled:opacity-40">{label}</button>
+                className="rounded-lg border border-transparent px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] aria-pressed:border-[var(--border-subtle)] aria-pressed:bg-[var(--bg-elevated)] aria-pressed:text-[var(--text-primary)] aria-pressed:shadow-[var(--shadow-sm)] disabled:opacity-40">{label}</button>
             ))}
           </div>
           {readError && <p role="alert" className="text-xs text-[var(--danger)]">记录未能更新，请点击刷新重试。</p>}

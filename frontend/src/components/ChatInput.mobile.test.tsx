@@ -8,7 +8,8 @@ describe("chat composer responsive layout", () => {
   const props = { replaying: false, onSend: () => {}, onAbort: () => {}, onFileUpload: () => {}, onFilePaste: () => {}, onDelegateOpen: () => {} };
   it("keeps the input shrinkable and exposes mobile actions", () => {
     const html = renderToStaticMarkup(<ChatInput {...props} sending={false} showDelegate onGoalOpen={() => {}} />);
-    expect(html).toContain("order-first basis-full sm:order-none sm:basis-auto sm:flex-1");
+    expect(html).toContain("chat-composer-card w-full min-w-0");
+    expect(html).toContain("flex flex-wrap items-center justify-between");
     expect(html).toContain('aria-label="chat.delegate"');
     expect(html).toContain('aria-label="chat.attachFile"');
     expect(html).toContain('aria-label="common.send"');

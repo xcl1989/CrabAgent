@@ -218,7 +218,8 @@ async def test_finish_run_broadcasts_task_updated_with_session(db, monkeypatch):
     # start broadcast
     assert any(t == "task_updated" and d["status"] == "in_progress" for t, d in events)
 
-    await task_service.finish_agent_run(db, run_id, 1, "completed", result_summary="报告完成")
+    summary = "报告完成\n\n| 项目 | 状态 |\n|---|---|\n" + "| 测试 | 通过 |\n" * 100
+    await task_service.finish_agent_run(db, run_id, 1, "completed", result_summary=summary)
 
     # terminal broadcast with card payload
     updates = [d for t, d in events if t == "task_updated"]
@@ -227,7 +228,7 @@ async def test_finish_run_broadcasts_task_updated_with_session(db, monkeypatch):
     assert final["status"] == "done"
     assert final["session_id"] == "sess-1"
     assert final["title"] == "生成报告"
-    assert final["result_summary"] == "报告完成"
+    assert final["result_summary"] == summary
 
 
 @pytest.mark.asyncio
@@ -309,3 +310,10 @@ async def test_judge_task_recompletion_rearms_unread_result(db):
 
     refreshed = (await db.execute(select(Task).where(Task.id == tid))).scalar_one()
     assert refreshed.result_viewed_at is None
+
+
+def test_card_summary_preserves_row_boundary():
+    row = '| 测试 | 通过 |\n'
+    result = task_service._card_summary(row * 500)
+    assert len(result) <= 4000
+    assert result.endswith('通过 |\n\n… 摘要已截短，请查看对话原文。')

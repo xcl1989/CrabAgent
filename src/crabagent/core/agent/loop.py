@@ -671,6 +671,8 @@ async def _run_agent(
                                 "non_cached_tokens": non_cached_tokens,
                                 "completion_tokens": completion_tokens,
                                 "reasoning_tokens": reasoning_tokens,
+                                "context_tokens": context.visible_tokens,
+                                "context_limit": get_model_token_limit(model),
                             }
                         )
 
@@ -984,7 +986,7 @@ async def _run_agent(
             else:
                 gathered = await asyncio.gather(*[_run_and_emit(m) for m in tool_metas], return_exceptions=True)
 
-            pending_tool_images: list[tuple[str, list[dict]]] = []
+            pending_tool_images: list[tuple[str, str, list[dict]]] = []
             for i in range(len(tool_metas)):
                 result_entry = gathered[i]
                 meta = tool_metas[i]
@@ -1021,16 +1023,18 @@ async def _run_agent(
 
                 await context.event_bus.emit(AgentEvent(type=EventType.MESSAGE_CREATED, data={"message": tool_msg}))
                 if image_blocks:
-                    pending_tool_images.append((meta["name"], image_blocks))
+                    pending_tool_images.append((meta["name"], tc["id"], image_blocks))
 
             # All tool responses must stay contiguous after the assistant tool_calls
             # message. Append visual follow-ups only after the complete tool block.
-            for tool_name, image_blocks in pending_tool_images:
+            for tool_name, call_id, image_blocks in pending_tool_images:
                 image_msg = {
                     "role": "user",
                     "content": [
                         {
                             "type": "text",
+                            # Persist correlation inside the block; _build_messages strips metadata.
+                            "visual_call_id": call_id,
                             "text": f"Visual output returned by tool `{tool_name}`. Inspect it directly.",
                         },
                         *image_blocks,
@@ -1038,6 +1042,7 @@ async def _run_agent(
                     "agent": context.current_agent,
                     "internal": True,
                 }
+                # Persist visual context for later turns. The chat renderer hides this transport envelope.
                 context.messages.append(image_msg)
                 await context.event_bus.emit(AgentEvent(type=EventType.MESSAGE_CREATED, data={"message": image_msg}))
 

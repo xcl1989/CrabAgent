@@ -116,7 +116,8 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
           subAgentContents.current.set(subId, prev_content + text);
         } else if (ev.type === "sub_agent_tool_call") {
           const name = (ev.data.name as string) || "";
-          const args = JSON.stringify(ev.data.arguments || {});
+          const payload = ev.data.arguments || {};
+          const args = JSON.stringify(payload);
           const prev_content = subAgentContents.current.get(subId) || "";
           subAgentContents.current.set(subId, prev_content + `\n→ ${name}(${args.slice(0, 120)})\n`);
         } else if (ev.type === "sub_agent_tool_result") {
@@ -380,6 +381,11 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
           totalCached: (event.data.total_cached as number) || undefined,
           totalCompletion: (event.data.total_completion as number) || undefined,
           totalConsumed: (event.data.total_consumed as number) || undefined,
+          lastPrompt: (event.data.last_prompt as number) || undefined,
+          lastCached: (event.data.last_cached as number) ?? undefined,
+          lastCompletion: (event.data.last_completion as number) ?? undefined,
+          changes: event.data.molt_changes as import("../components/TurnStats").TurnChanges | undefined,
+          toolCount: event.data.tool_count as number | undefined,
         };
         setMessages((prev) => [
           ...prev.map((m) => (m.role === "thinking" && m.isStreaming ? { ...m, isStreaming: false } : m)),
@@ -407,7 +413,7 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
         }
       }
       if (event.type.startsWith("sub_agent_")) {
-        if (event.type === "sub_agent_start" || event.type === "sub_agent_end" || event.type === "sub_agent_error") {
+        if (event.type === "sub_agent_tool_call" || event.type === "sub_agent_start" || event.type === "sub_agent_end" || event.type === "sub_agent_error") {
           onEventRef.current?.(event);
         }
         pendingSubEventsRef.current.push(event);

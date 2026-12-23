@@ -240,7 +240,7 @@ export default function WorkspaceSwitcher({ current, onChange, onOverlayChange, 
 
   return (
     <div ref={ref} className="relative">
-      <button onClick={() => setOpen(!open)} className={cn("flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors", "bg-[var(--bg-tertiary)] border border-[var(--border)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] text-[var(--text-secondary)]")}>
+      <button onClick={() => setOpen(!open)} className={cn("flex items-center gap-1.5 h-7 px-2.5 rounded-lg text-xs font-medium transition-colors", "bg-[var(--bg-secondary)] border border-[var(--border)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] text-[var(--text-secondary)]")}>
         <FolderOpen size={12} />
         <span className="truncate max-w-[120px]">{displayName}</span>
         {attentionBadge(current || currentWorkspacePath) ?? (totalActive > 0 && <span className="inline-flex items-center justify-center min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-bold leading-none animate-pulse" style={{ background: "var(--success)", color: "#fff" }} title={`${totalActive} 个活跃会话`}>{totalActive}</span>)}

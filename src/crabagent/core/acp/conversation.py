@@ -452,6 +452,17 @@ async def run_acp_turn(
             context.visible_tokens = (
                 int(total) if isinstance(total, int) and total > 0 else uncached + cached + completion
             )
+        context.total_tokens = context.visible_tokens
+
+        from crabagent.core.agent.token_limits import get_model_token_limit
+
+        context_size = usage.get("context_size")
+        resolved_model = str(context.metadata.get("resolved_model") or "")
+        context_limit = (
+            int(context_size)
+            if isinstance(context_size, int) and context_size > 0
+            else (get_model_token_limit(resolved_model) if resolved_model else 0)
+        )
 
         steps = max(usage_updates, tool_batches + (1 if text_parts or not tool_calls else 0), 1)
         context.iteration = steps
@@ -469,6 +480,8 @@ async def run_acp_turn(
                 "non_cached_tokens": uncached,
                 "completion_tokens": completion,
                 "reasoning_tokens": reasoning,
+                "context_tokens": context.visible_tokens,
+                "context_limit": context_limit,
             }
         )
 

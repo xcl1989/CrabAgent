@@ -923,6 +923,9 @@ class TokenUsage(Base):
     # Number of LLM calls represented by this row (1 for normal loop iterations;
     # >=1 for external ACP agents that report one aggregate usage block per turn).
     call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # Current context-window occupancy and model window limit at this step/turn.
+    context_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    context_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     branch_id: Mapped[str] = mapped_column(String(32), default="main")
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -1494,6 +1497,8 @@ async def init_db() -> None:
         # Add provider column for existing databases
         await ensure_column(conn, "execution_spans", "provider", "VARCHAR(100) DEFAULT ''")
         await ensure_column(conn, "token_usage", "call_count", "INTEGER NOT NULL DEFAULT 1")
+        await ensure_column(conn, "token_usage", "context_tokens", "INTEGER NOT NULL DEFAULT 0")
+        await ensure_column(conn, "token_usage", "context_limit", "INTEGER NOT NULL DEFAULT 0")
 
     from crabagent.core.provider_store import migrate_plaintext_keys
 
@@ -3059,6 +3064,8 @@ async def token_usage_batch_create(records: list[dict]) -> None:
                     total_tokens=prompt + completion,
                     iteration=r.get("iteration", 0),
                     call_count=max(int(r.get("call_count") or 1), 1),
+                    context_tokens=max(int(r.get("context_tokens") or 0), 0),
+                    context_limit=max(int(r.get("context_limit") or 0), 0),
                     branch_id=r.get("branch_id", "main"),
                 )
             )
@@ -3485,6 +3492,8 @@ async def token_usage_session_summary(user_id: int, session_id: str) -> dict:
     sub-agent runs are not double counted).
     Returns zeroed fields instead of 404 when there is no data yet.
     """
+    import json
+
     from sqlalchemy import func, select
 
     async with async_session_factory() as db:
@@ -3525,6 +3534,85 @@ async def token_usage_session_summary(user_id: int, session_id: str) -> dict:
         )
         turns, elapsed = run_agg.one()
 
+        latest_usage = (
+            await db.execute(
+                select(TokenUsage)
+                .where(TokenUsage.user_id == user_id, TokenUsage.session_id == session_id)
+                .order_by(TokenUsage.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        conv_row = (
+            await db.execute(
+                select(Conversation.id, Conversation.tokens, Conversation.model)
+                .where(Conversation.user_id == user_id, Conversation.session_id == session_id)
+                .limit(1)
+            )
+        ).one_or_none()
+
+        context_tokens = 0
+        context_limit = 0
+        compressed_after_usage = False
+        if conv_row is not None and (conv_row.tokens or 0) == 0 and latest_usage is not None:
+            latest_compress_at = (
+                await db.execute(
+                    select(Message.created_at)
+                    .where(Message.conversation_id == conv_row.id, Message.role == "compress")
+                    .order_by(Message.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if (
+                latest_compress_at is not None
+                and latest_usage.created_at is not None
+                and latest_compress_at >= latest_usage.created_at
+            ):
+                compressed_after_usage = True
+
+        if latest_usage is not None and not compressed_after_usage:
+            if (latest_usage.context_tokens or 0) > 0:
+                context_tokens = int(latest_usage.context_tokens)
+            elif (latest_usage.call_count or 1) <= 1:
+                context_tokens = max(
+                    int(latest_usage.prompt_tokens or 0)
+                    + int(latest_usage.completion_tokens or 0)
+                    - int(latest_usage.reasoning_tokens or 0),
+                    0,
+                )
+            elif conv_row is not None:
+                # Legacy multi-step ACP row (call_count > 1) stored cumulative turn tokens
+                # in TokenUsage; recover the real context occupancy from the latest stats row.
+                stats_content = (
+                    await db.execute(
+                        select(Message.content)
+                        .where(Message.conversation_id == conv_row.id, Message.role == "stats")
+                        .order_by(Message.id.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if stats_content:
+                    try:
+                        parsed_stats = json.loads(stats_content)
+                        if isinstance(parsed_stats, dict) and isinstance(parsed_stats.get("tokens"), int):
+                            context_tokens = max(int(parsed_stats["tokens"]), 0)
+                    except Exception:
+                        pass
+                if context_tokens == 0 and (conv_row.tokens or 0) > 0:
+                    context_tokens = int(conv_row.tokens)
+
+        if latest_usage is not None and (latest_usage.context_limit or 0) > 0:
+            context_limit = int(latest_usage.context_limit)
+        else:
+            model_for_limit = (
+                (latest_usage.model if latest_usage is not None and latest_usage.model else "")
+                or (conv_row.model if conv_row is not None and conv_row.model else "")
+            )
+            if model_for_limit:
+                from crabagent.core.agent.token_limits import get_model_token_limit
+
+                context_limit = int(get_model_token_limit(model_for_limit))
+
     prompt_tokens = int(prompt_tokens or 0)
     cached_tokens = int(cached_tokens or 0)
     return {
@@ -3536,6 +3624,9 @@ async def token_usage_session_summary(user_id: int, session_id: str) -> dict:
         "completion_tokens": int(completion_tokens or 0),
         "reasoning_tokens": int(reasoning_tokens or 0),
         "cache_hit_rate": round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0,
+        "context_tokens": context_tokens,
+        "context_limit": context_limit,
+        "context_usage_rate": round(context_tokens / context_limit, 4) if context_limit > 0 else 0,
         "calls": int(calls or 0),
         "turns": int(turns or 0),
         "elapsed": round(float(elapsed or 0), 1),

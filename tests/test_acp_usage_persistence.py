@@ -256,3 +256,74 @@ async def test_call_count_aggregates_multi_step_acp_turns(factory):
     assert detail["total"]["calls"] == 13
     assert detail["records"][0]["call_count"] == 12
     assert detail["records"][1]["call_count"] == 1
+
+
+async def test_session_summary_exposes_context_window_not_cumulative_total(factory):
+    """Session summary must report current context window size separately from cumulative tokens."""
+    # Multi-step ACP turn: 402,809 cumulative tokens across 11 calls, but only 52,000 in current context window.
+    await db.token_usage_batch_create(
+        [
+            {
+                "user_id": 1,
+                "session_id": "s-ctx-acp",
+                "agent_name": "antigravity",
+                "model": "gemini-4-neon",
+                "provider": "antigravity-acp",
+                "prompt_tokens": 400_429,
+                "cached_tokens": 340_416,
+                "completion_tokens": 2_380,
+                "reasoning_tokens": 0,
+                "iteration": 11,
+                "call_count": 11,
+                "context_tokens": 52_000,
+                "context_limit": 1_048_576,
+            }
+        ]
+    )
+
+    summary = await db.token_usage_session_summary(1, "s-ctx-acp")
+    assert summary["total_tokens"] == 402_809
+    assert summary["context_tokens"] == 52_000
+    assert summary["context_limit"] == 1_048_576
+    assert summary["context_usage_rate"] == round(52_000 / 1_048_576, 4)
+
+
+async def test_session_summary_recovers_legacy_acp_context_from_stats_message(factory):
+    """Legacy multi-step ACP rows without context_tokens fall back to the latest stats message."""
+    async with factory() as s:
+        conv = db.Conversation(user_id=1, session_id="s-legacy-acp", title="Legacy", model="gemini-4-neon", tokens=0)
+        s.add(conv)
+        await s.flush()
+        s.add(
+            db.Message(
+                conversation_id=conv.id,
+                role="stats",
+                content=json.dumps({"tokens": 48_500, "total_prompt": 400_429, "total_completion": 2_380}),
+                sequence=1,
+            )
+        )
+        s.add(
+            db.TokenUsage(
+                user_id=1,
+                session_id="s-legacy-acp",
+                agent_name="antigravity",
+                model="gemini-4-neon",
+                provider="antigravity-acp",
+                prompt_tokens=400_429,
+                cached_tokens=340_416,
+                non_cached_tokens=60_013,
+                completion_tokens=2_380,
+                reasoning_tokens=0,
+                total_tokens=402_809,
+                iteration=11,
+                call_count=11,
+                context_tokens=0,
+                context_limit=0,
+            )
+        )
+        await s.commit()
+
+    summary = await db.token_usage_session_summary(1, "s-legacy-acp")
+    assert summary["total_tokens"] == 402_809
+    assert summary["context_tokens"] == 48_500
+    assert summary["context_limit"] == 1_048_576

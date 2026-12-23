@@ -1,3 +1,4 @@
+import { ManagementHeader } from "./ManagementHeader";
 import LinkDevicesPanel from "../components/LinkDevicesPanel";
 import LinkUpdatePanel from "../components/LinkUpdatePanel";
 import VoiceSettings from '../components/VoiceSettings';
@@ -290,8 +291,7 @@ export default function SettingsPage() {
           </select>
         </nav>
         <div className="settings-main">
-          <header className="settings-heading">
-            <h2>{current.label}</h2>
+          <ManagementHeader className="settings-heading" title={current.label} level={2}>
             {activeTab === 'voice' && <span>自动保存到本机</span>}
             {(activeTab in dirty || pending.length > 0) && <div className="settings-actions">
               {!!pending.length && <span role="status" title={pending.join('、')}>{pending.length} 个分类未保存</span>}
@@ -300,7 +300,7 @@ export default function SettingsPage() {
                 {saving ? t('settingsPage.saving') : t('settingsPage.save')}
               </Button>
             </div>}
-          </header>
+          </ManagementHeader>
           <div key={activeTab} className="settings-scroll" data-panel={activeTab}>
             {activeTab === "appearance" && <ThemeSettingsPanel />}
             {activeTab === "general" && (

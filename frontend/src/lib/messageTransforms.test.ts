@@ -480,3 +480,32 @@ describe("reconcileMessagesAfterReload", () => {
     expect(merged[1].isStreaming).toBe(false);
   });
 });
+
+it("hides only legacy tool-image envelopes, keeping real user attachments", () => {
+  const marker = "Visual output returned by tool `macos_capture`. Inspect it directly.";
+  const row = (id: number, text: string) => ({
+    id, sequence: id, created_at: null, role: "user", has_images: true,
+    content: JSON.stringify([{ type: "text", text }, { type: "image_url", image_url: { url: "" } }]),
+  });
+  const messages = dbMessagesToChat([row(1, marker), row(2, "看看截图"), { ...row(3, marker), content: marker }]);
+  expect(messages.map(m => m.content)).toEqual(["看看截图", marker]);
+  expect(messages[0].lazy_images).toBe(true);
+});
+
+it("links a read image to its exact call live and after reload, never to a text read", () => {
+  const content = [
+    { type: "text", text: "Visual output returned by tool `read`. Inspect it directly.", visual_call_id: "img" },
+    { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+  ];
+  const rows = ["img", "text"].map((id, i) => ({ id: i + 1, sequence: i + 1, created_at: null,
+    role: "tool", name: "read", content: "ok", tool_call_id: id }));
+  const live = sseEventToMessages({type: "message_created", timestamp: 1,
+    data: { message: { internal: true, role: "user", content } } }, dbMessagesToChat(rows));
+  expect(live[0].toolVisual?.urls).toEqual(["data:image/png;base64,AAAA"]);
+  expect(live[1].toolVisual).toBeUndefined();
+  const history = dbMessagesToChat([...rows, { id: 3, sequence: 3, created_at: null, role: "user",
+    content: JSON.stringify([content[0], { type: "image_url", image_url: { url: "" } }]), has_images: true }]);
+  expect(history).toHaveLength(2);
+  expect(history[0].toolVisual).toEqual({ messageId: 3 });
+  expect(history[1].toolVisual).toBeUndefined();
+});

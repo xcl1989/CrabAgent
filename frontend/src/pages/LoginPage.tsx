@@ -42,36 +42,14 @@ export default function LoginPage({ onLogin }: Props) {
   };
 
   return (
-    <div
-      className="relative flex items-center justify-center min-h-screen overflow-hidden"
-      style={{
-        background:
-          "radial-gradient(ellipse at top, var(--brand-bg) 0%, transparent 50%), radial-gradient(ellipse at bottom right, var(--accent-bg) 0%, transparent 50%), var(--bg-primary)",
-      }}
-    >
-      {/* Decorative pattern */}
-      <div
-        className="absolute inset-0 opacity-[0.015] pointer-events-none"
-        style={{
-          backgroundImage:
-            "radial-gradient(circle at 1px 1px, var(--text-primary) 1px, transparent 0)",
-          backgroundSize: "24px 24px",
-        }}
-      />
-
+    <div className="relative flex items-center justify-center min-h-screen overflow-hidden bg-[var(--bg-primary)]">
       <div className="relative w-full max-w-sm mx-4 animate-slide-up">
         {/* Logo */}
         <div className="flex flex-col items-center mb-6">
-          <div
-            className="w-14 h-14 rounded-2xl flex items-center justify-center text-2xl mb-3 shadow-[var(--shadow-lg)]"
-            style={{
-              background:
-                "linear-gradient(135deg, var(--brand) 0%, var(--brand-active) 100%)",
-            }}
-          >
+          <div className="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl mb-3 bg-[var(--bg-elevated)] border border-[var(--border)] shadow-[var(--shadow-sm)]">
             🦀
           </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+          <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
             {t("login.title")}
           </h1>
           <p className="text-xs text-[var(--text-tertiary)] mt-1">
@@ -81,24 +59,24 @@ export default function LoginPage({ onLogin }: Props) {
 
         {/* Card */}
         <div
-          className="rounded-2xl p-6 backdrop-blur-md border"
+          className="rounded-2xl p-6 border"
           style={{
-            background: "var(--bg-secondary)",
+            background: "var(--surface-composer)",
             borderColor: "var(--border)",
-            boxShadow: "var(--shadow-lg), var(--shadow-inset)",
+            boxShadow: "var(--shadow-composer)",
           }}
         >
           {/* Mode toggle */}
-          <div className="flex p-1 mb-5 rounded-lg bg-[var(--bg-tertiary)]">
+          <div className="flex p-1 mb-5 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)]">
             {(["login", "register"] as const).map((m) => (
               <button
                 key={m}
                 type="button"
                 onClick={() => setMode(m)}
                 className={cn(
-                  "flex-1 py-1.5 rounded-md text-sm font-medium transition-all",
+                  "flex-1 py-1.5 rounded-lg text-xs font-medium transition-all",
                   mode === m
-                    ? "bg-[var(--bg-secondary)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
                 )}
               >

@@ -516,6 +516,10 @@ async def _start_prompt_locked(session_id, req, request, user, db, *, automatic=
         system_prompt=base_prompt,
         locale=locale,
     )
+    from crabagent.core.molt.turn import TurnChanges
+
+    turn_changes = TurnChanges(workspace)
+    context.metadata["_turn_changes"] = turn_changes
     context.metadata["locale"] = locale
     try:
         from crabagent.core.goals.service import get_current_goal, goal_prompt
@@ -865,6 +869,8 @@ It uses the most recently attached image automatically; do not use image_generat
 
     async def _sse_forward(event: AgentEvent):
         nonlocal _fwd_count, _fwd_last_log, _last_stale_cleanup
+        if event.type == EventType.TOOL_CALL:
+            context.metadata["_turn_calls"] = context.metadata.get("_turn_calls", 0) + 1
         _fwd_count += 1
         now = time.time()
 
@@ -1320,10 +1326,23 @@ It uses the most recently attached image automatically; do not use image_generat
                 except Exception:
                     pass
 
+            last_usage = context.usage_records[-1] if context.usage_records else None
+            last_single_call = last_usage if (last_usage and int(last_usage.get("call_count") or 1) <= 1) else None
             stats_data = {
+                "tool_count": context.metadata.get("_turn_calls", 0),
                 "elapsed_seconds": elapsed,
                 "model": resolved_model,
                 "tokens": context.visible_tokens,
+                # ── Latest single LLM call breakdown (current context step) ──
+                **(
+                    {
+                        "last_prompt": int(last_single_call.get("prompt_tokens") or 0),
+                        "last_cached": int(last_single_call.get("cached_tokens") or 0),
+                        "last_completion": int(last_single_call.get("completion_tokens") or 0),
+                    }
+                    if last_single_call
+                    else {}
+                ),
                 # ── Cumulative token consumption (this run) ──
                 "total_prompt": context.accumulated_prompt,
                 "total_cached": context.accumulated_cached,
@@ -1333,6 +1352,14 @@ It uses the most recently attached image automatically; do not use image_generat
                 "total_consumed": context.accumulated_total_consumed,
                 "iterations": context.iteration,
             }
+
+            if turn_changes.files or turn_changes.incomplete:
+                try:
+                    stats_data["molt_changes"] = await asyncio.to_thread(
+                        turn_changes.freeze, context.metadata.get("_turn_molt_id")
+                    )
+                except Exception:
+                    logger.warning("Failed to freeze turn diff", exc_info=True)
 
             try:
                 await context.event_bus.emit(

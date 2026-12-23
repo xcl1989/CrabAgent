@@ -1,85 +1,29 @@
-import { useEffect, useState } from "react";
-import { useTranslation } from "react-i18next";
-import { TaskInfo, TaskStatus } from "./AgentRunBoard.types";
+import { useTranslation } from 'react-i18next';
+import { CheckCircle2, CircleAlert, Loader2 } from 'lucide-react';
+import type { TaskInfo } from './AgentRunBoard.types';
+import { agentLabel, taskTitle } from '../lib/agentPresentation';
 
-const AGENT_ICONS: Record<string, string> = {
-  researcher: "🔍", analyst: "📊", coder: "💻", writer: "📝",
-};
-
-interface Props {
-  task: TaskInfo;
-  onClick: () => void;
-}
-
-export function TaskCard({ task, onClick }: Props) {
-  const { t } = useTranslation();
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (task.status !== "running") return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [task.status]);
-  const statusConfig: Record<TaskStatus, { border: string; bg: string; badge: string; label: string }> = {
-    running: { border: "var(--accent-2)", bg: "var(--accent-2-bg)", badge: "var(--accent-2)", label: t("taskBoard.inProgress") },
-    done: { border: "var(--success)", bg: "var(--success-bg)", badge: "var(--success)", label: t("taskBoard.completed") },
-    error: { border: "var(--danger)", bg: "var(--danger-bg)", badge: "var(--danger)", label: t("taskBoard.failed") },
-  };
-
-  const cfg = statusConfig[task.status];
-  const icon = task.icon || AGENT_ICONS[task.agentName] || "🤖";
-
-  return (
-    <button
-      onClick={onClick}
-      className="w-full text-left rounded-lg p-3 transition-all hover:scale-[1.01] active:scale-[0.99]"
-      style={{
-        background: cfg.bg,
-        border: `1px solid ${cfg.border}30`,
-        boxShadow: task.status === "running" ? `0 0 12px ${cfg.border}20` : "none",
-      }}
-    >
-      <div className="flex items-center gap-2.5 mb-1.5">
-        <span className="text-base">{icon}</span>
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold truncate" style={{ color: "var(--text-primary)" }}>
-              {task.displayName}
-            </span>
-            <span
-              className="text-[9px] px-1.5 py-0.5 rounded-full font-medium shrink-0"
-              style={{ background: `${cfg.badge}20`, color: cfg.badge }}
-            >
-              {task.status === "running" && (
-                <span className="inline-block w-1.5 h-1.5 rounded-full mr-1 animate-pulse" style={{ background: cfg.badge }} />
-              )}
-              {cfg.label}
-            </span>
-          </div>
-        </div>
+export function TaskCard({task, onClick, now, selected}: {task: TaskInfo; onClick: () => void; now: number; selected: boolean}) {
+  const {t, i18n} = useTranslation();
+  const zh = i18n.language.startsWith('zh');
+  const running = task.status === 'running';
+  const failed = task.status === 'error';
+  const Icon = running ? Loader2 : failed ? CircleAlert : CheckCircle2;
+  const seconds = running ? Math.max(0,Math.floor((now-task.startedAt)/1000)) : task.elapsed;
+  const note = failed ? task.error : running ? task.activity : task.content.replace(/^[#*\s-]+/,'');
+  return <button type="button" aria-pressed={selected} title={task.task} onClick={onClick}
+    className="block w-full text-left p-3 border-b border-[var(--border-subtle)] hover:bg-[var(--bg-secondary)] aria-pressed:bg-[var(--bg-secondary)] focus-visible:outline-offset-[-2px] transition-colors"
+    style={{boxShadow:selected?'inset 3px 0 var(--brand)':undefined}}>
+    <div className="flex items-start gap-2">
+      <Icon size={14} aria-label={t(`taskBoard.${running?'inProgress':failed?'failed':'completed'}`)} className={'mt-0.5 shrink-0 '+(running?'motion-safe:animate-spin text-[var(--brand)]':failed?'text-[var(--danger)]':'text-[var(--success)]')}/>
+      <span className="text-[13px] font-medium leading-5 line-clamp-2 break-words min-w-0 text-[var(--text-primary)]">{taskTitle(task.task) || agentLabel(task.displayName)}</span>
+    </div>
+    <div className="ml-[22px] mt-1 space-y-1 text-[11px] text-[var(--text-secondary)]">
+      {note && <p className="truncate" style={{color: failed?'var(--danger)':undefined}}>{note}</p>}
+      <div className="flex gap-2 items-center tabular-nums text-[var(--text-tertiary)]"><span className="truncate">{agentLabel(task.displayName)}</span>
+        {task.toolCalls>0 && <span className="shrink-0">{task.toolCalls} {zh?'次调用':'calls'}</span>}
+        {seconds!=null && <span className="ml-auto shrink-0">{seconds}s</span>}
       </div>
-
-      <p className="text-[10px] leading-relaxed mb-1.5 line-clamp-2" style={{ color: "var(--text-secondary)" }}>
-        {task.task}
-      </p>
-
-      <div className="flex items-center gap-3 text-[9px]" style={{ color: "var(--text-secondary)" }}>
-        {task.status === "running" && (
-          <>
-            {task.toolCalls > 0 && <span>⚡ {task.toolCalls} tools</span>}
-            <span>⏱ {Math.max(0, Math.round((now - task.startedAt) / 1000))}s</span>
-          </>
-        )}
-        {task.status === "done" && (
-          <>
-            {task.elapsed != null && <span>⏱ {task.elapsed}s</span>}
-            {task.tokens != null && <span>🎫 {task.tokens}</span>}
-            {task.iterations != null && <span>🔄 {task.iterations} steps</span>}
-          </>
-        )}
-        {task.status === "error" && task.error && (
-          <span className="truncate" style={{ color: "var(--danger)" }}>{task.error}</span>
-        )}
-      </div>
-    </button>
-  );
+    </div>
+  </button>;
 }

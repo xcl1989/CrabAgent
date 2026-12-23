@@ -112,6 +112,17 @@ async def start_agent_run(
     return updated, run.id
 
 
+def _card_summary(text: str) -> str:
+    """Keep the event bounded without leaving a partial table row in the card."""
+    if len(text) <= 4000:
+        return text
+    excerpt = text[:3950]
+    boundary = excerpt.rfind("\n")
+    if boundary > 0:
+        excerpt = excerpt[:boundary]
+    return excerpt.rstrip() + "\n\n… 摘要已截短，请查看对话原文。"
+
+
 async def finish_agent_run(
     db: AsyncSession,
     run_id: int,
@@ -237,7 +248,7 @@ async def finish_agent_run(
                     "session_id": run.session_id or "",
                     "verification_status": verdict["verification_status"],
                     "title": final_task["title"],
-                    "result_summary": (final_task.get("result_summary") or "")[:300],
+                    "result_summary": _card_summary(final_task.get("result_summary") or ""),
                     "warning_summary": (final_task.get("warning_summary") or "")[:300],
                     "files": artifact_files,
                     "checks": (
@@ -285,7 +296,7 @@ async def finish_agent_run(
                     "run_id": run_id,
                     "session_id": run.session_id or final_task.get("source_session") or "",
                     "title": final_task["title"],
-                    "result_summary": (final_task.get("result_summary") or "")[:300],
+                    "result_summary": _card_summary(final_task.get("result_summary") or ""),
                     "warning_summary": (final_task.get("warning_summary") or "")[:300],
                     "verification_status": final_task.get("verification_status") or "unverified",
                 },
@@ -310,6 +321,7 @@ class TaskLifecycleLinker:
         self.run_ids: list[int] = []
         self._last_reply: str = ""
         self._reply_from_messages: str = ""
+        self._tool_message_pending = False
 
     async def _start_linked_run(self, task_id: int, title: str = "") -> None:
         from crabagent.core.database import async_session_factory
@@ -329,30 +341,42 @@ class TaskLifecycleLinker:
         from crabagent.core.event import EventType
 
         if event.type == EventType.TEXT_DONE:
-            # Capture the final reply text directly from the event stream.
-            # Reading it from the DB at AGENT_END races with the persistence
-            # listener's 0.3s flush buffer, which left result_summary empty
-            # and made no-file tasks judge as failed.
-            # Only a fallback: MESSAGE_CREATED (always emitted first by run_agent
-            # and by the ACP bridge) carries the authoritative, segment-joined text.
-            if not self._reply_from_messages:
-                self._last_reply = str(event.data.get("text") or "")
+            # TEXT_DONE is a fallback for producers without persisted messages.
+            # Tool-declaring messages are followed by TEXT_DONE in the native loop;
+            # that text is progress, not a final result.
+            if not self._reply_from_messages and not self._tool_message_pending:
+                text = event.data.get("text")
+                if isinstance(text, str) and text:
+                    self._last_reply = "\n\n".join(filter(None, (self._last_reply, text)))
+
+        elif event.type in (EventType.TOOL_CALL, EventType.TOOL_RESULT):
+            # Everything before a tool invocation is intermediate progress.
+            self._last_reply = ""
+            self._reply_from_messages = ""
+            self._tool_message_pending = False
 
         elif event.type == EventType.MESSAGE_CREATED:
             msg = event.data.get("message") or {}
             if isinstance(msg, dict) and msg.get("role") == "assistant":
-                content = str(msg.get("content") or "")
-                if content:
-                    # A turn is persisted as one row per text segment (text → tool
-                    # → text); join them so the summary is the whole turn.
-                    self._reply_from_messages = "\n\n".join(
-                        part for part in (self._reply_from_messages, content) if part
-                    )
-                    self._last_reply = self._reply_from_messages
+                if msg.get("tool_calls"):
+                    self._last_reply = ""
+                    self._reply_from_messages = ""
+                    self._tool_message_pending = True
+                else:
+                    self._tool_message_pending = False
+                    content = msg.get("content")
+                    if isinstance(content, str) and content:
+                        self._reply_from_messages = "\n\n".join(
+                            filter(None, (self._reply_from_messages, content))
+                        )
+                        self._last_reply = self._reply_from_messages
+                    elif not self._reply_from_messages:
+                        self._last_reply = ""
 
         elif event.type == EventType.AGENT_START:
             self._last_reply = ""
             self._reply_from_messages = ""
+            self._tool_message_pending = False
             self.run_ids.clear()
             try:
                 from crabagent.core.database import Task as TaskRow
@@ -426,26 +450,9 @@ class TaskLifecycleLinker:
                 cancelled = bool(event.data.get("cancelled"))
                 run_status = RUN_STATUS_CANCELLED if cancelled else RUN_STATUS_COMPLETED
                 err = "user stopped the session" if cancelled else ""
-                # Prefer the reply text captured from TEXT_DONE events (no
-                # persistence race); fall back to the DB's last assistant row.
-                summary = self._last_reply
-                if not summary and not cancelled:
-                    try:
-                        from crabagent.core.database import Conversation, Message
-                        from crabagent.core.database import async_session_factory as _asf
-
-                        async with _asf() as sdb:
-                            row = await sdb.execute(
-                                select(Message.content)
-                                .join(Conversation, Conversation.id == Message.conversation_id)
-                                .where(Conversation.session_id == self._session_id, Message.role == "assistant")
-                                .order_by(Message.id.desc())
-                                .limit(1)
-                            )
-                            row = row.first()
-                            summary = (row[0] or "") if row else ""
-                    except Exception:
-                        logger.debug("failed to read last assistant reply", exc_info=True)
+                # Never consult conversation history here: the latest stored
+                # assistant row may belong to an earlier turn.
+                summary = "" if cancelled else self._last_reply
             elif event.type == EventType.AGENT_ERROR:
                 run_status, summary, err = "failed", "", str(event.data.get("error", ""))
             else:  # BUDGET_EXHAUSTED
@@ -462,13 +469,14 @@ class TaskLifecycleLinker:
                             run_id=run_id,
                             user_id=self._user_id,
                             run_status=run_status,
-                            result_summary=summary[:1000],
+                            result_summary=_card_summary(summary),
                             error=err[:500],
                         )
             except Exception:
                 logger.warning("task lifecycle finish failed (non-fatal)", exc_info=True)
             self._last_reply = ""
             self._reply_from_messages = ""
+            self._tool_message_pending = False
 
 
 async def cancel_task(

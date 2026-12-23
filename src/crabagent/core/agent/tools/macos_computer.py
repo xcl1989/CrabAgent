@@ -26,6 +26,9 @@ from crabagent.core.computer.game_plan import validate_game_plan
 from crabagent.core.computer.session import get_session
 
 _OBSERVATION_TTL = 30
+# Slow model turns can outlast the layout snapshot. Only window-level input
+# may use this grace period, after rechecking the live window/PID pair.
+_WINDOW_INPUT_TTL = 90
 # Marker stored as the 4th tuple element after a coordinate action consumed the layout.
 _COORDINATE_SPENT = "coordinate_spent"
 # Cross-turn visual checkpoint cache keyed by (session_id, branch_id).
@@ -568,6 +571,36 @@ async def _refresh_coordinates(
     return None
 
 
+async def _window_input_payload(context, window_id: int, pid: int | None = None) -> dict[str, Any]:
+    """Revalidate a slow turn without renewing coordinates, AX refs or the original timestamp."""
+    get_session(context).check()
+    meta = context.metadata
+    stamp = meta.get("_macos_batch_observation")
+    if (
+        stamp
+        and stamp[0] == window_id
+        and (pid is None or stamp[1] == pid)
+        and _OBSERVATION_TTL < time.monotonic() - stamp[2] <= _WINDOW_INPUT_TTL
+        and not meta.get("_voice_control")
+        and not meta.get("_voice_parent")
+    ):
+        live = await _call_bridge("macos_windows", {}, context)
+        get_session(context).check()
+        if (
+            live.get("ok") is True
+            and meta.get("_macos_batch_observation") == stamp
+            and time.monotonic() - stamp[2] <= _WINDOW_INPUT_TTL
+            and any(
+                w.get("windowId") == window_id and w.get("pid") == stamp[1]
+                for w in live.get("windows") or []
+                if isinstance(w, dict)
+            )
+        ):
+            return {"windowId": window_id, "pid": stamp[1]}
+        raise RuntimeError("STALE_OBSERVATION: window revalidation failed; action not sent")
+    return _input_preconditions(context, window_id, pid, consume=False)
+
+
 def _input_preconditions(
     context: Any, window_id: int, pid: int | None = None, *, consume: bool = True
 ) -> dict[str, Any]:
@@ -907,7 +940,7 @@ async def macos_type(window_id: int, text: str, context=None) -> str:
     # Typing does not depend on element coordinates, so it keeps the observation alive
     # (see _input_preconditions): "click the field, then type" must not require a
     # re-observe between the two steps.
-    payload = _input_preconditions(context, window_id, consume=False)
+    payload = await _window_input_payload(context, window_id)
     return _result(await _type_input(payload, text, context))
 
 
@@ -947,7 +980,7 @@ async def macos_key(window_id: int, key: str, context=None) -> str:
     session = get_session(context)
     started = time.monotonic()
     # Key presses do not depend on element coordinates; keep the observation alive.
-    payload = _input_preconditions(context, window_id, consume=False)
+    payload = await _window_input_payload(context, window_id)
     payload["key"] = key
     try:
         value = await _input_with_allow_flow("macos_key", payload, context, "macos_key", started)
@@ -1114,7 +1147,11 @@ async def macos_scroll(window_id: int, amount: int, context=None, x: int | None 
     started = time.monotonic()
     # Scrolling keeps the observation alive so scroll-then-type flows work; the model
     # still re-observes before the next coordinate click.
-    payload = _input_preconditions(context, window_id, consume=False)
+    payload = (
+        await _window_input_payload(context, window_id)
+        if x is None and y is None
+        else _input_preconditions(context, window_id, consume=False)
+    )
     payload["amount"] = max(-2000, min(2000, amount))
     if x is not None and y is not None:
         payload["x"] = x
@@ -1274,13 +1311,21 @@ async def macos_act(
     has_press = any(s.get("type") == "press_element" for s in steps)
     has_coord = any(s.get("type") in {"click", "double_click", "right_click", "move", "drag"} for s in steps)
     has_coord_or_press = has_coord or has_press
-    if not has_press:
-        if refreshed := await _refresh_coordinates(
-            context, window_id, pid, has_coord=has_coord, auto_observe_missing=True
-        ):
-            return refreshed
-    targets = context.metadata.get("_macos_press_targets", {}) if context is not None else {}
-    payload = _input_preconditions(context, window_id, pid, consume=has_coord_or_press)
+    stamp = context.metadata.get("_macos_batch_observation")
+    window_only = all(
+        s.get("type") in {"key", "type", "wait", "scroll"} and "x" not in s and "y" not in s
+        for s in steps
+    )
+    if window_only and stamp and stamp[:2] == (window_id, pid):
+        payload = await _window_input_payload(context, window_id, pid)
+    else:
+        if not has_press:
+            if refreshed := await _refresh_coordinates(
+                context, window_id, pid, has_coord=has_coord, auto_observe_missing=True
+            ):
+                return refreshed
+        payload = _input_preconditions(context, window_id, pid, consume=has_coord_or_press)
+    targets = context.metadata.get("_macos_press_targets", {})
 
     resolved_steps: list[dict[str, Any]] = []
     for step in steps:

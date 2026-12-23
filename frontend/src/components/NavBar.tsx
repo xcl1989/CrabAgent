@@ -1,11 +1,12 @@
 import { useVoiceAssistant } from './VoiceAssistant';
 import { VoiceToggleButton } from './VoiceButton';
-import { MessageSquare, Users, Brain, Settings, Sun, Moon, LogOut, Globe, Coins, Calendar, PanelTop, FolderGit2 } from "lucide-react";
+import { MessageSquare, Users, Brain, Settings, Sun, Moon, LogOut, Globe, Coins, Calendar, PanelTop, FolderGit2, MoreHorizontal, Search } from "lucide-react";
 import { useTheme } from "../lib/theme";
 import { cn } from "../lib/cn";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Modal, Button } from "./ui";
+import FloatingMenu from "./ui/FloatingMenu";
 import { toast } from "./ui/Toast";
 import type { PageId } from "../App";
 import { SUPPORTED_LANGUAGES, type LanguageCode } from "../i18n";
@@ -16,15 +17,18 @@ interface NavItem {
   icon: React.ReactNode;
 }
 
-const items: NavItem[] = [
-  { id: "chat", labelKey: "nav.chat", icon: <MessageSquare size={15} /> },
-  { id: "browser", labelKey: "nav.browser", icon: <PanelTop size={15} /> },
-  { id: "agents", labelKey: "nav.agents", icon: <Users size={15} /> },
-  { id: "calendar", labelKey: "nav.calendar", icon: <Calendar size={15} /> },
-  { id: "collaboration", labelKey: "nav.collaboration", icon: <FolderGit2 size={15} /> },
-  { id: "memory", labelKey: "nav.memory", icon: <Brain size={15} /> },
-  { id: "usage", labelKey: "nav.usage", icon: <Coins size={15} /> },
-  { id: "settings", labelKey: "nav.settings", icon: <Settings size={15} /> },
+const primaryItems: NavItem[] = [
+  { id: "chat", labelKey: "nav.chat", icon: <MessageSquare size={14} strokeWidth={1.75} /> },
+  { id: "browser", labelKey: "nav.browser", icon: <PanelTop size={14} strokeWidth={1.75} /> },
+  { id: "agents", labelKey: "nav.agents", icon: <Users size={14} strokeWidth={1.75} /> },
+  { id: "memory", labelKey: "nav.memory", icon: <Brain size={14} strokeWidth={1.75} /> },
+  { id: "settings", labelKey: "nav.settings", icon: <Settings size={14} strokeWidth={1.75} /> },
+];
+
+const overflowItems: NavItem[] = [
+  { id: "calendar", labelKey: "nav.calendar", icon: <Calendar size={14} strokeWidth={1.75} /> },
+  { id: "collaboration", labelKey: "nav.collaboration", icon: <FolderGit2 size={14} strokeWidth={1.75} /> },
+  { id: "usage", labelKey: "nav.usage", icon: <Coins size={14} strokeWidth={1.75} /> },
 ];
 
 function ThemeToggle() {
@@ -148,48 +152,76 @@ export function NavBar({
   onNavigate,
   onLogout,
   sessionId,
+  indexing,
+  onOpenCommandPalette,
 }: {
   currentPage: PageId;
   onNavigate: (page: PageId) => void;
   onLogout?: () => void;
   sessionId?: string | null;
+  indexing?: React.ReactNode;
+  onOpenCommandPalette?: () => void;
 }) {
   const { t } = useTranslation();
   const assistant = useVoiceAssistant();
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreAnchorRef = useRef<HTMLDivElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const activeOverflow = overflowItems.find((item) => item.id === currentPage);
+  const isMacElectron =
+    typeof window !== "undefined" &&
+    (window as unknown as { electronAPI?: { platform?: string } }).electronAPI?.platform === "darwin";
+  const isMac =
+    isMacElectron ||
+    (typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent));
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (!moreAnchorRef.current?.contains(target) && !moreMenuRef.current?.contains(target)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreOpen]);
 
   return (
     <header
       className={cn(
-        "sticky top-0 z-30 flex items-center gap-1 px-2 sm:px-6 min-h-12 min-w-0",
-        "backdrop-blur-md bg-[var(--bg-secondary)]/80",
+        "app-titlebar-drag sticky top-0 z-30 flex items-center gap-2 pr-3 sm:pr-4 min-h-11 min-w-0",
+        isMacElectron ? "pl-[78px]" : "pl-3 sm:pl-4",
+        "backdrop-blur-md bg-[var(--bg-secondary)]/92",
         "border-b border-[var(--border)]",
       )}
       style={{
         paddingTop: "env(safe-area-inset-top, 0px)",
-        height: "calc(3rem + env(safe-area-inset-top, 0px))",
+        height: "calc(2.75rem + env(safe-area-inset-top, 0px))",
       }}
     >
       <button
         onClick={() => onNavigate("chat")}
-        className="flex shrink-0 items-center gap-2 mr-1 lg:mr-4 group"
+        className="app-titlebar-no-drag flex shrink-0 items-center gap-2 mr-1 lg:mr-3 group"
       >
-        <span
-          className="w-7 h-7 rounded-lg flex items-center justify-center text-base shadow-[var(--shadow-sm)]"
-          style={{
-            background:
-              "linear-gradient(135deg, var(--brand) 0%, var(--brand-active) 100%)",
-          }}
-        >
+        <span className="w-6 h-6 rounded-md flex items-center justify-center text-sm bg-[var(--bg-elevated)] border border-[var(--border)] shadow-[var(--shadow-sm)]">
           🦀
         </span>
-        <span className="hidden lg:inline font-semibold text-sm text-[var(--text-primary)] group-hover:text-[var(--brand)] transition-colors">
+        <span className="hidden lg:inline font-semibold text-[13px] tracking-[-0.01em] text-[var(--text-primary)] group-hover:text-[var(--brand)] transition-colors">
           CrabAgent
         </span>
       </button>
 
-      <nav aria-label="Primary navigation" className="flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none]">
-        {items.map((item) => {
+      <nav aria-label="Primary navigation" className="app-titlebar-no-drag flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none]">
+        {primaryItems.map((item) => {
           const isActive = currentPage === item.id;
           return (
             <button
@@ -199,25 +231,97 @@ export function NavBar({
               aria-label={t(item.labelKey)}
               aria-current={isActive ? "page" : undefined}
               className={cn(
-                "flex shrink-0 items-center gap-1.5 px-2 lg:px-3 py-1.5 rounded-lg text-sm font-medium transition-all relative",
+                "flex shrink-0 items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-medium transition-all border",
                 isActive
-                  ? "text-[var(--text-primary)] bg-[var(--bg-tertiary)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/60",
+                  ? "text-[var(--text-primary)] bg-[var(--bg-elevated)] border-[var(--border-subtle)] shadow-[var(--shadow-sm)]"
+                  : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/75",
               )}
             >
-              <span className={cn(isActive && "text-[var(--brand)]")}>
+              <span className={cn(isActive ? "text-[var(--text-primary)]" : "text-[var(--text-tertiary)]")}>
                 {item.icon}
               </span>
-              <span className="hidden lg:inline">{t(item.labelKey)}</span>
-              {isActive && (
-                <span className="absolute -bottom-[7px] left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[var(--brand)]" />
-              )}
+              <span className="hidden md:inline">{t(item.labelKey)}</span>
             </button>
           );
         })}
+
+        <div ref={moreAnchorRef} className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => setMoreOpen((v) => !v)}
+            aria-expanded={moreOpen}
+            aria-label={t("common.more", "More")}
+            title={t("common.more", "More")}
+            className={cn(
+              "flex shrink-0 items-center gap-1.5 px-2 py-1 rounded-lg text-[13px] font-medium transition-all border",
+              activeOverflow || moreOpen
+                ? "text-[var(--text-primary)] bg-[var(--bg-elevated)] border-[var(--border-subtle)] shadow-[var(--shadow-sm)]"
+                : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/75",
+            )}
+          >
+            {activeOverflow ? (
+              <>
+                <span className="text-[var(--text-primary)]">{activeOverflow.icon}</span>
+                <span className="hidden md:inline">{t(activeOverflow.labelKey)}</span>
+              </>
+            ) : (
+              <MoreHorizontal size={15} />
+            )}
+          </button>
+          {moreOpen && (
+            <FloatingMenu
+              open={moreOpen}
+              anchorRef={moreAnchorRef}
+              menuRef={moreMenuRef}
+              placement="bottom-start"
+              gap={6}
+              className="w-44 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[var(--shadow-lg)] p-1 animate-scale-in"
+            >
+              {overflowItems.map((item) => {
+                const isActive = currentPage === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      onNavigate(item.id);
+                      setMoreOpen(false);
+                    }}
+                    aria-current={isActive ? "page" : undefined}
+                    className={cn(
+                      "w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors text-left",
+                      isActive
+                        ? "bg-[var(--brand-bg)] text-[var(--brand)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]",
+                    )}
+                  >
+                    {item.icon}
+                    <span>{t(item.labelKey)}</span>
+                  </button>
+                );
+              })}
+            </FloatingMenu>
+          )}
+        </div>
       </nav>
 
-      <div className="ml-auto flex shrink-0 items-center gap-1">
+      <div className="app-titlebar-no-drag ml-auto flex shrink-0 items-center gap-1">
+        {indexing}
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            aria-label={t("commandPalette.open", "Command Palette")}
+            title={`${t("commandPalette.open", "Command Palette")} (${isMac ? "⌘K" : "Ctrl+K"})`}
+            className="inline-flex items-center gap-2 h-8 px-2 sm:h-7 sm:px-2.5 mr-1 rounded-lg text-xs bg-[var(--bg-primary)]/75 border border-[var(--border)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors"
+          >
+            <Search size={12} />
+            <span className="hidden xl:inline">{t("commandPalette.triggerHint", "搜索或命令…")}</span>
+            <kbd className="hidden sm:inline text-[11px] font-mono px-1.5 py-px rounded bg-[var(--bg-tertiary)] text-[var(--text-secondary)] border border-[var(--border)]">
+              {isMac ? "⌘K" : "Ctrl+K"}
+            </kbd>
+          </button>
+        )}
         {assistant && <VoiceToggleButton voice={assistant.voice} />}
         {onLogout && (
           <button

@@ -18,7 +18,7 @@ describe("tool call summaries", () => {
     const summary = getToolSummary(JSON.stringify({ arguments: {
       summary: `  Review\n changes ${"x".repeat(100)}`,
     } })).summary;
-    expect(summary).toHaveLength(40);
+    expect(summary).toHaveLength(64);
     expect(summary.startsWith("Review changes ")).toBe(true);
   });
 

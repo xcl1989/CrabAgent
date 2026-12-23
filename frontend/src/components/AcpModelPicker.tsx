@@ -43,6 +43,8 @@ export default function AcpModelPicker({
   open,
   onOpenChange,
   onVerifyAccount,
+  variant = "default",
+  hideLabel = false,
 }: {
   catalogue: AcpModelCatalogue | null;
   value: string;
@@ -51,6 +53,8 @@ export default function AcpModelPicker({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onVerifyAccount?: () => void;
+  variant?: "default" | "ghost";
+  hideLabel?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const anchorRef = useRef<HTMLDivElement>(null);
@@ -119,12 +123,17 @@ export default function AcpModelPicker({
 
   return (
     <div ref={anchorRef} className="flex items-center gap-1.5 relative">
-      <span className="text-[11px] text-[var(--text-tertiary)]">{label}</span>
+      {!hideLabel && <span className="text-[11px] text-[var(--text-tertiary)]">{label}</span>}
       <button
         aria-expanded={open}
         onClick={() => onOpenChange(!open)}
         title={current?.name || t("chatPage.acpAgentDefault")}
-        className="flex items-center gap-1 text-xs h-7 pl-2.5 pr-1.5 rounded-md bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand)]/30 transition-colors max-w-[160px] sm:max-w-[220px]"
+        className={cn(
+          "flex items-center gap-1 text-xs h-7 pl-2 pr-1.5 rounded-lg transition-colors max-w-[160px] sm:max-w-[220px] focus:outline-none focus-visible:border-[var(--brand)] focus-visible:ring-2 focus-visible:ring-[var(--brand)]/30",
+          variant === "ghost"
+            ? "bg-transparent border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/80"
+            : "bg-[var(--bg-tertiary)] border border-[var(--border)] text-[var(--text-primary)] font-mono",
+        )}
       >
         <span className="truncate">{current?.name || t("chatPage.acpAgentDefault")}</span>
         {lowest !== null && (
