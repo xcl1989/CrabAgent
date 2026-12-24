@@ -1,5 +1,6 @@
 import { affectsMonitor, createMonitorRefresh } from "../lib/monitorRefresh";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "../api/client";
 import { connectGlobalSSE, type AgentMonitorSummary } from "../api/monitor";
 import { getActivePet, getPet, getSpritesheetUrl, type PetDetail } from "../api/pets";
 import { SpritePet, type SpritePetConfig } from "./pets";
@@ -383,6 +384,10 @@ export function DesktopPet() {
   // ── Load active pet on mount and when storage changes ──────────────
   const loadActivePet = useCallback(async () => {
     if (petLoadInFlightRef.current) return;
+    if (!api.getToken()) {
+      setActivePet({ petId: "builtin-crab", detail: null, spriteConfig: null, useSprite: false });
+      return;
+    }
     petLoadInFlightRef.current = true;
     try {
       const petId = await getActivePet();
@@ -418,7 +423,7 @@ export function DesktopPet() {
   useEffect(() => {
     void loadActivePet();
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === "active_pet_id") void loadActivePet();
+      if (event.key === "active_pet_id" || event.key === "crab_token") void loadActivePet();
     };
     window.addEventListener("storage", handleStorage);
     window.addEventListener("active_pet_name_changed", loadActivePet);
@@ -436,9 +441,9 @@ export function DesktopPet() {
     if (syncInFlightRef.current) return;
     syncInFlightRef.current = true;
     try {
-      const token = localStorage.getItem("crab_token");
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const token = api.getToken();
+      if (!token) return;
+      const headers: Record<string, string> = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
       const res = await fetch("/api/agents/monitor/summary", { headers });
       if (res.status === 401) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -528,15 +533,27 @@ export function DesktopPet() {
   useEffect(() => {
     const scheduler = createMonitorRefresh(() => void syncStateFromMonitor());
     const scheduleSync = () => scheduler.request();
+    let es = connectGlobalSSE((event) => {
+      if (affectsMonitor(event.type)) scheduleSync();
+    });
+    const reconnectSSE = () => {
+      es?.close();
+      es = connectGlobalSSE((event) => {
+        if (affectsMonitor(event.type)) scheduleSync();
+      });
+    };
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === "crab_token") scheduleSync();
+      if (event.key === "crab_token") {
+        reconnectSSE();
+        scheduleSync();
+      }
     };
     window.addEventListener("storage", handleStorage);
     scheduleSync();
-    const monitorTimer = window.setInterval(scheduleSync, 5000);
-    const es = connectGlobalSSE((event) => {
-      if (affectsMonitor(event.type)) scheduleSync();
-    });
+    const monitorTimer = window.setInterval(() => {
+      if (!es && api.getToken()) reconnectSSE();
+      scheduleSync();
+    }, 5000);
     return () => {
       es?.close();
       window.removeEventListener("storage", handleStorage);

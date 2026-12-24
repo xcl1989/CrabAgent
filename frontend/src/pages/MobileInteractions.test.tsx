@@ -14,6 +14,7 @@ vi.mock("../hooks/useSettingsData", () => ({ useSettingsData: () => ({
   providerModels: [], settingsLoading: false, providersLoading: true, updateSettings: mocks.cache,
 }) }));
 const mockSettings = { default_model: "", default_model_provider: "", searxng_url: "old", proxy: "", web_proxy: "", llm_proxy: "", browser_proxy: "", sub_agent_model_map: "", conversation_history_tool_enabled: "false" };
+vi.mock("../api/auth", () => ({ getCurrentUser: vi.fn().mockResolvedValue({ role: "admin" }) }));
 vi.mock("../api/client", () => ({ api: {} }));
 vi.mock("../api/settings", () => ({ updateSettings: mocks.save }));
 vi.mock("../components/PushPanel", () => ({ default: () => <div>Push panel</div> }));
@@ -38,6 +39,16 @@ beforeEach(() => { (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REA
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
 
 describe("mobile interaction flows", () => {
+  it("keeps members on personal settings even with an admin hash", async () => {
+    const { getCurrentUser } = await import("../api/auth");
+    vi.mocked(getCurrentUser).mockResolvedValueOnce({ id: 2, username: "member", role: "user" });
+    window.history.replaceState({}, "", "#/settings/network");
+    await render(<SettingsPage />);
+    expect([...container.querySelectorAll("nav a")].map(a => a.textContent)).toEqual(["settingsPage.changePasswordTitle", "settingsPage.theme"]);
+    expect(container.querySelectorAll('input[type="password"]')).toHaveLength(3);
+    expect(container.querySelector(".settings-nav")).toBeNull();
+    window.history.replaceState({}, "", "#/settings");
+  });
   it("switches settings categories, retains edits and saves them", async () => {
     await render(<SettingsPage />);
     const select = container.querySelector("select")!;

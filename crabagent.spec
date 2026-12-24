@@ -18,6 +18,14 @@ PROJECT_ROOT = Path(os.getcwd())
 SRC = PROJECT_ROOT / "src"
 STATIC = SRC / "crabagent" / "static"
 
+# STATIC is also rewritten for the flat pip layout by --build-desktop.
+import runpy
+
+_package = STATIC.parent.resolve()
+_stage_version = runpy.run_path(str(_package / "_version.py"))["stage_version"]
+_VERSION_FILE = _stage_version(_package, Path(workpath))
+print(f"[spec] VERSION file: {_VERSION_FILE.read_text().strip()}")
+
 # ── Exclude massive unnecessary packages ───────────────────────
 EXCLUDES = [
     # GUIs not needed
@@ -282,21 +290,8 @@ _litellm_datas = collect_data_files('litellm', include_py_files=False)
 DATAS.extend(_litellm_datas)
 print(f"[spec] Collected {len(_litellm_datas)} litellm data files")
 
-# ── crabagent: write VERSION file for fallback version resolution ──
-_VERSION_FILE = SRC / "crabagent" / "VERSION"
-_version = "0.0.0"
-_PYPROJECT = PROJECT_ROOT / "pyproject.toml"
-if _PYPROJECT.exists():
-    for line in _PYPROJECT.read_text().splitlines():
-        if line.strip().startswith("version") and "=" in line:
-            _version = line.split("=", 1)[1].strip().strip('"').strip("'")
-            break
-try:
-    _VERSION_FILE.write_text(_version)
-except Exception:
-    pass
 DATAS.append((str(_VERSION_FILE), "crabagent"))
-print(f"[spec] VERSION file: {_version}")
+
 
 # ── crabagent: i18n JSON files (needed for agent switch / system prompt translations) ──
 # The destination MUST be "crabagent/core/i18n" (not relative_to(SRC))

@@ -43,7 +43,7 @@ async def _resolve_user(
     if not raw:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
 
-    from crabagent.serve.services.auth import decode_access_token, get_user_by_id
+    from crabagent.serve.services.auth import decode_access_token, get_user_by_id, is_session_token_current
 
     payload = decode_access_token(raw)
     if not payload:
@@ -54,7 +54,7 @@ async def _resolve_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload")
 
     user = await get_user_by_id(db, user_id)
-    if not user or not user.enabled:
+    if not user or not user.enabled or not is_session_token_current(payload, user):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
     return user
 

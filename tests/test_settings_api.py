@@ -51,7 +51,7 @@ class FakeDB:
 async def test_get_settings_returns_key_value_map():
     db = FakeDB([SimpleNamespace(key="default_model", value="gpt-4o"), SimpleNamespace(key="lang", value="zh-CN")])
 
-    result = await settings_api.get_settings(user=SimpleNamespace(id=1), db=db)
+    result = await settings_api.get_settings(user=SimpleNamespace(id=1, role="admin"), db=db)
 
     assert result == {"default_model": "gpt-4o", "lang": "zh-CN"}
 
@@ -72,7 +72,7 @@ async def test_update_settings_updates_existing_and_inserts_new(monkeypatch: pyt
     db = UpdateDB([existing])
     req = settings_api.UpdateSettingsRequest(settings={"default_model": "gpt-4.1", "theme": "paper"})
 
-    result = await settings_api.update_settings(req, user=SimpleNamespace(id=1), db=db)
+    result = await settings_api.update_settings(req, user=SimpleNamespace(id=1, role="admin"), db=db)
 
     assert existing.value == "gpt-4.1"
     assert any(getattr(row, "key", "") == "theme" for row in db.added)

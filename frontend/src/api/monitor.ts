@@ -79,7 +79,43 @@ type GlobalSSEListener = (event: GlobalSSEEvent) => void;
 
 let sharedGlobalES: EventSource | null = null;
 let sharedGlobalToken: string | null = null;
+let tokenSyncInstalled = false;
 const globalListeners = new Set<GlobalSSEListener>();
+
+function readValidToken(): string | null {
+  const raw = localStorage.getItem("crab_token");
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "undefined" || trimmed === "null") return null;
+  return trimmed;
+}
+
+function closeSharedGlobalES() {
+  if (sharedGlobalES) {
+    sharedGlobalES.close();
+    sharedGlobalES = null;
+    sharedGlobalToken = null;
+  }
+}
+
+function syncSharedGlobalESToken() {
+  if (globalListeners.size === 0) return;
+  const nextToken = readValidToken();
+  if (!nextToken) {
+    closeSharedGlobalES();
+  } else if (nextToken !== sharedGlobalToken) {
+    ensureSharedGlobalES(nextToken);
+  }
+}
+
+function ensureTokenSync() {
+  if (tokenSyncInstalled || typeof window === "undefined") return;
+  tokenSyncInstalled = true;
+  window.addEventListener("storage", (event) => {
+    if (event.key === "crab_token") syncSharedGlobalESToken();
+  });
+  window.addEventListener("crab_token_changed", syncSharedGlobalESToken);
+}
 
 function ensureSharedGlobalES(token: string): EventSource {
   if (
@@ -89,9 +125,7 @@ function ensureSharedGlobalES(token: string): EventSource {
   ) {
     return sharedGlobalES;
   }
-  if (sharedGlobalES) {
-    sharedGlobalES.close();
-  }
+  closeSharedGlobalES();
   const url = `/api/events/global?token=${encodeURIComponent(token)}`;
   const es = new EventSource(url);
   es.onmessage = (e) => {
@@ -120,8 +154,9 @@ function ensureSharedGlobalES(token: string): EventSource {
  * to avoid exhausting Chromium's 6-connections-per-origin HTTP/1.1 pool.
  */
 export function connectGlobalSSE(onEvent: GlobalSSEListener): GlobalSSEHandle | null {
-  const token = localStorage.getItem("crab_token");
+  const token = readValidToken();
   if (!token) return null; // Not authenticated — don't hammer the API with 401s
+  ensureTokenSync();
   globalListeners.add(onEvent);
   ensureSharedGlobalES(token);
   let closed = false;
@@ -130,10 +165,8 @@ export function connectGlobalSSE(onEvent: GlobalSSEListener): GlobalSSEHandle | 
       if (closed) return;
       closed = true;
       globalListeners.delete(onEvent);
-      if (globalListeners.size === 0 && sharedGlobalES) {
-        sharedGlobalES.close();
-        sharedGlobalES = null;
-        sharedGlobalToken = null;
+      if (globalListeners.size === 0) {
+        closeSharedGlobalES();
       }
     },
   };

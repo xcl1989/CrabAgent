@@ -1710,17 +1710,6 @@ def _run_build_desktop():
             'str(SRC / "crabagent" / "runtime_hooks.py")',
             'str(SRC / "runtime_hooks.py")'
         )
-        # Fix data-file paths for the flat pip package layout.
-        content = content.replace(
-            'SRC / "crabagent" / "VERSION"',
-            'SRC / "VERSION"'
-        )
-        # Note: i18n JSON path is handled inside the spec itself (both layouts)
-        # Fix pyproject.toml lookup — editable installs have it at pkg_dir/../../pyproject.toml
-        content = content.replace(
-            '_PYPROJECT = PROJECT_ROOT / "pyproject.toml"',
-            f'_PYPROJECT = Path(r"{pkg_dir}") / ".." / ".." / ".." / "pyproject.toml"'
-        )
         spec_path.write_text(content, "utf-8")
 
     is_windows = platform.system() == "Windows"
@@ -1945,8 +1934,9 @@ async def _change_admin_password():
         if not 12 <= len(new.encode()) <= 72 or new != getpass.getpass("Repeat new password: "):
             raise SystemExit("Passwords must match (12–72 UTF-8 bytes)")
         user.password_hash = hash_password(new)
+        user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
         await db.commit()
-        print("Password changed. Rotate CRAB_JWT_SECRET to invalidate existing sessions.")
+        print("Password changed. Existing web sessions for admin have been invalidated.")
 
 
 def _run_serve(args):

@@ -61,6 +61,20 @@
     "copy": "Copy",
     "copied": "Copied"
   },
+  "invite": {
+    "label": "Invitation code",
+    "invalid": "Invalid or expired invitation",
+    "title": "Invite a user",
+    "hint": "Single use, valid for 24 hours. Invite only people you trust.",
+    "active": "Expires {{date}} or after one use. Generating a new code replaces the previous one.",
+    "generate": "Generate code",
+    "replace": "Replace code",
+    "revoke": "Revoke",
+    "copy": "Copy",
+    "copied": "Code copied",
+    "manual": "Copy the code manually",
+    "failed": "Invitation request failed. Please retry."
+  },
   "login": {
     "title": "CrabAgent",
     "subtitle": "Your AI coding companion",
@@ -72,7 +86,7 @@
     "passwordPlaceholder": "At least 6 characters",
     "createAccount": "Create Account",
     "defaultHint": "Default: admin / xcl1989",
-    "version": "v0.22.0 · Local-first AI agent platform"
+    "version": "v0.22.1 · Local-first AI agent platform"
   },
   "chat": {
     "attachFile": "Attach file",
@@ -435,6 +449,8 @@
     "noTask": "Working…"
   },
   "chatPanel": {
+    "videoPreview": "Video preview · Press Esc to close",
+    "videoFailed": "Unable to play this video. Check the file or download it to open in a local player.",
     "modelWait": "Waiting for model…",
     "viewScreenshot": "View screenshot",
     "loadingScreenshot": "Loading screenshot…",
@@ -826,7 +842,28 @@
     "proxyPlaceholder": "Leave empty to use global proxy",
     "testProxy": "Test",
     "proxyTestSuccess": "Proxy works ({{latency}}ms, IP: {{ip}})",
-    "sectionPets": "Pets"
+    "sectionPets": "Pets",
+    "sectionAccount": "Account",
+    "currentAccount": "Signed in as",
+    "roleAdmin": "Admin",
+    "roleUser": "User",
+    "theme": "Theme",
+    "changePasswordTitle": "Change Password",
+    "changePasswordDesc": "This browser stays signed in; older web sessions on other browsers will be signed out automatically.",
+    "currentPassword": "Current Password",
+    "currentPasswordPlaceholder": "Enter your current password",
+    "newPassword": "New Password",
+    "newPasswordPlaceholder": "8–72 UTF-8 bytes",
+    "newPasswordHint": "Must be 8–72 UTF-8 bytes and different from your current password.",
+    "confirmPassword": "Confirm New Password",
+    "confirmPasswordPlaceholder": "Re-enter the new password",
+    "updatePassword": "Update Password",
+    "updatingPassword": "Updating…",
+    "passwordChanged": "Password updated. Other web sessions have been invalidated.",
+    "passwordChangeFailed": "Failed to change password",
+    "passwordLengthError": "New password must be 8–72 UTF-8 bytes",
+    "passwordSameError": "New password must be different from the current password",
+    "passwordMismatchError": "Passwords do not match"
   },
   "usage": {
     "summaryNav": "Overview",

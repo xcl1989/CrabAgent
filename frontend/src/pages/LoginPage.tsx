@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Loader2, AlertCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { api } from "../api/client";
@@ -19,12 +19,35 @@ export default function LoginPage({ onLogin }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [invite, setInvite] = useState("");
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    let active = true;
+    const refresh = async () => {
+      const config = await authApi.registrationConfig().catch(() => null);
+      if (!active) return;
+      setOpen(Boolean(config?.expires_at));
+      if (!config?.expires_at) setMode("login");
+    };
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError(null);
     try {
-      if (mode === "register") await authApi.register(username, password);
+      if (mode === "register") {
+        await authApi.register(username, password, invite);
+        setOpen(false);
+        setMode("login");
+        setInvite("");
+      }
       const res = await authApi.login(username, password);
       api.setToken(res.access_token);
       try {
@@ -35,7 +58,8 @@ export default function LoginPage({ onLogin }: Props) {
       }
       onLogin();
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Failed");
+      const message = e instanceof Error ? e.message : "Failed";
+      setError(message === "Invalid or expired invitation" ? t("invite.invalid") : message);
     } finally {
       setLoading(false);
     }
@@ -66,13 +90,13 @@ export default function LoginPage({ onLogin }: Props) {
             boxShadow: "var(--shadow-composer)",
           }}
         >
-          {/* Mode toggle */}
+          {open && (
           <div className="flex p-1 mb-5 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)]">
             {(["login", "register"] as const).map((m) => (
               <button
                 key={m}
                 type="button"
-                onClick={() => setMode(m)}
+                onClick={() => { setMode(m); setError(null); }}
                 className={cn(
                   "flex-1 py-1.5 rounded-lg text-xs font-medium transition-all",
                   mode === m
@@ -84,6 +108,7 @@ export default function LoginPage({ onLogin }: Props) {
               </button>
             ))}
           </div>
+          )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <Input
@@ -107,6 +132,10 @@ export default function LoginPage({ onLogin }: Props) {
               }
             />
 
+            {mode === "register" && (
+              <Input label={t("invite.label")} value={invite} required autoComplete="off"
+                onChange={(e) => setInvite(e.target.value)} placeholder="XXXX-XXXX-XXXX-XXXX" />
+            )}
             {error && (
               <div
                 role="alert"

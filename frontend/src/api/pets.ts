@@ -75,7 +75,7 @@ export async function uploadSpritesheet(
 }
 
 export function getSpritesheetUrl(petId: string): string {
-  const token = localStorage.getItem("crab_token") || "";
+  const token = api.getToken() || "";
   return `/api/pets/${petId}/spritesheet?token=${encodeURIComponent(token)}`;
 }
 

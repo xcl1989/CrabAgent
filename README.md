@@ -52,6 +52,12 @@ playwright install chromium
 
 The Web server listens on `0.0.0.0:5210` by default and may be reachable from other devices. Review authentication, network access, and firewall settings before remote use.
 
+### Accounts and invitations (0.22.1)
+
+Existing accounts can still sign in after upgrading. **Public sign-up is closed.** Change the default administrator password in Settings → Account Security, then generate an invitation code. Share it privately with a trusted member, who can refresh the login page to sign up. Copy the code when it appears: it expires after 24 hours or one successful registration. Only one code is active at a time. Replacing or revoking it invalidates the previous code.
+
+Members see only password and theme settings. Changing your password keeps the current browser signed in and invalidates previous web tokens. Manage paired devices separately. Invitations do not provide tenant isolation: global events and host tools may be shared. Invite only trusted users.
+
 ### Link updates (experimental, pip Web server only)
 
 Install a release containing this feature locally first. Use a private network with protected transport, a non-default administrator password and a private random `CRAB_JWT_SECRET` of at least 32 characters. Changing the JWT secret invalidates existing sessions and device tokens. Keep a separate recovery path and use only the default local SQLite database, one instance per user profile.

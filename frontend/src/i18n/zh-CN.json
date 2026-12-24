@@ -61,6 +61,20 @@
     "copy": "复制",
     "copied": "已复制"
   },
+  "invite": {
+    "label": "邀请码",
+    "invalid": "邀请码无效或已过期",
+    "title": "邀请新用户",
+    "hint": "邀请码仅可使用一次，24 小时内有效。请只邀请信任的人。",
+    "active": "有效期至 {{date}}，使用后失效。重新生成会立即替换旧码。",
+    "generate": "生成邀请码",
+    "replace": "重新生成",
+    "revoke": "撤销",
+    "copy": "复制",
+    "copied": "邀请码已复制",
+    "manual": "请手动复制邀请码",
+    "failed": "邀请码操作失败，请重试"
+  },
   "login": {
     "title": "CrabAgent",
     "subtitle": "你的 AI 编程助手",
@@ -72,7 +86,7 @@
     "passwordPlaceholder": "至少 6 个字符",
     "createAccount": "创建账号",
     "defaultHint": "默认：admin / xcl1989",
-    "version": "v0.22.0 · 本地优先的 AI Agent 平台"
+    "version": "v0.22.1 · 本地优先的 AI Agent 平台"
   },
   "chat": {
     "attachFile": "添加附件",
@@ -435,6 +449,8 @@
     "noTask": "任务进行中"
   },
   "chatPanel": {
+    "videoPreview": "视频预览 · 按 Esc 关闭",
+    "videoFailed": "无法播放此视频，请检查文件是否存在，或下载后用本地播放器打开。",
     "modelWait": "等待模型响应…",
     "viewScreenshot": "查看截图",
     "loadingScreenshot": "正在加载截图…",
@@ -826,7 +842,28 @@
     "proxyPlaceholder": "留空则使用全局代理",
     "testProxy": "测试",
     "proxyTestSuccess": "代理可用（{{latency}}ms, IP: {{ip}}）",
-    "sectionPets": "桌宠"
+    "sectionPets": "桌宠",
+    "sectionAccount": "账号安全",
+    "currentAccount": "当前登录账号",
+    "roleAdmin": "管理员",
+    "roleUser": "普通用户",
+    "theme": "主题",
+    "changePasswordTitle": "修改登录密码",
+    "changePasswordDesc": "修改后当前浏览器会保持登录，其他浏览器的旧登录会话将自动失效。",
+    "currentPassword": "当前密码",
+    "currentPasswordPlaceholder": "输入当前登录密码",
+    "newPassword": "新密码",
+    "newPasswordPlaceholder": "至少 8 个字符（最多 72 UTF-8 字节）",
+    "newPasswordHint": "长度需在 8–72 UTF-8 字节之间，且不能与当前密码相同。",
+    "confirmPassword": "确认新密码",
+    "confirmPasswordPlaceholder": "再次输入新密码",
+    "updatePassword": "更新密码",
+    "updatingPassword": "更新中…",
+    "passwordChanged": "密码已更新，其他旧会话已自动失效",
+    "passwordChangeFailed": "密码修改失败",
+    "passwordLengthError": "新密码长度需在 8–72 UTF-8 字节之间",
+    "passwordSameError": "新密码不能与当前密码相同",
+    "passwordMismatchError": "两次输入的新密码不一致"
   },
   "usage": {
     "summaryNav": "概览",

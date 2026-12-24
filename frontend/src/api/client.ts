@@ -10,24 +10,69 @@ export class ApiError extends Error {
   }
 }
 
+function normalizeStoredToken(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "undefined" || trimmed === "null") {
+    return null;
+  }
+  return trimmed;
+}
+
+function readStoredToken(): string | null {
+  try {
+    const raw = localStorage.getItem("crab_token");
+    const valid = normalizeStoredToken(raw);
+    if (raw !== null && valid === null) {
+      localStorage.removeItem("crab_token");
+    }
+    return valid;
+  } catch {
+    return null;
+  }
+}
+
+function isPetSurface(): boolean {
+  try {
+    return new URLSearchParams(window.location.search).get("surface") === "pet";
+  } catch {
+    return false;
+  }
+}
+
 class ApiClient {
   private token: string | null = null;
 
   constructor() {
-    this.token = localStorage.getItem("crab_token");
+    this.token = readStoredToken();
   }
 
   setToken(token: string) {
-    this.token = token;
-    localStorage.setItem("crab_token", token);
+    const valid = normalizeStoredToken(token);
+    if (!valid) {
+      this.clearToken();
+      return;
+    }
+    this.token = valid;
+    localStorage.setItem("crab_token", valid);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("crab_token_changed"));
+    }
   }
 
   clearToken() {
     this.token = null;
     localStorage.removeItem("crab_token");
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("crab_token_changed"));
+    }
   }
 
   getToken(): string | null {
+    const stored = readStoredToken();
+    if (stored !== this.token) {
+      this.token = stored;
+    }
     return this.token;
   }
 
@@ -39,14 +84,30 @@ class ApiClient {
     if (!isFormData) {
       headers["Content-Type"] = "application/json";
     }
-    if (this.token) {
-      headers["Authorization"] = `Bearer ${this.token}`;
+    const usedToken = this.getToken();
+    if (usedToken) {
+      headers["Authorization"] = `Bearer ${usedToken}`;
     }
     const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
     if (res.status === 401) {
+      // Another window (e.g. main window after login or password rotation) may
+      // have already written a newer token to shared localStorage while this
+      // request was in flight. Never clobber that newer token.
+      const latestToken = readStoredToken();
+      if (latestToken && latestToken !== usedToken) {
+        this.token = latestToken;
+        throw new Error("Unauthorized");
+      }
+      // The desktop pet window shares localStorage with the main window and has
+      // no login UI of its own. Never trigger a reload loop there — let it fall
+      // back cleanly until the main window signs in.
+      if (isPetSurface()) {
+        this.token = null;
+        throw new Error("Unauthorized");
+      }
       // Only reload when we actually had a token (session expired). Without a
       // token (login page) reloading would loop forever on 401 responses.
-      const hadToken = !!this.token;
+      const hadToken = !!usedToken;
       this.clearToken();
       if (hadToken) {
         window.location.reload();

@@ -884,9 +884,12 @@ function createWindow() {
 function primeRendererAuth(target) {
   if (!target || target.isDestroyed() || !authToken) return;
   target.webContents.once('did-finish-load', () => {
+    if (!authToken) return;
     if (!target.webContents.getURL().startsWith(BACKEND_URL)) return;
     const token = JSON.stringify(authToken);
-    target.webContents.executeJavaScript(`window.localStorage.setItem('crab_token', ${token})`);
+    target.webContents.executeJavaScript(
+      `(() => { const cur = window.localStorage.getItem('crab_token'); if (!cur || cur === 'undefined' || cur === 'null') { window.localStorage.setItem('crab_token', ${token}); } })()`
+    );
   });
 }
 
@@ -1061,9 +1064,20 @@ ipcMain.on('pet-drag-end', () => {
   // Notify renderer to restore idle/agent animation after drag.
   petWin?.webContents.send('pet-drag-direction', { direction: null });
 });
-ipcMain.handle('pet-auth-token', (event) => (
-  event.sender === petWin?.webContents ? authToken : null
-));
+ipcMain.handle('pet-auth-token', async (event) => {
+  if (event.sender !== petWin?.webContents) return null;
+  if (authToken) return authToken;
+  if (win && !win.isDestroyed()) {
+    try {
+      const stored = await win.webContents.executeJavaScript("window.localStorage.getItem('crab_token')");
+      if (typeof stored === 'string') {
+        const trimmed = stored.trim();
+        if (trimmed && trimmed !== 'undefined' && trimmed !== 'null') return trimmed;
+      }
+    } catch {}
+  }
+  return null;
+});
 ipcMain.handle('pet-action', (_event, action, sessionId) => {
   if (action === 'open-main') {
     showWindow();
@@ -1123,8 +1137,9 @@ if (!gotLock) {
   });
 }
 
-// ── Helper: auto-login via admin credentials ──
+// ── Helper: auto-login via admin credentials (only works while default password is unchanged) ──
 async function autoLogin() {
+  authToken = null;
   try {
     const body = JSON.stringify({ username: 'admin', password: 'xcl1989' });
     const token = await new Promise((resolve, reject) => {
@@ -1135,18 +1150,31 @@ async function autoLogin() {
         let data = '';
         res.on('data', (c) => (data += c));
         res.on('end', () => {
-          try { resolve(JSON.parse(data).access_token); } catch (e) { reject(e); }
+          if (res.statusCode !== 200) {
+            return reject(new Error(`HTTP ${res.statusCode}`));
+          }
+          try {
+            const parsed = JSON.parse(data);
+            if (typeof parsed?.access_token === 'string' && parsed.access_token.trim()) {
+              resolve(parsed.access_token);
+            } else {
+              reject(new Error('Missing access_token'));
+            }
+          } catch (e) {
+            reject(e);
+          }
         });
       });
       req.on('error', reject);
       req.write(body);
       req.end();
     });
-    authToken = String(token);
+    authToken = token;
     primeRendererAuth(win);
     log('Auto-login done');
   } catch (e) {
-    log(`Auto-login: ${e.message}`);
+    authToken = null;
+    log(`Auto-login skipped: ${e.message}`);
   }
 }
 

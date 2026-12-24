@@ -23,14 +23,33 @@ function mountApp() {
   );
 }
 
+const isPetSurface = new URLSearchParams(window.location.search).get("surface") === "pet";
+if (isPetSurface) {
+  document.documentElement.dataset.surface = "pet";
+}
+
+let petBootstrapScheduled = false;
+
 async function initializeApp() {
-  const isPet = new URLSearchParams(window.location.search).get("surface") === "pet";
-  if (isPet && window.electronAPI?.getPetAuthToken) {
+  petBootstrapScheduled = false;
+  if (isPetSurface && window.electronAPI?.getPetAuthToken) {
     try {
       await bootstrapPetAuth(api, window.electronAPI.getPetAuthToken);
     } catch {
-      // Wait without mounting API consumers or clearing the main window session.
-      window.setTimeout(() => void initializeApp(), 1000);
+      // Wait transparently without mounting API consumers or clearing the main window session.
+      if (!petBootstrapScheduled) {
+        petBootstrapScheduled = true;
+        const retry = () => {
+          window.removeEventListener("storage", onStorage);
+          window.clearTimeout(timer);
+          void initializeApp();
+        };
+        const onStorage = (event: StorageEvent) => {
+          if (event.key === "crab_token" && api.getToken()) retry();
+        };
+        const timer = window.setTimeout(retry, 1000);
+        window.addEventListener("storage", onStorage);
+      }
       return;
     }
   }

@@ -1,4 +1,5 @@
 interface PetAuthClient {
+  getToken?: () => string | null;
   setToken: (token: string) => void;
 }
 
@@ -7,8 +8,11 @@ export async function bootstrapPetAuth(
   client: PetAuthClient,
   getToken?: () => Promise<string | null>,
 ): Promise<void> {
+  if (client.getToken?.()) return;
   if (!getToken) return;
   const token = await getToken();
-  if (!token) throw new Error("Pet authentication is not ready");
+  if (!token || token === "undefined" || token === "null") {
+    throw new Error("Pet authentication is not ready");
+  }
   client.setToken(token);
 }

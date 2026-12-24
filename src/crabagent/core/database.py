@@ -181,6 +181,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(200), nullable=False)
     role: Mapped[str] = mapped_column(String(20), default="user")
     locale: Mapped[str] = mapped_column(String(10), default="en")
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -1259,6 +1260,7 @@ async def init_db() -> None:
         )
 
         await ensure_column(conn, "users", "locale", "VARCHAR(10) DEFAULT 'en'")
+        await ensure_column(conn, "users", "token_version", "INTEGER NOT NULL DEFAULT 0")
 
         await ensure_column(conn, "conversations", "voice_app", "VARCHAR(255) DEFAULT ''")
         await ensure_column(conn, "conversations", "voice_effort", "VARCHAR(32) DEFAULT ''")

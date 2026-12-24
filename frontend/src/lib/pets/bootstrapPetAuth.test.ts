@@ -37,4 +37,19 @@ describe("bootstrapPetAuth", () => {
       .rejects.toThrow("bridge unavailable");
     expect(setToken).not.toHaveBeenCalled();
   });
+
+  it("proceeds immediately when the shared client already has a valid token", async () => {
+    const setToken = vi.fn();
+    const getBridgeToken = vi.fn(async () => null);
+    await bootstrapPetAuth({ getToken: () => "existing-session-token", setToken }, getBridgeToken);
+    expect(getBridgeToken).not.toHaveBeenCalled();
+    expect(setToken).not.toHaveBeenCalled();
+  });
+
+  it("rejects literal 'undefined' tokens returned by the bridge", async () => {
+    const setToken = vi.fn();
+    await expect(bootstrapPetAuth({ setToken }, async () => "undefined"))
+      .rejects.toThrow("Pet authentication is not ready");
+    expect(setToken).not.toHaveBeenCalled();
+  });
 });

@@ -21,7 +21,7 @@ async def replay_branch(
     branch: str = Query("main"),
     speed: float = Query(1.0, ge=0.1, le=10.0),
 ):
-    from crabagent.serve.services.auth import decode_access_token, get_user_by_id
+    from crabagent.serve.services.auth import decode_access_token, get_user_by_id, is_session_token_current
     from crabagent.serve.services.conversation import get_conversation
 
     payload = decode_access_token(token)
@@ -34,7 +34,7 @@ async def replay_branch(
 
     async with async_session_factory() as db:
         user = await get_user_by_id(db, user_id)
-        if not user or not user.enabled:
+        if not user or not user.enabled or not is_session_token_current(payload, user):
             raise HTTPException(status_code=401, detail="User not found or disabled")
         conv = await get_conversation(db, session_id)
         if not conv or conv.user_id != user_id:

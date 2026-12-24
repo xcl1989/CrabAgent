@@ -32,7 +32,7 @@ async def _check_device_not_revoked(db, payload: dict, user_id: int) -> bool:
 
 async def _verify_sse_token(token: str, session_id: str):
     from crabagent.core.database import async_session_factory
-    from crabagent.serve.services.auth import decode_access_token, get_user_by_id
+    from crabagent.serve.services.auth import decode_access_token, get_user_by_id, is_session_token_current
     from crabagent.serve.services.conversation import get_conversation
 
     payload = decode_access_token(token)
@@ -47,7 +47,7 @@ async def _verify_sse_token(token: str, session_id: str):
         if not await _check_device_not_revoked(db, payload, user_id):
             return None
         user = await get_user_by_id(db, user_id)
-        if not user or not user.enabled:
+        if not user or not user.enabled or not is_session_token_current(payload, user):
             return None
         conv = await get_conversation(db, session_id)
         if not conv or conv.user_id != user_id:
@@ -239,7 +239,7 @@ async def event_stream(
 
 async def _verify_global_token(token: str):
     from crabagent.core.database import async_session_factory
-    from crabagent.serve.services.auth import decode_access_token, get_user_by_id
+    from crabagent.serve.services.auth import decode_access_token, get_user_by_id, is_session_token_current
 
     payload = decode_access_token(token)
     if not payload:
@@ -253,7 +253,7 @@ async def _verify_global_token(token: str):
         if not await _check_device_not_revoked(db, payload, user_id):
             return None
         user = await get_user_by_id(db, user_id)
-        if not user or not user.enabled:
+        if not user or not user.enabled or not is_session_token_current(payload, user):
             return None
     return user
 

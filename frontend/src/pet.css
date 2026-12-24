@@ -1,5 +1,6 @@
-html:has(.pet-surface), body:has(.pet-surface) { background: transparent; }
-#root:has(.pet-surface) { height: 100%; }
+html[data-surface="pet"], html[data-surface="pet"] body,
+html:has(.pet-surface), body:has(.pet-surface) { background: transparent !important; }
+html[data-surface="pet"] #root, #root:has(.pet-surface) { height: 100%; background: transparent; }
 
 .pet-surface {
   width: 100%; height: 100%; position: relative; overflow: hidden; user-select: none;

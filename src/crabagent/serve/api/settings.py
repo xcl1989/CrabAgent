@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from crabagent.core.config import settings as app_settings
 from crabagent.core.database import AppSetting, UserPreference, get_db
 from crabagent.serve.deps import get_current_user
+from crabagent.serve.services.invitations import INVITE_KEY
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -19,7 +20,10 @@ async def get_settings(
     user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(select(AppSetting))
+    query = select(AppSetting).where(AppSetting.key != INVITE_KEY)
+    if user.role != "admin":
+        query = query.where(AppSetting.key.in_(("default_model", "default_model_provider")))
+    result = await db.execute(query)
     values = {row.key: row.value for row in result.scalars().all()}
     preferences = await db.execute(select(UserPreference).where(UserPreference.user_id == user.id))
     values.update({row.key: row.value for row in preferences.scalars().all()})
@@ -36,7 +40,13 @@ async def update_settings(
     user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    if INVITE_KEY in req.settings:
+        raise HTTPException(403, "Reserved setting")
     user_setting_keys = {"conversation_history_tool_enabled"}
+    if user.role != "admin":
+        user_setting_keys.add("language")
+        if not req.settings.keys() <= user_setting_keys:
+            raise HTTPException(403, "Administrator required")
     for key, value in req.settings.items():
         if key in user_setting_keys:
             result = await db.execute(
@@ -62,11 +72,7 @@ async def update_settings(
 
         invalidate_sub_agent_model_map()
 
-    result = await db.execute(select(AppSetting))
-    values = {row.key: row.value for row in result.scalars().all()}
-    preferences = await db.execute(select(UserPreference).where(UserPreference.user_id == user.id))
-    values.update({row.key: row.value for row in preferences.scalars().all()})
-    return values
+    return await get_settings(user=user, db=db)
 
 
 class TestSearxngRequest(BaseModel):

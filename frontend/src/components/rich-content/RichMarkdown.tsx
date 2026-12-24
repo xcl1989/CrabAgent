@@ -1,5 +1,6 @@
 import { createContext, memo, useCallback, useContext, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import { WorkspaceVideo, workspaceVideoPath } from "./WorkspaceVideo";
 import { markdownImageUrl } from "./markdownImageUrl";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
@@ -9,11 +10,14 @@ import { MermaidDiagram } from "./MermaidDiagram";
 import { citationUrl, type WebCitations } from "./webCitations";
 import { WebCitationLink } from "./WebCitationLink";
 
+const WorkspaceContext = createContext<string | undefined>(undefined);
 const CitationContext = createContext<WebCitations | undefined>(undefined);
 const ImagePreviewContext = createContext<((url: string) => void) | undefined>(undefined);
 
 function MarkdownLink({ children, node: _node, ...props }: any) {
   const citations = useContext(CitationContext);
+  const video = workspaceVideoPath(props.href || "", useContext(WorkspaceContext));
+  if (video) return <WorkspaceVideo key={video} path={video}>{children}</WorkspaceVideo>;
   if (citations && children === "source" && props.href) {
     const url = citationUrl(props.href);
     const citation = url && citations.get(url.href);
@@ -117,18 +121,20 @@ function RichMarkdownBase({
     [workspace],
   );
   return (
-    <CitationContext.Provider value={citations}>
-      <ImagePreviewContext.Provider value={onPreviewImage}>
-        <ReactMarkdown
-          remarkPlugins={REMARK_PLUGINS}
-          rehypePlugins={isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
-          urlTransform={urlTransform}
-          components={isStreaming ? streamingComponents : components}
-        >
-          {children}
-        </ReactMarkdown>
-      </ImagePreviewContext.Provider>
-    </CitationContext.Provider>
+    <WorkspaceContext.Provider value={workspace}>
+      <CitationContext.Provider value={citations}>
+        <ImagePreviewContext.Provider value={onPreviewImage}>
+          <ReactMarkdown
+            remarkPlugins={REMARK_PLUGINS}
+            rehypePlugins={isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
+            urlTransform={urlTransform}
+            components={isStreaming ? streamingComponents : components}
+          >
+            {children}
+          </ReactMarkdown>
+        </ImagePreviewContext.Provider>
+      </CitationContext.Provider>
+    </WorkspaceContext.Provider>
   );
 }
 

@@ -343,7 +343,7 @@ async def get_image(
     db: AsyncSession = Depends(get_db),
 ):
     from crabagent.core.config import settings
-    from crabagent.serve.services.auth import decode_access_token, get_user_by_id
+    from crabagent.serve.services.auth import decode_access_token, get_user_by_id, is_session_token_current
 
     payload = decode_access_token(token)
     if not payload:
@@ -353,7 +353,7 @@ async def get_image(
     except (KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid token payload")
     user = await get_user_by_id(db, user_id)
-    if not user or not user.enabled:
+    if not user or not user.enabled or not is_session_token_current(payload, user):
         raise HTTPException(status_code=401, detail="User not found or disabled")
 
     if absolute:
@@ -387,7 +387,7 @@ async def serve_file(
     relative to workspace. Uses token query param for auth (same as /files/image).
     """
     from crabagent.core.config import settings
-    from crabagent.serve.services.auth import decode_access_token, get_user_by_id
+    from crabagent.serve.services.auth import decode_access_token, get_user_by_id, is_session_token_current
     from fastapi.responses import HTMLResponse
 
     payload = decode_access_token(token)
@@ -398,7 +398,7 @@ async def serve_file(
     except (KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid token payload")
     user = await get_user_by_id(db, user_id)
-    if not user or not user.enabled:
+    if not user or not user.enabled or not is_session_token_current(payload, user):
         raise HTTPException(status_code=401, detail="User not found or disabled")
 
     if file_path.startswith("/"):
@@ -743,7 +743,7 @@ async def download_file(
 ):
     """Download a file with token auth (for direct browser download)."""
     from crabagent.serve.api.event import _check_device_not_revoked
-    from crabagent.serve.services.auth import decode_access_token, get_user_by_id
+    from crabagent.serve.services.auth import decode_access_token, get_user_by_id, is_session_token_current
 
     payload = decode_access_token(token)
     if not payload or not payload.get("sub"):
@@ -755,7 +755,7 @@ async def download_file(
     if not await _check_device_not_revoked(db, payload, user_id):
         raise HTTPException(status_code=401, detail="Device revoked")
     user = await get_user_by_id(db, user_id)
-    if not user or not user.enabled:
+    if not user or not user.enabled or not is_session_token_current(payload, user):
         raise HTTPException(status_code=401, detail="User not found")
 
     target = _resolve_file_path(path, absolute)

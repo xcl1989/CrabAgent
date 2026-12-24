@@ -26,12 +26,12 @@ export function useAuth() {
     }
   }, []);
 
-  const register = useCallback(async (username: string, password: string) => {
+  const register = useCallback(async (username: string, password: string, inviteCode: string) => {
     setLoading(true);
     setError(null);
     try {
       const { register: doRegister } = await import("../api/auth");
-      await doRegister(username, password);
+      await doRegister(username, password, inviteCode);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Register failed");
       throw e;

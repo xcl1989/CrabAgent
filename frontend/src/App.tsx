@@ -14,10 +14,10 @@ export default function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const Surface = isMobileRoute ? MobileConsole
-    : new URLSearchParams(window.location.search).get("surface") === "pet" ? DesktopPet : DesktopApp;
+  const isPet = !isMobileRoute && new URLSearchParams(window.location.search).get("surface") === "pet";
+  const Surface = isMobileRoute ? MobileConsole : isPet ? DesktopPet : DesktopApp;
   return (
-    <Suspense fallback={<div role="status" className="grid h-dvh place-items-center animate-pulse">🦀</div>}>
+    <Suspense fallback={isPet ? null : <div role="status" className="grid h-dvh place-items-center animate-pulse">🦀</div>}>
       <Surface />
     </Suspense>
   );

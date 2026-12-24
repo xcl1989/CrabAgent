@@ -4,10 +4,11 @@ import LinkUpdatePanel from "../components/LinkUpdatePanel";
 import VoiceSettings from '../components/VoiceSettings';
 import { useTranslation } from "react-i18next";
 import { useState, useEffect } from "react";
-import { Mic, Save, FlaskConical, Search, Check, Smartphone, SlidersHorizontal, Palette, Globe, Wifi, Cat, ShieldCheck, MonitorSmartphone, Bell, TabletSmartphone } from "lucide-react";
+import { Mic, Save, FlaskConical, Search, Check, Smartphone, SlidersHorizontal, Palette, Globe, Wifi, Cat, ShieldCheck, MonitorSmartphone, Bell, TabletSmartphone, KeyRound } from "lucide-react";
 import { Input, Button, ErrorState } from "../components/ui";
 import { toast } from "../components/ui/Toast";
 import "./settings.css";
+import { getCurrentUser } from "../api/auth";
 import * as settingsApi from "../api/settings";
 import ModelSelector from "../components/ModelSelector";
 import { SubAgentModelMapEditor, parseModelMap, serializeModelMap, type ModelMapRow } from "../components/SubAgentModelMapEditor";
@@ -17,17 +18,19 @@ import MobileLinkPanel from "../components/MobileLinkPanel";
 import { PetsSettingsPanel } from "../components/PetsSettingsPanel";
 import MacosComputerPanel from "../components/MacosComputerPanel";
 import ThemeSettingsPanel from "../components/ThemeSettingsPanel";
+import AccountSecurityPanel from "../components/AccountSecurityPanel";
 import { useSettingsData } from "../hooks/useSettingsData";
 
-type SettingsTab = "devices" | "voice" | "appearance" | "general" | "search" | "privacy" | "network" | "wechat" | "push" | "mobilelink" | "pets" | "macos";
+type SettingsTab = "account" | "devices" | "voice" | "appearance" | "general" | "search" | "privacy" | "network" | "wechat" | "push" | "mobilelink" | "pets" | "macos";
 
 const groups: { title: string; ids: SettingsTab[] }[] = [
-  { title: '偏好设置', ids: ['general', 'appearance', 'voice', 'pets'] },
+  { title: '偏好设置', ids: ['general', 'account', 'appearance', 'voice', 'pets'] },
   { title: '连接与通知', ids: ['devices', 'mobilelink', 'push', 'wechat'] },
   { title: '网络与权限', ids: ['search', 'network', 'privacy', 'macos'] },
 ];
 
 const keywords: Record<SettingsTab, string> = {
+  account: '账号 密码 安全 登录 修改密码 password security account',
   devices: 'Link 远程 节点 跨设备 审批 升级 任务',
   general: '模型 默认 LLM 子 Agent 映射 model', appearance: '主题 颜色 深色 浅色 theme',
   voice: '麦克风 播报 朗读 语速 悬浮窗 会话 工作空间 模型 Agent Option voice',
@@ -43,6 +46,45 @@ function settingsTabFromHash(): SettingsTab {
 }
 
 export default function SettingsPage() {
+  const [admin, setAdmin] = useState<boolean | null>(null);
+  const { t } = useTranslation();
+  useEffect(() => {
+    let active = true;
+    getCurrentUser().then(user => {
+      if (active) setAdmin(user.role === "admin");
+    }).catch(() => { if (active) setAdmin(false); });
+    return () => { active = false; };
+  }, []);
+  if (admin === null) return <p className="p-5 text-sm">{t("common.loading")}</p>;
+  return admin ? <AdminSettings /> : <MemberSettings />;
+}
+
+function MemberSettings() {
+  const { t } = useTranslation();
+  const [appearance, setAppearance] = useState(settingsTabFromHash() === "appearance");
+  useEffect(() => {
+    const sync = () => setAppearance(settingsTabFromHash() === "appearance");
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  return (
+    <div className="settings-shell flex flex-col max-w-3xl mx-auto">
+      <nav aria-label={t("settingsPage.title")} className="flex gap-2 px-5 py-4 border-b border-[var(--border)]">
+        {["account", "appearance"].map(id => (
+          <a key={id} href={`#/settings/${id}`} aria-current={appearance === (id === "appearance") ? "page" : undefined}
+            className="rounded-lg px-3 py-2 text-sm aria-[current=page]:bg-[var(--bg-secondary)] aria-[current=page]:text-[var(--brand)]">
+            {id === "account" ? t("settingsPage.changePasswordTitle") : t("settingsPage.theme")}
+          </a>
+        ))}
+      </nav>
+      <div className="settings-scroll">
+        {appearance ? <ThemeSettingsPanel /> : <AccountSecurityPanel memberOnly />}
+      </div>
+    </div>
+  );
+}
+
+function AdminSettings() {
   const { t } = useTranslation();
   const [activeTab, setActiveTabState] = useState<SettingsTab>(settingsTabFromHash);
   const [query, setQuery] = useState('');
@@ -229,6 +271,7 @@ export default function SettingsPage() {
   const tabs: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
     { id: "appearance", label: "外观", icon: <Palette size={14} /> },
     { id: "general", label: t("settingsPage.sectionGeneral"), icon: <SlidersHorizontal size={14} /> },
+    { id: "account", label: t("settingsPage.sectionAccount"), icon: <KeyRound size={14} /> },
     ...(window.electronAPI?.toggleVoice ? [{ id: "voice" as const, label: "语音助手", icon: <Mic size={14} /> }] : []),
     { id: "search", label: t("settingsPage.sectionSearch"), icon: <Search size={14} /> },
     { id: "privacy", label: "隐私", icon: <ShieldCheck size={14} /> },
@@ -303,6 +346,7 @@ export default function SettingsPage() {
           </ManagementHeader>
           <div key={activeTab} className="settings-scroll" data-panel={activeTab}>
             {activeTab === "appearance" && <ThemeSettingsPanel />}
+            {activeTab === "account" && <AccountSecurityPanel />}
             {activeTab === "general" && (
               <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
                 <div className="flex flex-col gap-1.5">

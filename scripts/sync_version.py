@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""同步版本号：从 pyproject.toml 读取版本，写入 Electron 的 package.json 文件。"""
+"""同步版本号：从 pyproject.toml 读取版本，同步 Python 与 Electron。"""
+
 import json
-import re
+import runpy
 import sys
 from pathlib import Path
 
@@ -9,13 +10,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def read_pyproject_version() -> str:
-    pyproject = PROJECT_ROOT / "pyproject.toml"
-    content = pyproject.read_text()
-    m = re.search(r'^version\s*=\s*"([^"]+)"', content, re.MULTILINE)
-    if not m:
-        print("ERROR: Cannot find version in pyproject.toml", file=sys.stderr)
-        sys.exit(1)
-    return m.group(1)
+    helpers = runpy.run_path(str(PROJECT_ROOT / "src/crabagent/_version.py"))
+    return helpers["project_version"](PROJECT_ROOT)
 
 
 def _load_json(path: Path):
@@ -69,7 +65,25 @@ def update_package_lock(path: Path, version: str) -> bool:
 
 def main():
     version = read_pyproject_version()
-    changed = False
+    target = PROJECT_ROOT / "src/crabagent/VERSION"
+    packages = [PROJECT_ROOT / "electron", target.parent / "electron"]
+    if "--check" in sys.argv:
+        for path in [target, *(folder / name for folder in packages for name in ("package.json", "package-lock.json"))]:
+            if path == target:
+                versions = [path.read_text().strip()]
+            else:
+                data = json.loads(path.read_text())
+                versions = [data["version"]]
+                if path.name == "package-lock.json":
+                    versions.append(data["packages"][""]["version"])
+            if any(item != version for item in versions):
+                sys.exit(f"ERROR: {path} has {versions}, expected {version}")
+            print(f"OK: {path.relative_to(PROJECT_ROOT)} = {version}")
+        return
+    changed = not target.exists() or target.read_text().strip() != version
+    if changed:
+        target.write_text(version + "\n")
+        print(f"UPDATED: {target.relative_to(PROJECT_ROOT)} → {version}")
     for pkg in [
         PROJECT_ROOT / "electron" / "package.json",
         PROJECT_ROOT / "src" / "crabagent" / "electron" / "package.json",
@@ -83,7 +97,7 @@ def main():
         if update_package_lock(lock, version):
             changed = True
     if not changed:
-        print(f"All Electron package files already at v{version}, nothing to update.")
+        print(f"All version files already at v{version}, nothing to update.")
 
 
 if __name__ == "__main__":

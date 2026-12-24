@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.1] — Invitation-only registration, account security and desktop fixes (2026-12-24)
+
+### Accounts and access
+- **Upgrade note:** Public sign-up is closed. Administrators can generate, copy, replace or revoke a single-use, 24-hour code in Settings → Account Security. The server stores only a digest and redeems the code atomically with account creation. Registration is limited to ten attempts per source IP per minute.
+- Change passwords in the web UI with current-password verification and session token rotation. An automatic database migration adds token versioning. File, event reconnect, replay and pet endpoints check session versions. Paired devices remain separate.
+- Members see only password and theme settings. The general settings API restricts global configuration reads and writes. Global events and host tools are not fully isolated between users.
+
+### Chat, models and desktop
+- Preview and download workspace videos in chat. Fixed duplicate workspace references in messages and stalled wheel scrolling during streaming.
+- Added vision capability overrides for custom model aliases and unified vision checks across prompts, browser and file tools (#1).
+- Discard invalid stored tokens and reconnect the global event stream on token changes. Improved desktop pet startup, transparency and authentication after admin password changes.
+
+### Builds and versions
+- Fixed desktop nodes reporting `v0.0.0`. Source checkouts read `pyproject.toml`, pip installs use distribution metadata and frozen builds use their bundled version. Both desktop build paths check Electron version consistency. Run `python3 scripts/sync_version.py --check` for a read-only check.
+
 ## [0.22.0] — Major Web UI & Workspace Overhaul: Warm-Neutral Redesign, Command Palette, Activity Grouping, Pending Action Dock, Per-Turn Managed Diffs & File Tree Upgrade (2026-12-23)
 
 ### Major Frontend Redesign & Chat Experience
