@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from crabagent.core import database
+from crabagent.core import database, provider_store
 from crabagent.core.agent import memory_merge, reflect
 
 
@@ -25,6 +25,9 @@ async def test_semantic_merge_scope_and_conflict(tmp_path, monkeypatch):
                                  scope="global", workspace_path="", agent_name="", content="Use compact replies"),
         ])
         await db.commit()
+    async def provider():
+        return SimpleNamespace(provider_type="openai")
+    monkeypatch.setattr(reflect, "get_default_provider", provider)
     async def params(_):
         return {"api_key": "test"}
     async def similar(*args):
@@ -32,7 +35,7 @@ async def test_semantic_merge_scope_and_conflict(tmp_path, monkeypatch):
     async def response(**kwargs):
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({
             "merge": True, "content": "Use compact replies and include actionable next steps."})))])
-    monkeypatch.setattr(reflect, "_resolve_llm_params", params)
+    monkeypatch.setattr(provider_store, "resolve_litellm_params", params)
     monkeypatch.setattr(memory_merge, "embedding_similarity_score", similar)
     monkeypatch.setattr(memory_merge.litellm, "acompletion", response)
     pref = {"category": "format", "content": "Keep responses brief and include next steps"}
@@ -50,7 +53,6 @@ async def test_semantic_merge_scope_and_conflict(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_semantic_merge_skips_retired_provider_and_rebuilds_embedding(tmp_path, monkeypatch):
-    from crabagent.core import provider_store
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'merge2.db'}")
     async with engine.begin() as conn:
@@ -92,7 +94,7 @@ async def test_semantic_merge_skips_retired_provider_and_rebuilds_embedding(tmp_
     async def record_embed(memory_id, key, content):
         rebuilt.append((memory_id, key, content))
 
-    monkeypatch.setattr(reflect, "_resolve_llm_params", params)
+    monkeypatch.setattr(provider_store, "resolve_litellm_params", params)
     monkeypatch.setattr(memory_merge, "embedding_similarity_score", similar)
     monkeypatch.setattr(memory_merge.litellm, "acompletion", completion)
     monkeypatch.setattr(database, "agent_memory_ensure_embedding", record_embed)
@@ -100,7 +102,7 @@ async def test_semantic_merge_skips_retired_provider_and_rebuilds_embedding(tmp_
     async def retired_provider(*args):
         return SimpleNamespace(provider_type="gemini-subscription", name="legacy")
 
-    monkeypatch.setattr(provider_store, "get_default_provider", retired_provider)
+    monkeypatch.setattr(reflect, "get_default_provider", retired_provider)
     pref = {"category": "response_style", "key": "user_pref:style", "content": "Prefer short bullet replies"}
     assert not await memory_merge.merge_preference(1, pref, "gemini-2.5-pro")
     assert called == []
@@ -108,7 +110,7 @@ async def test_semantic_merge_skips_retired_provider_and_rebuilds_embedding(tmp_
     async def chatgpt_provider(*args):
         return SimpleNamespace(provider_type="chatgpt", name="gptplus")
 
-    monkeypatch.setattr(provider_store, "get_default_provider", chatgpt_provider)
+    monkeypatch.setattr(reflect, "get_default_provider", chatgpt_provider)
     assert await memory_merge.merge_preference(1, pref, "gpt-5")
     assert len(called) == 1
     assert called[0]["model"] == "chatgpt/gpt-5"

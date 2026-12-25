@@ -77,8 +77,8 @@ async def test_batch_merge_preserves_content_and_isolation(tmp_path, monkeypatch
             ]
         )
 
-    monkeypatch.setattr(reflect, "_resolve_llm_params", params)
-    monkeypatch.setattr(provider_store, "get_default_provider", provider)
+    monkeypatch.setattr(provider_store, "resolve_litellm_params", params)
+    monkeypatch.setattr(reflect, "get_default_provider", provider)
     monkeypatch.setattr(memory_embed, "encode_query", vector)
     monkeypatch.setattr(memory_embed, "cosine_similarity", lambda *_: 0.95)
     monkeypatch.setattr(batch.litellm, "acompletion", completion)
@@ -164,8 +164,8 @@ async def test_no_embeddings_recall_requires_separate_approval_and_isolation(tmp
         pairs = [[p["a"], p["b"]] for p in payload] if len(calls) == 1 else []
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({key: pairs})))])
 
-    monkeypatch.setattr(reflect, "_resolve_llm_params", params)
-    monkeypatch.setattr(provider_store, "get_default_provider", provider)
+    monkeypatch.setattr(provider_store, "resolve_litellm_params", params)
+    monkeypatch.setattr(reflect, "get_default_provider", provider)
     monkeypatch.setattr(memory_embed, "encode_query", no_vector)
     monkeypatch.setattr(batch.litellm, "acompletion", completion)
     result = await semantic_consolidate(1, model="openai/test")
@@ -300,8 +300,8 @@ async def test_batch_merge_reuses_cached_embeddings(tmp_path, monkeypatch):
     async def completion(**kwargs):
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"merge_pairs": []}'))])
 
-    monkeypatch.setattr(reflect, "_resolve_llm_params", params)
-    monkeypatch.setattr(provider_store, "get_default_provider", provider)
+    monkeypatch.setattr(provider_store, "resolve_litellm_params", params)
+    monkeypatch.setattr(reflect, "get_default_provider", provider)
     monkeypatch.setattr(memory_embed, "encode_query", fail_if_called)
     monkeypatch.setattr(batch.litellm, "acompletion", completion)
 

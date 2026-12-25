@@ -89,13 +89,14 @@ async def test_labelled_draft_counted_once(monkeypatch):
     from crabagent.core.agent import lesson_metrics, reflect
 
     async def params(*args, **kwargs):
-        return {"api_key": "mock"}
+        from types import SimpleNamespace
+        return SimpleNamespace(provider_type="openai"), {"api_key": "mock"}
 
     async def completion(**kwargs):
         message = SimpleNamespace(content="Insight: Category: code (per prompt)")
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
-    monkeypatch.setattr(reflect, "_resolve_llm_params", params)
+    monkeypatch.setattr(reflect, "_resolve_provider_and_params", params)
     monkeypatch.setattr(reflect, "litellm", SimpleNamespace(acompletion=completion))
     assert (
         await reflect.llm_reflect_lesson(

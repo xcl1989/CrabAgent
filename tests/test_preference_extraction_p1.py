@@ -111,12 +111,13 @@ async def test_extractor_drops_candidates_without_user_quote(monkeypatch):
     )
 
     async def fake_params(_provider):
-        return {"api_key": "test"}
+        from types import SimpleNamespace
+        return SimpleNamespace(provider_type="openai"), {"api_key": "test"}
 
     async def fake_completion(**_kwargs):
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=answer))])
 
-    monkeypatch.setattr(reflect, "_resolve_llm_params", fake_params)
+    monkeypatch.setattr(reflect, "_resolve_provider_and_params", fake_params)
     monkeypatch.setattr(reflect.litellm, "acompletion", fake_completion)
     monkeypatch.setattr(reflect, "get_default_provider", _no_provider)
     monkeypatch.setattr(settings, "memory_extraction_v2", True)
@@ -194,7 +195,8 @@ async def test_merge_accepts_non_general_category(tmp_path, monkeypatch):
     factory, engine, database, memory_merge = await _pref_sessions(tmp_path, monkeypatch)
 
     async def fake_params(_p):
-        return {"api_key": "test"}
+        from types import SimpleNamespace
+        return SimpleNamespace(provider_type="openai"), {"api_key": "test"}
 
     async def fake_completion(**_kwargs):
         from types import SimpleNamespace
@@ -202,7 +204,7 @@ async def test_merge_accepts_non_general_category(tmp_path, monkeypatch):
             message=SimpleNamespace(content='{"merge":true,"content":"User prefers terse answers in chat, with examples."}'))])
 
     import crabagent.core.agent.reflect as reflect
-    monkeypatch.setattr(reflect, "_resolve_llm_params", fake_params)
+    monkeypatch.setattr(reflect, "_resolve_provider_and_params", fake_params)
     monkeypatch.setattr("crabagent.core.provider_store.get_default_provider", _no_provider)
     monkeypatch.setattr(memory_merge.litellm, "acompletion", fake_completion)
     monkeypatch.setattr(memory_merge, "embedding_similarity_score", _zero)

@@ -44,8 +44,9 @@ Write-Host "  Done." -ForegroundColor Green
 # ── [3/5] PyInstaller build ──
 Write-Host "[3/5] Compiling Python backend with PyInstaller..." -ForegroundColor Yellow
 Push-Location $ProjectRoot
-pip install pyinstaller "onnxruntime>=1.20" "onnx>=1.19" "transformers>=5,<6" "torch>=2.8" -q 2>$null
-pyinstaller crabagent.spec --clean --noconfirm
+python -m pip install -r src/crabagent/desktop-requirements.txt -q
+if ($LASTEXITCODE -ne 0) { throw "Desktop build dependencies failed" }
+python -m PyInstaller crabagent.spec --clean --noconfirm
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 Pop-Location
 Write-Host "  Done." -ForegroundColor Green

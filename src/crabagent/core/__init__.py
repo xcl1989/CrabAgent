@@ -142,6 +142,8 @@ def configure_litellm() -> None:
     )
 
 
+import crabagent.core.agent.tools.audio  # noqa: F401
+import crabagent.core.agent.tools.narration  # noqa: F401
 import crabagent.core.agent.tools.bash  # noqa: F401
 import crabagent.core.agent.tools.conversation  # noqa: F401
 import crabagent.core.agent.tools.edit  # noqa: F401

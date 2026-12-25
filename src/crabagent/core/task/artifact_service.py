@@ -27,6 +27,8 @@ TOOL_ARTIFACT_MAP: dict[str, tuple[str, str]] = {
     "office_create": ("created", "file"),
     "office_edit": ("modified", "file"),
     "office_batch_edit": ("modified", "file"),
+    "audio_generate": ("created", "file"),
+    "narration_generate": ("created", "file"),
     "image_generate": ("created", "file"),
     "image_edit": ("modified", "file"),
 }
@@ -69,10 +71,10 @@ def extract_tool_paths(tool_name: str, args: dict, result: object) -> list[tuple
     if tool_name not in TOOL_ARTIFACT_MAP:
         return []
     path = str(args.get("file_path") or "").strip()
-    if path:
+    if path and tool_name not in {"audio_generate", "narration_generate"}:
         return [(path, os.path.basename(path))]
-    if tool_name == "image_generate":
-        # image_generate returns JSON with a "files" array of saved paths.
+    if tool_name in {"image_generate", "audio_generate", "narration_generate"}:
+        # Use actual saved paths from the tool result.
         try:
             import json
 

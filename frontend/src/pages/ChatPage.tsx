@@ -1,3 +1,5 @@
+import { workspacePanel } from "../lib/workspacePanel";
+import { OpenWorkspaceFileContext } from "../components/rich-content/workspaceLink";
 import { splitReferences, formatReferences, mergeReferences, normalizeReferences, WORKSPACE_PATHS_MIME, type WorkspaceReference } from "./workspaceReferences";
 import { consumeDraftSnapshot, restoreFailedDraft } from "./chatDraft";
 import { lazy, Suspense, useState, useEffect, useCallback, useRef, useLayoutEffect } from "react";
@@ -82,18 +84,8 @@ interface Props {
 
 type WorkspaceType = "document" | "code" | "prototype" | "meeting" | "markdown" | "browser";
 
-const CODE_EXTS = new Set([
-  "py", "ts", "tsx", "js", "jsx", "json", "go", "rs", "java",
-  "c", "cpp", "h", "css", "scss", "vue", "svelte", "sh", "bash",
-  "yaml", "yml", "toml", "sql", "txt", "xml",
-]);
-
 function detectWorkspaceType(name: string): WorkspaceType {
-  const ext = name.split(".").pop()?.toLowerCase() || "";
-  if (ext === "html") return "prototype";
-  if (ext === "md") return "markdown";
-  if (CODE_EXTS.has(ext)) return "code";
-  return "document";
+  return workspacePanel(name) ?? "document";
 }
 
 const STARTER_PROMPTS = [
@@ -486,6 +478,10 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
     setMeetingActive(false);
     setBrowserMode(false);
     setWorkspaceType(detected);
+    if (window.innerWidth < 768) {
+      setMobileWorkChat(false);
+      setShowWorkFiles(false);
+    }
     // Code, HTML, and Markdown files open directly in their dedicated Work-mode panels
     if (detected === "code" || detected === "prototype" || detected === "markdown") {
       setCurrentDocPath(path);
@@ -1549,6 +1545,7 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
   };
 
   return (
+    <OpenWorkspaceFileContext.Provider value={handleOpenDoc}>
     <div className="chat-page-background relative flex h-full overflow-hidden bg-[var(--bg-primary)]">
       {/* ── Session List ── */}
       {mode === "chat" && (
@@ -1769,7 +1766,7 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
                     sessionId={activeSession?.session_id}
                     initialPath={currentDocPath}
                     initialContent=""
-                    absolute={Boolean(activeSession?.workspace || workspace)}
+                    absolute={currentDocPath.startsWith("/") || Boolean(activeSession?.workspace || workspace)}
                     workMode={true}
                   />
                 ) : workspaceType === "prototype" && currentDocPath ? (
@@ -1788,7 +1785,7 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
                     sessionId={activeSession?.session_id}
                     key={currentDocPath}
                     filePath={currentDocPath}
-                    absolute={Boolean(activeSession?.workspace || workspace)}
+                    absolute={currentDocPath.startsWith("/") || Boolean(activeSession?.workspace || workspace)}
                     onClose={() => { setDocState(null); setCurrentDocPath(null); }}
                   />
                 ) : docState ? (
@@ -2352,5 +2349,6 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
         </Modal>
       )}
     </div>
+    </OpenWorkspaceFileContext.Provider>
   );
 }

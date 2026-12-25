@@ -23,6 +23,7 @@ import {
   createEntry,
   deleteFile,
   getDownloadUrl,
+  getMediaKind,
   getTree,
   moveEntries,
   renameFile,
@@ -335,8 +336,14 @@ function TreeRoot({
       return next;
     });
   const choose = (entry: FileEntry, event: React.MouseEvent) => {
+    const isMedia = entry.type === "file" && !!getMediaKind(entry.name);
     const clear =
-      !event.metaKey && !event.ctrlKey && !event.shiftKey && selected.size === 1 && selected.has(entry.path);
+      !isMedia &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      selected.size === 1 &&
+      selected.has(entry.path);
     if (event.shiftKey) setSelected(rangeSelection(visible, anchor.current, entry.path));
     else if (event.metaKey || event.ctrlKey) {
       setSelected((old) => {

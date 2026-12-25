@@ -1,6 +1,9 @@
+import { OpenWorkspaceFileContext, workspaceLinkPath } from "./workspaceLink";
 import { createContext, memo, useCallback, useContext, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
-import { WorkspaceVideo, workspaceVideoPath } from "./WorkspaceVideo";
+import { WorkspaceMedia, workspaceVideoPath } from "./WorkspaceVideo";
+import { workspacePanel } from "../../lib/workspacePanel";
+import { getDownloadUrl, getMediaKind } from "../../api/files";
 import { markdownImageUrl } from "./markdownImageUrl";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
@@ -16,8 +19,26 @@ const ImagePreviewContext = createContext<((url: string) => void) | undefined>(u
 
 function MarkdownLink({ children, node: _node, ...props }: any) {
   const citations = useContext(CitationContext);
-  const video = workspaceVideoPath(props.href || "", useContext(WorkspaceContext));
-  if (video) return <WorkspaceVideo key={video} path={video}>{children}</WorkspaceVideo>;
+  const workspace = useContext(WorkspaceContext);
+  const openFile = useContext(OpenWorkspaceFileContext);
+  const href = props.href || "";
+  const video = workspaceVideoPath(href, workspace);
+  if (video) return <WorkspaceMedia key={video} kind="video" path={video}>{children}</WorkspaceMedia>;
+  const path = openFile && workspaceLinkPath(href, workspace);
+  if (path && /\.[a-z0-9][a-z0-9_-]*$/i.test(path)) {
+    const name = path.split("/").pop()!;
+    const kind = getMediaKind(name);
+    if (kind) return <WorkspaceMedia key={path} kind={kind} path={path}>{children}</WorkspaceMedia>;
+    return <button type="button" title={path}
+      className="cursor-pointer text-left text-[var(--accent)] underline underline-offset-2"
+      onClick={() => {
+        if (workspacePanel(name)) return openFile(path, name);
+        const link = document.createElement("a");
+        link.download = name;
+        link.href = getDownloadUrl(path, path.startsWith("/"));
+        link.click();
+      }}>{children}</button>;
+  }
   if (citations && children === "source" && props.href) {
     const url = citationUrl(props.href);
     const citation = url && citations.get(url.href);

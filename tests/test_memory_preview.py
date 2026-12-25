@@ -63,7 +63,7 @@ async def test_auto_update_does_not_resume_paused_entry(sessions, monkeypatch):
 
 
 async def test_reflection_rejects_unlabelled_drafts(monkeypatch):
-    monkeypatch.setattr(reflect, "_resolve_llm_params", AsyncMock(return_value={"api_key": "fixture"}))
+    monkeypatch.setattr(reflect, "_resolve_provider_and_params", AsyncMock(return_value=(SimpleNamespace(provider_type="openai"), {"api_key": "fixture"})))
     monkeypatch.setattr(reflect, "get_default_provider", AsyncMock(return_value=None))
     for text in [
         "Alternatively: copy the produced DMG",

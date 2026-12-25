@@ -86,7 +86,7 @@
     "passwordPlaceholder": "At least 6 characters",
     "createAccount": "Create Account",
     "defaultHint": "Default: admin / xcl1989",
-    "version": "v0.22.1 · Local-first AI agent platform"
+    "version": "v0.22.2 · Local-first AI agent platform"
   },
   "chat": {
     "attachFile": "Attach file",
@@ -449,8 +449,8 @@
     "noTask": "Working…"
   },
   "chatPanel": {
-    "videoPreview": "Video preview · Press Esc to close",
-    "videoFailed": "Unable to play this video. Check the file or download it to open in a local player.",
+    "mediaPreview": "Media preview · Press Esc to close",
+    "mediaFailed": "Unable to preview this file. Check the file or download it to open locally.",
     "modelWait": "Waiting for model…",
     "viewScreenshot": "View screenshot",
     "loadingScreenshot": "Loading screenshot…",
@@ -597,6 +597,26 @@
   },
   "modelSelector": {
     "searchPlaceholder": "Search models…"
+  },
+  "toolPanel": {
+    "all": "All",
+    "explicit": "Configured permissions",
+    "less": "Collapse",
+    "more": "View details",
+    "search": "Search tools, categories or descriptions",
+    "clear": "Clear",
+    "empty": "No matching tools",
+    "files": "Files & shell",
+    "media": "Images & audio",
+    "office": "Office",
+    "web": "Web & browser",
+    "desktop": "Desktop",
+    "memory": "Memory & chats",
+    "tasks": "Tasks & calendar",
+    "mail": "Email & notifications",
+    "team": "Collaboration",
+    "extensions": "Skills & extensions",
+    "other": "Other tools"
   },
   "agentForm": {
     "role": "Role",

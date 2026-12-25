@@ -69,7 +69,8 @@ EXCLUDES = [
     "tabnanny", "this", "antigravity",
     "uu", "xdrlib", "pyclbr",
     "filecmp", "fileinput",
-    "wave", "wave", "chunk", "aifc", "sunau",
+    # wave + chunk are required by core/audio/sound.py (WAV validation)
+    "aifc", "sunau",
     "nis",
     # Cryptography: keep openssl backend — needed by python-jose for JWT signing
     # MCP / dev
@@ -87,6 +88,9 @@ if sys.platform == "win32":
 
 # ── Hidden imports (dynamic imports PyInstaller can't see) ─────
 HIDDEN_IMPORTS = [
+    "crabagent.core.agent.tools.narration",
+    "edge_tts",
+    "tinytag",
     # Serve mode
     "uvicorn",
     "uvicorn.logging",
@@ -267,7 +271,7 @@ DATAS = []
 # Export in a separate build process; never ship PyTorch or the exporter.
 import subprocess
 import importlib.util
-for dep in ("onnxruntime", "tokenizers", "numpy"):
+for dep in ("onnxruntime", "tokenizers", "numpy", "edge_tts", "tinytag"):
     if importlib.util.find_spec(dep) is None:
         raise RuntimeError(f"Missing {dep}: install desktop build dependencies")
 HIDDEN_IMPORTS.extend(["onnxruntime", "tokenizers", "numpy", "crabagent.core.desktop_bge"])

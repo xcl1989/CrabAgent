@@ -153,10 +153,9 @@ async def semantic_consolidate(
     of facts. Concurrent changes cause the affected pair to be skipped.
     """
     from crabagent.core.agent.loop import _get_default_model_settings
-    from crabagent.core.agent.reflect import _resolve_llm_params
     from crabagent.core.database import AgentMemory, MemoryEmbedding, async_session_factory, unreviewed_memory, utcnow
     from crabagent.core.memory_embed import cosine_similarity, decode_embedding, encode_query, get_model_name
-    from crabagent.core.provider_store import get_default_provider, get_provider, resolve_model_for_provider
+    from crabagent.core.provider_store import resolve_model_for_provider
 
     def report(**values):
         if progress:
@@ -168,20 +167,25 @@ async def semantic_consolidate(
         provider_name = provider_name or configured_provider
     if not model:
         return {"status": "unavailable", "reason": "no_model", "merged": 0}
-    params = await _resolve_llm_params(provider_name)
-    provider = await (get_provider(provider_name) if provider_name else get_default_provider())
+    from crabagent.core.agent.reflect import _resolve_provider_and_params
+
+    provider, params = await _resolve_provider_and_params(provider_name)
     if not params or not provider:
         return {"status": "unavailable", "reason": "no_provider", "merged": 0}
-    if getattr(provider, "provider_type", "") == "gemini-subscription":
+    if provider.provider_type == "gemini-subscription":
         return {"status": "unavailable", "reason": "retired_provider", "merged": 0}
     model = resolve_model_for_provider(provider, model)
-    extra_kwargs = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 4000}
+    extra_kwargs = {} if provider.provider_type == "chatgpt" else {"max_tokens": 4000}
     import base64
 
     current_model = get_model_name()
     cached_embeddings: dict[int, object] = {}
     async with async_session_factory() as db:
-        rows = (await db.execute(select(AgentMemory).where(AgentMemory.user_id == user_id, *unreviewed_memory()))).scalars().all()
+        rows = (
+            (await db.execute(select(AgentMemory).where(AgentMemory.user_id == user_id, *unreviewed_memory())))
+            .scalars()
+            .all()
+        )
         items = [
             {
                 "id": r.id,
@@ -291,17 +295,14 @@ async def semantic_consolidate(
             return {"status": "unavailable", "reason": "unsupported_database", "merged": 0}
         await db.execute(text("BEGIN IMMEDIATE"))
         valid = []
-        eligible = set(await db.scalars(select(AgentMemory.id).where(AgentMemory.user_id == user_id, *unreviewed_memory())))
+        eligible = set(
+            await db.scalars(select(AgentMemory.id).where(AgentMemory.user_id == user_id, *unreviewed_memory()))
+        )
         for a, b in decisions:
             if a["id"] not in eligible or b["id"] not in eligible:
                 continue
             left, right = await db.get(AgentMemory, a["id"]), await db.get(AgentMemory, b["id"])
-            if (
-                not left
-                or not right
-                or _identity(left) != a["identity"]
-                or _identity(right) != b["identity"]
-            ):
+            if not left or not right or _identity(left) != a["identity"] or _identity(right) != b["identity"]:
                 continue
             if left.content != a["content"] or right.content != b["content"]:
                 continue

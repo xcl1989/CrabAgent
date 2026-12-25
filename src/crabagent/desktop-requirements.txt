@@ -1,0 +1,8 @@
+# Shared by source builds and crabagent --build-desktop.
+pyinstaller
+onnxruntime>=1.20
+onnx>=1.19
+transformers>=5,<6
+torch>=2.8
+edge-tts>=7.4.2,<8
+tinytag>=2,<3

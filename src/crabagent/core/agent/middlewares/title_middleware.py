@@ -64,7 +64,9 @@ class TitleMiddleware:
         if not model:
             return
 
-        provider_name = context.provider_name
+        # ``resolved_provider`` is what run_agent actually used; ``provider_name`` can
+        # be empty when the conversation relies on the default model.
+        provider_name = context.metadata.get("resolved_provider") or context.provider_name
 
         # Synchronous: check auto_titled status (fast DB query)
         try:
@@ -117,17 +119,14 @@ class TitleMiddleware:
     ):
         """Background: generate and persist conversation title."""
         try:
-            llm_params = await _resolve_llm_params(provider_name)
+            from crabagent.core.agent.reflect import _resolve_provider_and_params
+            from crabagent.core.provider_store import resolve_model_for_provider
+
+            provider, llm_params = await _resolve_provider_and_params(provider_name)
             if not llm_params:
                 return
-            try:
-                from crabagent.core.provider_store import get_default_provider, get_provider, resolve_model_for_provider
-
-                provider = await get_provider(provider_name) if provider_name else await get_default_provider()
-                if provider:
-                    model = resolve_model_for_provider(provider, model)
-            except Exception:
-                pass
+            model = resolve_model_for_provider(provider, model)
+            extra = {} if provider.provider_type == "chatgpt" else {"max_tokens": 60}
 
             prompt = _TITLE_PROMPT.format(
                 user=user_msg[:400],
@@ -136,8 +135,8 @@ class TitleMiddleware:
             response = await litellm.acompletion(
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=60,
                 temperature=0.2,
+                **extra,
                 **llm_params,
             )
             title = ""
@@ -263,20 +262,6 @@ def _clean_title(title: str) -> str:
     # Collapse whitespace
     t = re.sub(r"\s+", " ", t)
     return t.strip()
-
-
-async def _resolve_llm_params(provider_name: str | None) -> dict | None:
-    try:
-        from crabagent.core.provider_store import get_default_provider, get_provider
-
-        provider = await get_provider(provider_name) if provider_name else await get_default_provider()
-    except Exception:
-        provider = None
-    if not provider:
-        return None
-    from crabagent.core.provider_store import resolve_litellm_params
-
-    return await resolve_litellm_params(provider)
 
 
 __all__ = ["TitleMiddleware"]

@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.2] — Audio generation, workspace previews and tool permissions (2026-12-25)
+
+### Added
+- `audio_generate` uses OpenAI Sound for 1–30 second WAV effects, ambience and instrumental music, with download and audio validation.
+- `narration_generate` produces MP3 narration and synchronized SRT subtitles with Edge TTS. Adjust voice, speed, volume and pitch, and read the measured duration. Task artifacts use the actual output paths for audio and subtitles.
+
+### Interface and workspace
+- Agent profiles summarize explicit permissions, including denied tools. Creation, editing and default permissions share searchable, collapsible categories, status filters and a responsive grid. Updated English and Chinese labels.
+- Chat links, the file tree and the file browser share workspace routing for code, Markdown, HTML and Office panels. Images, audio and video share a preview dialog; other files can be downloaded. Fixed mobile panel navigation, repeated previews and stale preview responses.
+
+### Fixes and packaging
+- Titles, reflections and delegated work prefer the resolved provider. Preference extraction and memory merging keep provider parameters and model routing together to avoid sending ChatGPT subscription requests to the ordinary API without credentials. Retired subscription providers are skipped.
+- macOS, Windows and `--build-desktop` share a dependency manifest and use the same interpreter for installation and freezing. Both desktop specs include WAV, narration and duration support with dependency checks. Require `edge-tts` 7.4.2 or newer to avoid the handshake 403 seen with 7.2.8. Rebuild or update existing desktop installations.
+- Added media, permission, audio tool and packaging regression tests; updated offline provider mocks for background jobs.
+
 ## [0.22.1] — Invitation-only registration, account security and desktop fixes (2026-12-24)
 
 ### Accounts and access

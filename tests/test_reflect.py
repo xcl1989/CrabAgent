@@ -38,7 +38,7 @@ class TestReflectHelpers:
 class TestLLMReflectLesson:
     @pytest.mark.asyncio
     async def test_returns_none_when_no_provider(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(reflect, "_resolve_llm_params", _async_return(None))
+        monkeypatch.setattr(reflect, "_resolve_provider_and_params", _async_return((None, None)))
 
         result = await reflect.llm_reflect_lesson(
             agent_name="coder",
@@ -53,7 +53,7 @@ class TestLLMReflectLesson:
 
     @pytest.mark.asyncio
     async def test_parses_insight_and_uses_failed_approach_for_errors(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(reflect, "_resolve_llm_params", _async_return({"api_key": "k"}))
+        monkeypatch.setattr(reflect, "_resolve_provider_and_params", _async_return((SimpleNamespace(provider_type="openai"), {"api_key": "k"})))
 
         async def fake_acompletion(**kwargs):
             return SimpleNamespace(
@@ -86,7 +86,7 @@ class TestLLMReflectLesson:
 
     @pytest.mark.asyncio
     async def test_rejects_generic_praise(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(reflect, "_resolve_llm_params", _async_return({"api_key": "k"}))
+        monkeypatch.setattr(reflect, "_resolve_provider_and_params", _async_return((SimpleNamespace(provider_type="openai"), {"api_key": "k"})))
 
         async def fake_acompletion(**kwargs):
             return SimpleNamespace(
@@ -124,7 +124,7 @@ class TestPreferenceExtraction:
     async def test_extracts_multiple_preferences(self, monkeypatch: pytest.MonkeyPatch):
         """P1 format: every candidate carries Kind / Slug / Evidence and the
         evidence must be a verbatim quote from a user turn."""
-        monkeypatch.setattr(reflect, "_resolve_llm_params", _async_return({"api_key": "k"}))
+        monkeypatch.setattr(reflect, "_resolve_provider_and_params", _async_return((SimpleNamespace(provider_type="openai"), {"api_key": "k"})))
 
         async def fake_acompletion(**kwargs):
             return SimpleNamespace(
@@ -167,7 +167,7 @@ class TestPreferenceExtraction:
     async def test_rejects_evidence_the_user_never_said(self, monkeypatch: pytest.MonkeyPatch):
         """The evidence gate is the point of P1: an invented quote is dropped
         even when every other field looks valid."""
-        monkeypatch.setattr(reflect, "_resolve_llm_params", _async_return({"api_key": "k"}))
+        monkeypatch.setattr(reflect, "_resolve_provider_and_params", _async_return((SimpleNamespace(provider_type="openai"), {"api_key": "k"})))
 
         async def fake_acompletion(**kwargs):
             return SimpleNamespace(
@@ -198,7 +198,7 @@ class TestPreferenceExtraction:
     async def test_rejects_assistant_behaviour_kind(self, monkeypatch: pytest.MonkeyPatch):
         """'the assistant should X' is not a user preference, whatever else the
         candidate says."""
-        monkeypatch.setattr(reflect, "_resolve_llm_params", _async_return({"api_key": "k"}))
+        monkeypatch.setattr(reflect, "_resolve_provider_and_params", _async_return((SimpleNamespace(provider_type="openai"), {"api_key": "k"})))
 
         async def fake_acompletion(**kwargs):
             return SimpleNamespace(
@@ -227,7 +227,7 @@ class TestPreferenceExtraction:
 
     @pytest.mark.asyncio
     async def test_filters_bad_or_too_short_preferences(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(reflect, "_resolve_llm_params", _async_return({"api_key": "k"}))
+        monkeypatch.setattr(reflect, "_resolve_provider_and_params", _async_return((SimpleNamespace(provider_type="openai"), {"api_key": "k"})))
 
         async def fake_acompletion(**kwargs):
             return SimpleNamespace(

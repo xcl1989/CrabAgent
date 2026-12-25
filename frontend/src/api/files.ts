@@ -45,11 +45,36 @@ export async function getFileVersion(path: string, absolute = false): Promise<st
   return result.version;
 }
 
+export type MediaKind = "video" | "audio" | "image";
+
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp", ".avif"]);
+const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv"]);
+const AUDIO_EXTENSIONS = new Set([".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus"]);
+
+function getFileExtension(path: string): string {
+  const dot = path.lastIndexOf(".");
+  const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return dot > slash ? path.slice(dot).toLowerCase() : "";
+}
 
 export function isImageFile(path: string): boolean {
-  const ext = path.substring(path.lastIndexOf(".")).toLowerCase();
-  return IMAGE_EXTENSIONS.has(ext);
+  return IMAGE_EXTENSIONS.has(getFileExtension(path));
+}
+
+export function isVideoFile(path: string): boolean {
+  return VIDEO_EXTENSIONS.has(getFileExtension(path));
+}
+
+export function isAudioFile(path: string): boolean {
+  return AUDIO_EXTENSIONS.has(getFileExtension(path));
+}
+
+export function getMediaKind(path: string): MediaKind | null {
+  const ext = getFileExtension(path);
+  if (VIDEO_EXTENSIONS.has(ext)) return "video";
+  if (IMAGE_EXTENSIONS.has(ext)) return "image";
+  if (AUDIO_EXTENSIONS.has(ext)) return "audio";
+  return null;
 }
 
 export function getImageUrl(path: string, absolute: boolean = false, workspace?: string): string {

@@ -89,7 +89,7 @@ async def test_concurrent_preference_dedup_and_rejection(sessions, monkeypatch):
     assert sum(counts) == 1
     async with sessions() as db:
         key = (await db.scalars(select(M))).one().key
-    monkeypatch.setattr(reflect, "_resolve_llm_params", AsyncMock(return_value=None))
+    monkeypatch.setattr(reflect, "_resolve_provider_and_params", AsyncMock(return_value=(None, None)))
     assert not await reflect.persist_preferences(7, [dict(pref, key=key, content="不要用中文回复")], model="test")
     async with sessions() as db:
         assert (await db.scalars(select(M))).one().content == pref["content"]

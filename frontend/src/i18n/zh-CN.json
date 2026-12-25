@@ -86,7 +86,7 @@
     "passwordPlaceholder": "至少 6 个字符",
     "createAccount": "创建账号",
     "defaultHint": "默认：admin / xcl1989",
-    "version": "v0.22.1 · 本地优先的 AI Agent 平台"
+    "version": "v0.22.2 · 本地优先的 AI Agent 平台"
   },
   "chat": {
     "attachFile": "添加附件",
@@ -449,8 +449,8 @@
     "noTask": "任务进行中"
   },
   "chatPanel": {
-    "videoPreview": "视频预览 · 按 Esc 关闭",
-    "videoFailed": "无法播放此视频，请检查文件是否存在，或下载后用本地播放器打开。",
+    "mediaPreview": "媒体预览 · 按 Esc 关闭",
+    "mediaFailed": "无法预览此文件，请检查文件是否存在，或下载后打开。",
     "modelWait": "等待模型响应…",
     "viewScreenshot": "查看截图",
     "loadingScreenshot": "正在加载截图…",
@@ -597,6 +597,26 @@
   },
   "modelSelector": {
     "searchPlaceholder": "搜索模型…"
+  },
+  "toolPanel": {
+    "all": "全部",
+    "explicit": "已配置权限",
+    "less": "收起",
+    "more": "查看明细",
+    "search": "搜索工具名、分类或描述",
+    "clear": "清除",
+    "empty": "没有匹配的工具",
+    "files": "文件与命令",
+    "media": "图像与音频",
+    "office": "办公文档",
+    "web": "网络与浏览器",
+    "desktop": "桌面控制",
+    "memory": "记忆与对话",
+    "tasks": "任务与日程",
+    "mail": "邮件与通知",
+    "team": "团队协作",
+    "extensions": "技能与扩展",
+    "other": "其他工具"
   },
   "agentForm": {
     "role": "角色",

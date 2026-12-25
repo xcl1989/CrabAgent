@@ -1,3 +1,4 @@
+import ToolPermissions from "./ToolPermissions";
 import { ManagementHeader } from "./ManagementHeader";
 import { ListSearch } from "./ListSearch";
 import { useTranslation } from "react-i18next";
@@ -108,17 +109,6 @@ const SESSION_MODES = ["default", "accept-edits", "auto"] as const;
 
 const ACP_THINKING_LEVELS = ["", "low", "medium", "high", "xhigh"] as const;
 
-const PERM_LABELS: Record<Permission, string> = { auto: "Auto", confirm: "Confirm", deny: "Deny" };
-const PERM_COLORS: Record<Permission, string> = {
-  auto: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
-  confirm: "bg-amber-500/15 text-amber-400 border-amber-500/30",
-  deny: "bg-red-500/15 text-red-400 border-red-500/30",
-};
-const PERM_COLORS_ACTIVE: Record<Permission, string> = {
-  auto: "bg-emerald-500 text-white border-emerald-500",
-  confirm: "bg-amber-500 text-white border-amber-500",
-  deny: "bg-red-500 text-white border-red-500",
-};
 const DEFAULT_KEY = "__default__";
 
 export default function AgentsPage({ initialAgent }: { initialAgent?: string } = {}) {
@@ -419,6 +409,9 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
     }
   };
 
+  const permissionTools = toolInfoList.length ? toolInfoList : AVAILABLE_TOOLS.map(name => ({
+    name, description: "", default_permission: "auto" as const,
+  }));
   const renderForm = () => (
     <div className="space-y-3">
       {showCreate && (
@@ -518,50 +511,8 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
           </div>
         </div>
       ) : (
-      <div>
-        <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1.5">
-          {tr("agentForm.toolPermissions")}
-        </label>
-        <div className="space-y-1">
-          {(toolInfoList.length > 0 ? toolInfoList : AVAILABLE_TOOLS.map((t) => ({ name: t, description: "", default_permission: "auto" as const }))).map((ti) => {
-            const perm = form.tool_permissions[ti.name];
-            const resolved: Permission = perm || (ti.default_permission as Permission);
-            const isExplicit = !!perm;
-            return (
-              <div key={ti.name} className="flex items-center gap-2">
-                <span className={cn(
-                  "text-[10px] font-mono w-24 shrink-0 truncate",
-                  resolved === "deny" ? "text-[var(--text-tertiary)] line-through" : "text-[var(--text-secondary)]",
-                )}>
-                  {ti.name}
-                </span>
-                <div className="flex gap-0.5">
-                  {(["auto", "confirm", "deny"] as Permission[]).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => {
-                        const tp = { ...form.tool_permissions, [ti.name]: p };
-                        setForm({ ...form, tool_permissions: tp });
-                      }}
-                      className={cn(
-                        "text-[9px] px-1.5 py-0.5 rounded font-medium border transition-colors",
-                        resolved === p
-                          ? PERM_COLORS_ACTIVE[p]
-                          : PERM_COLORS[p],
-                        !isExplicit && resolved === p && "opacity-60",
-                      )}
-                      title={!isExplicit && resolved === p ? tr("agentForm.defaultOverride") : tr(`agents.permission${p.charAt(0).toUpperCase() + p.slice(1)}`)}
-                    >
-                      {tr(`agents.permission${p.charAt(0).toUpperCase() + p.slice(1)}`)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
+      <ToolPermissions tools={permissionTools} values={form.tool_permissions}
+        onChange={(name, mode) => setForm(prev => ({ ...prev, tool_permissions: { ...prev.tool_permissions, [name]: mode } }))} />
       )}
       <div className="flex gap-2 pt-1">
         <Button
@@ -709,7 +660,7 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
                       Default
                     </div>
                     <div className="text-[10px] text-[var(--text-tertiary)]">
-                      Default tool permissions
+                      {tr("agentsPage.defaultPermissions")}
                     </div>
                   </div>
                 </button>
@@ -726,39 +677,15 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
             </button>
           )}
           {editingDefault && (
-            <div className="max-w-2xl mx-auto p-4 sm:p-6">
+            <div className="max-w-5xl mx-auto p-4 sm:p-6">
               <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-4">
                 {tr("agentsPage.defaultPermissions")}
               </h2>
               <p className="text-xs text-[var(--text-tertiary)] mb-4">
                 {tr("agentsPage.defaultPermissionsDesc")}
               </p>
-              <div className="space-y-1">
-                {(toolInfoList.length > 0 ? toolInfoList : AVAILABLE_TOOLS.map((t) => ({ name: t, description: "", default_permission: "auto" as Permission }))).map((ti) => {
-                  const perm = defaultForm[ti.name];
-                  const resolved: Permission = perm || (ti.default_permission as Permission) || "auto";
-                  return (
-                    <div key={ti.name} className="flex items-center gap-2">
-                      <span className="text-[10px] font-mono w-28 shrink-0 truncate text-[var(--text-secondary)]">
-                        {ti.name}
-                      </span>
-                      {(["auto", "confirm", "deny"] as Permission[]).map((p) => (
-                        <button
-                          key={p}
-                          type="button"
-                          onClick={() => setDefaultForm({ ...defaultForm, [ti.name]: p })}
-                          className={cn(
-                            "text-[9px] px-1.5 py-0.5 rounded font-medium border transition-colors",
-                            resolved === p ? PERM_COLORS_ACTIVE[p] : PERM_COLORS[p],
-                          )}
-                        >
-                          {PERM_LABELS[p]}
-                        </button>
-                      ))}
-                    </div>
-                  );
-                })}
-              </div>
+              <ToolPermissions tools={permissionTools} values={defaultForm}
+                onChange={(name, mode) => setDefaultForm(prev => ({ ...prev, [name]: mode }))} />
               <div className="flex gap-2 pt-4">
                 <Button variant="brand" loading={saving} onClick={handleSaveDefault}>
                   {tr("agentForm.save")}
@@ -792,7 +719,7 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
           )}
 
           {showCreate && (
-            <div className="max-w-lg mx-auto p-4 sm:p-6">
+            <div className="max-w-5xl mx-auto p-4 sm:p-6">
               <h2 className="text-sm font-semibold text-[var(--text-primary)] mb-4">
                 {tr("agentsPage.createNew")}
               </h2>
@@ -1035,31 +962,9 @@ export default function AgentsPage({ initialAgent }: { initialAgent?: string } =
                         </p>
                       </div>
                     )}
-                    {(() => {
-                      const perms = selected.tool_permissions || {};
-                      const auto = Object.entries(perms).filter(([, v]) => v === "auto");
-                      const confirmed = Object.entries(perms).filter(([, v]) => v === "confirm");
-                      if (!auto.length && !confirmed.length) return null;
-                      return (
-                        <div>
-                          <label className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
-                            {tr("agentsPage.detailPermissions")}
-                          </label>
-                          <div className="flex flex-wrap gap-1 mt-1.5">
-                            {auto.map(([t]) => (
-                              <span key={t} className="text-[10px] px-1.5 py-0.5 rounded font-mono bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                                {t}
-                              </span>
-                            ))}
-                            {confirmed.map(([t]) => (
-                              <span key={t} className="text-[10px] px-1.5 py-0.5 rounded font-mono bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                                {t} ({tr("agentsPage.permissionConfirm").trim()})
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })()}
+                    {selected.runtime !== "acp" && (
+                      <ToolPermissions key={selected.name} tools={toolInfoList} values={selected.tool_permissions || {}} />
+                    )}
 
                     {/* Stats + Growth Chart */}
                     {learningAgents.includes(selected.name) && (

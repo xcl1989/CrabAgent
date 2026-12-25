@@ -1778,15 +1778,15 @@ def _run_build_desktop():
         print("   Done.")
 
         print("\n[2/4] Compiling Python backend with PyInstaller...")
-        pyi = subprocess.run([sys.executable, "-m", "pip", "install", "pyinstaller", "onnxruntime>=1.20",
-                              "onnx>=1.19", "transformers>=5,<6", "torch>=2.8", "-q"],
+        pyi = subprocess.run([sys.executable, "-m", "pip", "install", "-r",
+                              str(pkg_dir / "desktop-requirements.txt"), "-q"],
                              capture_output=True, timeout=600)
         if pyi.returncode:
             print("Desktop build dependencies failed:", pyi.stderr.decode(errors="replace")[-400:])
             sys.exit(1)
-        pyi_result = subprocess.run(["pyinstaller", str(work_dir / "crabagent.spec"), "--clean", "--noconfirm"],
+        pyi_result = subprocess.run([sys.executable, "-m", "PyInstaller", str(work_dir / "crabagent.spec"), "--clean", "--noconfirm"],
                                    capture_output=True, encoding='utf-8', errors='replace', timeout=600,
-                                   cwd=str(work_dir), shell=is_windows)
+                                   cwd=str(work_dir))
         if pyi_result.returncode != 0:
             print("PyInstaller failed:", pyi_result.stderr[-400:])
             sys.exit(1)

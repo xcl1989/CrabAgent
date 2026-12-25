@@ -970,8 +970,24 @@ async def spawn_sub_agent(
                         workspace_path=workspace_str,
                     )
 
-                reflect_model = sub_context.model or agent_def.get("model") or parent_context.model or ""
-                reflect_provider = sub_context.provider_name or parent_context.provider_name
+                # Prefer what run_agent actually resolved. ``sub_context.model`` keeps the
+                # bare slug and ``provider_name`` may be empty (no profile / no mapping),
+                # which paired a ChatGPT model with the default provider and failed with
+                # "Missing credentials" in background reflection.
+                reflect_model = (
+                    sub_context.metadata.get("resolved_model")
+                    or sub_context.model
+                    or agent_def.get("model")
+                    or parent_context.metadata.get("resolved_model")
+                    or parent_context.model
+                    or ""
+                )
+                reflect_provider = (
+                    sub_context.metadata.get("resolved_provider")
+                    or sub_context.provider_name
+                    or parent_context.metadata.get("resolved_provider")
+                    or parent_context.provider_name
+                )
                 if reflect_model:
                     existing_lessons = []
                     try:
@@ -1092,8 +1108,24 @@ async def spawn_sub_agent(
                 from crabagent.core.database import agent_memory_get_by_agent
 
                 workspace_str = str(parent_context.workspace)
-                reflect_model = sub_context.model or agent_def.get("model") or parent_context.model or ""
-                reflect_provider = sub_context.provider_name or parent_context.provider_name
+                # Prefer what run_agent actually resolved. ``sub_context.model`` keeps the
+                # bare slug and ``provider_name`` may be empty (no profile / no mapping),
+                # which paired a ChatGPT model with the default provider and failed with
+                # "Missing credentials" in background reflection.
+                reflect_model = (
+                    sub_context.metadata.get("resolved_model")
+                    or sub_context.model
+                    or agent_def.get("model")
+                    or parent_context.metadata.get("resolved_model")
+                    or parent_context.model
+                    or ""
+                )
+                reflect_provider = (
+                    sub_context.metadata.get("resolved_provider")
+                    or sub_context.provider_name
+                    or parent_context.metadata.get("resolved_provider")
+                    or parent_context.provider_name
+                )
                 error_stats = {
                     "iterations": sub_context.iteration,
                     "tokens": sub_context.accumulated_total,

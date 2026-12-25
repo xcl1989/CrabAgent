@@ -207,22 +207,15 @@ async def llm_reflect_lesson(
             "Insight: <a single concrete, actionable sentence>"
         )
 
-        llm_params = await _resolve_llm_params(provider_name)
+        provider, llm_params = await _resolve_provider_and_params(provider_name)
         if not llm_params:
             return None
+        if provider.provider_type == "gemini-subscription":
+            logger.debug("llm_reflect_lesson skipped: retired gemini-subscription provider")
+            return None
+        model = resolve_model_for_provider(provider, model)
 
-        provider = None
-        try:
-            provider = await get_provider(provider_name) if provider_name else await get_default_provider()
-        except Exception:
-            pass
-        if provider:
-            if getattr(provider, "provider_type", "") == "gemini-subscription":
-                logger.debug("llm_reflect_lesson skipped: retired gemini-subscription provider")
-                return None
-            model = resolve_model_for_provider(provider, model)
-
-        extra = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 500}
+        extra = {} if provider.provider_type == "chatgpt" else {"max_tokens": 500}
         response = await litellm.acompletion(
             model=model,
             messages=[{"role": "user", "content": prompt}],
@@ -398,21 +391,15 @@ async def llm_extract_user_preferences(
 
     try:
         prompt = _v2_prompt(conversation_text, max_prefs)
-        llm_params = await _resolve_llm_params(provider_name)
+        provider, llm_params = await _resolve_provider_and_params(provider_name)
         if llm_params is None:
             return []
-        provider = None
-        try:
-            provider = await get_provider(provider_name) if provider_name else await get_default_provider()
-        except Exception:
-            pass
-        if provider:
-            if getattr(provider, "provider_type", "") == "gemini-subscription":
-                logger.debug("llm_extract_user_preferences skipped: retired gemini-subscription provider")
-                return []
-            model = resolve_model_for_provider(provider, model)
+        if provider.provider_type == "gemini-subscription":
+            logger.debug("llm_extract_user_preferences skipped: retired gemini-subscription provider")
+            return []
+        model = resolve_model_for_provider(provider, model)
 
-        extra = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 1200}
+        extra = {} if provider.provider_type == "chatgpt" else {"max_tokens": 1200}
         response = await litellm.acompletion(
             model=model,
             messages=[{"role": "user", "content": prompt}],
@@ -627,16 +614,31 @@ async def persist_preferences(
 
 
 async def _resolve_llm_params(provider_name: str | None) -> dict | None:
+    provider, params = await _resolve_provider_and_params(provider_name)
+    return params
+
+
+async def _resolve_provider_and_params(provider_name: str | None):
+    """Resolve (provider, litellm kwargs) in one lookup.
+
+    Background LLM callers (lesson reflection, preference extraction, memory
+    merge, titles) used to fetch the provider a second time after building
+    params. When that second lookup failed or disagreed with the first, a
+    ChatGPT-subscription model went out with a bare slug and no api_key;
+    litellm routed it to the OpenAI API and failed with "Missing credentials".
+    Returning the provider alongside the params keeps model prefixing and
+    ``max_tokens`` handling consistent with what is actually sent.
+    """
     try:
         provider = await get_provider(provider_name) if provider_name else await get_default_provider()
     except Exception:
         provider = None
     if not provider:
         logger.debug("reflection skipped: no provider available")
-        return None
+        return None, None
     from crabagent.core.provider_store import resolve_litellm_params
 
-    return await resolve_litellm_params(provider)
+    return provider, await resolve_litellm_params(provider)
 
 
 def _lesson_slug(raw: str) -> str:

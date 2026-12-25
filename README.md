@@ -52,6 +52,14 @@ playwright install chromium
 
 The Web server listens on `0.0.0.0:5210` by default and may be reachable from other devices. Review authentication, network access, and firewall settings before remote use.
 
+### Audio and tool permissions (0.22.2)
+
+- **Narration and subtitles:** Ask “Use Edge TTS with en-US-JennyNeural at −10% speed and include subtitles.” `narration_generate` sends up to 20,000 characters of plain text to Microsoft's online speech service and returns an MP3, an SRT file and duration. Voice, rate, volume and pitch are adjustable. No Edge browser is required. Only submit text you can share with Microsoft.
+- **Effects and music:** `audio_generate` uses the signed-in ChatGPT account to request 1–30 seconds of WAV effects, ambience or instrumental music from OpenAI Sound. Availability depends on your account and may consume quota. Check for an existing result before resubmitting an unconfirmed request.
+- Outputs live in `.crabagent/assets/audio/` in the workspace. Click audio links in chat to listen. Select a permission count in an agent profile to inspect explicit rules. The editor includes tool defaults and supports filtering by name, category, description or permission.
+
+Upgrade with `python -m pip install -U crabagent`. Rebuild or reinstall the desktop app to update its bundled dependencies; upgrading system Python alone does not change them.
+
 ### Accounts and invitations (0.22.1)
 
 Existing accounts can still sign in after upgrading. **Public sign-up is closed.** Change the default administrator password in Settings → Account Security, then generate an invitation code. Share it privately with a trusted member, who can refresh the login page to sign up. Copy the code when it appears: it expires after 24 hours or one successful registration. Only one code is active at a time. Replacing or revoking it invalidates the previous code.

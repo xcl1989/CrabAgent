@@ -5,7 +5,10 @@ import { expect, it, vi } from "vitest";
 import FileTree from "./FileTree";
 import type { FileEntry } from "../api/files";
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ i18n: { language: "en" } }) }));
-vi.mock("../api/files", () => ({ getTree: vi.fn().mockResolvedValue([]) }));
+vi.mock("../api/files", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/files")>();
+  return { ...actual, getTree: vi.fn().mockResolvedValue([]) };
+});
 vi.mock("./ui", () => ({ ConfirmDialog: () => null, toast: { error: vi.fn() } }));
 it("keeps folders open after refresh, supports visible range references and collapses on demand", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

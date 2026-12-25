@@ -68,7 +68,9 @@ class ReflectMiddleware:
         if "/" not in model:
             model = f"openai/{model}"
 
-        provider_name = context.provider_name
+        # ``resolved_provider`` is what run_agent actually used; ``provider_name`` can
+        # be empty when the conversation relies on the default model.
+        provider_name = context.metadata.get("resolved_provider") or context.provider_name
         agent_name = context.current_agent or "default"
         session_id = context.metadata.get("session_id", "")
         workspace_path = context.metadata.get("workspace_path") or str(getattr(context, "workspace", "") or "")

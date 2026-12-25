@@ -27,7 +27,6 @@ async def merge_preference(user_id: int, preference: dict, model: str, provider_
     """Merge only after both similarity and an explicit model decision; fail closed."""
     if not model or not preference.get("content"):
         return False
-    from crabagent.core.agent.reflect import _resolve_llm_params
     from crabagent.core.database import AgentMemory, MemoryEmbedding, async_session_factory, unreviewed_memory, utcnow
     from crabagent.core.memory_embed import cosine_similarity, encode_query, get_model_name
     from crabagent.core.memory_review import _vector
@@ -116,22 +115,17 @@ async def merge_preference(user_id: int, preference: dict, model: str, provider_
         return False
     if previous.strip() == content:
         return True
-    params = await _resolve_llm_params(provider_name)
+    from crabagent.core.agent.reflect import _resolve_provider_and_params
+    from crabagent.core.provider_store import resolve_model_for_provider
+
+    provider, params = await _resolve_provider_and_params(provider_name)
     if not params:
         return False
-    provider = None
-    try:
-        from crabagent.core.provider_store import get_default_provider, get_provider, resolve_model_for_provider
-
-        provider = await (get_provider(provider_name) if provider_name else get_default_provider())
-    except Exception:
-        pass
-    if provider:
-        if getattr(provider, "provider_type", "") == "gemini-subscription":
-            logger.debug("merge_preference skipped: retired gemini-subscription provider")
-            return False
-        model = resolve_model_for_provider(provider, model)
-    extra = {} if getattr(provider, "provider_type", "") == "chatgpt" else {"max_tokens": 600}
+    if provider.provider_type == "gemini-subscription":
+        logger.debug("merge_preference skipped: retired gemini-subscription provider")
+        return False
+    model = resolve_model_for_provider(provider, model)
+    extra = {} if provider.provider_type == "chatgpt" else {"max_tokens": 600}
     try:
         response = await litellm.acompletion(
             model=model,

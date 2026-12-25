@@ -1,3 +1,4 @@
+import { workspacePanel } from "../lib/workspacePanel";
 import { useState, useEffect, useRef, useMemo } from "react";
 import {
   PanelRightClose,
@@ -8,7 +9,6 @@ import {
   Search,
   Folder,
   FileText,
-  ImageIcon,
   Copy,
   Check,
   FilePlus,
@@ -21,8 +21,9 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import i18n from "../i18n";
-import { FileEntry, FileContent } from "../api/files";
-import { getTree, readFile, searchFiles, isImageFile, getImageUrl } from "../api/files";
+import { FileEntry, FileContent, type MediaKind } from "../api/files";
+import { getTree, readFile, searchFiles, getMediaKind } from "../api/files";
+import { WorkspaceMediaModal } from "./rich-content/WorkspaceVideo";
 import FileTree from "./FileTree";
 import { isCacheEntry } from "./fileTreeHelper";
 import MoltTimeline from "./MoltTimeline";
@@ -30,7 +31,6 @@ import GitChanges, { useGitStatus } from "./GitChanges";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { readPreferences, writePreferences, uniqueEntries, gitMarks } from "./fileBrowserHelpers";
 import type { BrowserPreferences } from "./fileBrowserHelpers";
-import { Modal } from "./ui";
 import { cn } from "../lib/cn";
 
 interface Props {
@@ -63,6 +63,7 @@ function useIsDesktop(): boolean {
 function useFileTree(workspace?: string, enabled: boolean = true) {
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [mediaPreview, setMediaPreview] = useState<{ path: string; kind: MediaKind } | null>(null);
   const [fileContent, setFileContent] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -105,6 +106,7 @@ function useFileTree(workspace?: string, enabled: boolean = true) {
   useEffect(() => {
     setEntries([]);
     setSelectedPath(null);
+    setMediaPreview(null);
     setFileContent(null);
     setFileError(null);
   }, [workspace]);
@@ -114,17 +116,25 @@ function useFileTree(workspace?: string, enabled: boolean = true) {
   const clearSelected = () => {
     request.current++;
     setSelectedPath(null);
+    setMediaPreview(null);
     setFileContent(null);
     setFileError(null);
   };
+
+  const closeMediaPreview = () => setMediaPreview(null);
 
   const handleSelect = async (path: string) => {
     const id = ++request.current;
     setSelectedPath(path);
     setFileContent(null);
     setFileError(null);
-    // 图片走 /files/image 预览，不需要读文本内容；否则二进制文件 read 必然 400
-    if (isImageFile(path)) return;
+    // 图片、视频、音频与对话内一致，直接弹出媒体预览弹窗，不占底部预览区也不走文本 read
+    const mediaKind = getMediaKind(path);
+    if (mediaKind) {
+      setMediaPreview({ path, kind: mediaKind });
+      return;
+    }
+    setMediaPreview(null);
     try {
       const result: FileContent = await readFile(path, isAbsolute);
       if (id !== request.current) return;
@@ -146,6 +156,8 @@ function useFileTree(workspace?: string, enabled: boolean = true) {
   return {
     entries,
     selectedPath,
+    mediaPreview,
+    closeMediaPreview,
     fileContent,
     fileError,
     loading,
@@ -200,116 +212,62 @@ function FilePreview({
   selectedPath,
   fileContent,
   fileError,
-  absolute,
   onRetry,
 }: {
   selectedPath: string | null;
   fileContent: string | null;
   fileError: string | null;
-  absolute: boolean;
   onRetry: () => void;
 }) {
   const { t } = useTranslation();
-  const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [imageError, setImageError] = useState(false);
-  const [imageVersion, setImageVersion] = useState(0);
-  useEffect(() => {
-    setImageError(false);
-    setPreviewImage(null);
-  }, [selectedPath, absolute]);
   const copyContent = async () => {
     if (fileContent === null) return;
     await navigator.clipboard.writeText(fileContent);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   };
-  if (!selectedPath) return null;
+  if (!selectedPath || getMediaKind(selectedPath)) return null;
 
   return (
-    <>
-      <div className="border-t border-[var(--border)] flex flex-col" style={{ maxHeight: "30%" }}>
-        <div className="flex items-center gap-1 border-b border-[var(--border)] p-2 text-xs font-medium text-[var(--accent)]">
-          <span className="min-w-0 flex-1 truncate">{selectedPath}</span>
-          {fileContent !== null && (
-            <button
-              type="button"
-              onClick={copyContent}
-              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]"
-              title={i18n.language.startsWith("zh") ? "复制全部内容" : "Copy all"}
-            >
-              {copied ? <Check size={13} className="text-[var(--success)]" /> : <Copy size={13} />}
-              {copied
-                ? i18n.language.startsWith("zh")
-                  ? "已复制"
-                  : "Copied"
-                : i18n.language.startsWith("zh")
-                  ? "复制全部"
-                  : "Copy all"}
-            </button>
-          )}
-        </div>
-        <div className="overflow-y-auto p-2 flex-1">
-          {fileError ? (
-            <div className="text-xs text-[var(--danger)]">
-              {fileError}{" "}
-              <button className="underline" onClick={onRetry}>
-                {i18n.language.startsWith("zh") ? "重试" : "Retry"}
-              </button>
-            </div>
-          ) : isImageFile(selectedPath) && imageError ? (
-            <div className="text-xs text-[var(--danger)]">
-              {t("fileBrowser.readFailed")}{" "}
-              <button
-                className="underline"
-                onClick={() => {
-                  setImageError(false);
-                  setImageVersion((v) => v + 1);
-                }}
-              >
-                {i18n.language.startsWith("zh") ? "重试" : "Retry"}
-              </button>
-            </div>
-          ) : isImageFile(selectedPath) ? (
-            <img
-              key={imageVersion}
-              onError={() => setImageError(true)}
-              src={`${getImageUrl(selectedPath, absolute)}&previewRetry=${imageVersion}`}
-              alt={selectedPath}
-              className="max-w-full max-h-[200px] object-contain rounded-lg mx-auto cursor-zoom-in"
-              onClick={() => setPreviewImage(getImageUrl(selectedPath, absolute))}
-            />
-          ) : fileContent !== null ? (
-            <pre className="text-xs leading-relaxed whitespace-pre-wrap text-[var(--text-primary)] font-mono">
-              {fileContent}
-            </pre>
-          ) : (
-            <div className="text-xs text-[var(--text-secondary)]">{t("common.loading")}</div>
-          )}
-        </div>
+    <div className="border-t border-[var(--border)] flex flex-col" style={{ maxHeight: "30%" }}>
+      <div className="flex items-center gap-1 border-b border-[var(--border)] p-2 text-xs font-medium text-[var(--accent)]">
+        <span className="min-w-0 flex-1 truncate">{selectedPath}</span>
+        {fileContent !== null && (
+          <button
+            type="button"
+            onClick={copyContent}
+            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]"
+            title={i18n.language.startsWith("zh") ? "复制全部内容" : "Copy all"}
+          >
+            {copied ? <Check size={13} className="text-[var(--success)]" /> : <Copy size={13} />}
+            {copied
+              ? i18n.language.startsWith("zh")
+                ? "已复制"
+                : "Copied"
+              : i18n.language.startsWith("zh")
+                ? "复制全部"
+                : "Copy all"}
+          </button>
+        )}
       </div>
-      <Modal
-        open={!!previewImage}
-        onOpenChange={(o) => !o && setPreviewImage(null)}
-        size="full"
-        hideClose
-        title={null}
-      >
-        <div
-          className="flex items-center justify-center -mx-5 -my-4 cursor-zoom-out"
-          onClick={() => setPreviewImage(null)}
-          style={{ minHeight: "70vh" }}
-        >
-          {previewImage && (
-            <img
-              src={previewImage}
-              alt="Preview"
-              className="max-w-full max-h-[80vh] object-contain rounded-lg"
-            />
-          )}
-        </div>
-      </Modal>
-    </>
+      <div className="overflow-y-auto p-2 flex-1">
+        {fileError ? (
+          <div className="text-xs text-[var(--danger)]">
+            {fileError}{" "}
+            <button className="underline" onClick={onRetry}>
+              {i18n.language.startsWith("zh") ? "重试" : "Retry"}
+            </button>
+          </div>
+        ) : fileContent !== null ? (
+          <pre className="text-xs leading-relaxed whitespace-pre-wrap text-[var(--text-primary)] font-mono">
+            {fileContent}
+          </pre>
+        ) : (
+          <div className="text-xs text-[var(--text-secondary)]">{t("common.loading")}</div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -329,42 +287,6 @@ function SearchResults({
   selectedPath: string | null;
   onOpenDoc?: (path: string, name: string) => void;
 }) {
-  const WORKSPACE_EXTS = new Set([
-    ".xlsx",
-    ".docx",
-    ".pptx",
-    ".html",
-    ".md",
-    ".py",
-    ".ts",
-    ".tsx",
-    ".js",
-    ".jsx",
-    ".json",
-    ".go",
-    ".rs",
-    ".java",
-    ".c",
-    ".cpp",
-    ".h",
-    ".css",
-    ".scss",
-    ".vue",
-    ".svelte",
-    ".sh",
-    ".bash",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".sql",
-    ".txt",
-    ".xml",
-  ]);
-  const isWorkspaceFile = (name: string) => {
-    const ext = name.split(".").pop()?.toLowerCase();
-    return ext ? WORKSPACE_EXTS.has("." + ext) : false;
-  };
-
   if (busy) {
     return (
       <div className="text-xs p-3 text-[var(--text-secondary)] flex items-center gap-1.5">
@@ -405,10 +327,8 @@ function SearchResults({
             <span className="shrink-0 ml-1">
               {isDir ? (
                 <Folder size={13} className="text-[var(--warning)]" />
-              ) : isImageFile(entry.name) ? (
-                <ImageIcon size={13} className="text-[var(--accent)]" />
               ) : (
-                <FileText size={13} className="text-[var(--text-tertiary)]" />
+                <FileTypeIcon name={entry.name} />
               )}
             </span>
             <span className="flex-1 truncate">
@@ -417,7 +337,7 @@ function SearchResults({
                 {entry.path.includes("/") ? entry.path.substring(0, entry.path.lastIndexOf("/")) : ""}
               </span>
             </span>
-            {!isDir && onOpenDoc && isWorkspaceFile(entry.name) && (
+            {!isDir && onOpenDoc && workspacePanel(entry.name) && (
               <button
                 onClick={(e) => {
                   e.stopPropagation();
@@ -692,9 +612,19 @@ function WorkspaceBrowser({
 
   if (collapsed) return null;
 
+  const mediaModal = tree.mediaPreview && (
+    <WorkspaceMediaModal
+      path={tree.mediaPreview.path}
+      kind={tree.mediaPreview.kind}
+      absolute={tree.absolute}
+      onClose={tree.closeMediaPreview}
+    />
+  );
+
   if (isDesktop) {
     return (
       /* Desktop: inline sidebar */
+      <>
       <div className="hidden md:flex flex-col border-l border-[var(--border)] bg-[var(--bg-secondary)] w-80 shrink-0 overflow-y-auto">
         {/* Header */}
         <div className="p-2 flex items-center justify-between border-b border-[var(--border)]">
@@ -789,7 +719,6 @@ function WorkspaceBrowser({
           selectedPath={tree.selectedPath}
           fileContent={tree.fileContent}
           fileError={tree.fileError}
-          absolute={tree.absolute}
           onRetry={() => tree.selectedPath && tree.handleSelect(tree.selectedPath)}
         />
 
@@ -801,6 +730,8 @@ function WorkspaceBrowser({
         {/* Molts */}
         <ErrorBoundary>{sessionId && <MoltTimeline sessionId={sessionId} collapsible />}</ErrorBoundary>
       </div>
+      {mediaModal}
+      </>
     );
   }
 
@@ -897,7 +828,6 @@ function WorkspaceBrowser({
             selectedPath={tree.selectedPath}
             fileContent={tree.fileContent}
             fileError={tree.fileError}
-            absolute={tree.absolute}
             onRetry={() => tree.selectedPath && tree.handleSelect(tree.selectedPath)}
           />
           <ErrorBoundary>
@@ -906,6 +836,7 @@ function WorkspaceBrowser({
           <ErrorBoundary>{sessionId && <MoltTimeline sessionId={sessionId} />}</ErrorBoundary>
         </div>
       </div>
+      {mediaModal}
     </div>
   );
 }

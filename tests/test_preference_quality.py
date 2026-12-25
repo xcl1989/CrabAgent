@@ -84,7 +84,7 @@ async def test_conflict_does_not_overwrite(sessions, monkeypatch, old, new, bad,
     monkeypatch.setattr(database, "async_session_factory", sessions)
     monkeypatch.setattr(database, "agent_memory_ensure_embedding", AsyncMock())
     monkeypatch.setattr(provider_store, "get_default_provider", AsyncMock(return_value=None))
-    monkeypatch.setattr(reflect, "_resolve_llm_params", AsyncMock(return_value={"api_key": "stub"}))
+    monkeypatch.setattr(reflect, "_resolve_provider_and_params", AsyncMock(return_value=(SimpleNamespace(provider_type="openai"), {"api_key": "stub"})))
     reply = json.dumps(dict(merge=True, content=bad))
     response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
     monkeypatch.setattr(memory_merge.litellm, "acompletion", AsyncMock(return_value=response))
