@@ -76,3 +76,33 @@ async def test_turn_workload_and_incremental_refresh(sessions):
         assert (rows[-2]["iterations"], rows[-2]["elapsed"]) == (4, 23.5)
         assert rows[-1]["reply_chars"] == 2 and rows[-1]["tool_calls"] == 0
         assert await question_outline(**args, since=4) == rows[-2:]
+
+
+async def test_visual_replies_belong_to_original_turn(sessions):
+    marker = "Visual output returned by tool `image_edit`. Inspect it directly."
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 6000}}
+    async with sessions() as db:
+        for seq, role, text in [
+            (5, "user", "draw"),
+            (6, "assistant", "before"),
+            (7, "tool", "ok"),
+            (8, "screenshot", "image.png"),
+            (9, "user", json.dumps([{"type": "text", "visual_call_id": "call_1", "text": marker}, image, image])),
+            (10, "assistant", "after"),
+            (11, "tool", "ok"),
+            (12, "user", json.dumps([{"type": "text", "text": marker}, image])),
+            (13, "stats", json.dumps({"tool_count": 2, "elapsed_seconds": 98.1, "iterations": 3})),
+            (14, "user", json.dumps([image])),
+            (15, "assistant", "next"),
+            (16, "user", json.dumps([{"type": "text", "text": marker}])),
+        ]:
+            db.add(Message(conversation_id=1, sequence=seq, role=role, content=text))
+        await db.commit()
+        args = dict(db=db, session_id="s", user=SimpleNamespace(id=7))
+        turns = await question_outline(**args, since=5)
+        assert [t["preview"] for t in turns] == ["draw", "", marker]
+        assert [t["visual_outputs"] for t in turns] == [2, 0, 0]
+        assert turns[0]["reply_chars"] == len("beforeafter")
+        assert (turns[0]["tool_calls"], turns[0]["iterations"], turns[0]["elapsed"]) == (2, 3, 98.1)
+        assert turns[1]["reply_chars"] == 4
+        assert (await question_outline(**args))[-3:] == turns

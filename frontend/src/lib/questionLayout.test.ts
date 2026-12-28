@@ -15,3 +15,10 @@ it("weights only the following span and locates variable-height nodes", () => {
   });
   expect(turnGap(base, true)).toBe(36);
 });
+
+it("assigns visual output to its originating span without adding a node", () => {
+  const plain = { ...base, tool_calls: 1 };
+  const { centers } = questionLayout([{ ...plain, visual_outputs: 1 }, base], false);
+  expect(centers).toHaveLength(2);
+  expect(centers[1] - centers[0]).toBeGreaterThan(turnGap(plain));
+});

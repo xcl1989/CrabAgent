@@ -449,6 +449,7 @@
     "noTask": "任务进行中"
   },
   "questionRail": {
+    "visual": "{{n}} 组图片回复",
     "calls": "{{n}} 次工具调用",
     "title": "问题时间轴",
     "first": "回到开头",

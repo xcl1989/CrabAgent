@@ -252,7 +252,7 @@ function TimelineView(props: Props) {
   // Grow only the final stem during live output. Never move earlier nodes.
   let liveGap = 0;
   if (props.sending && !archive && lastQuestion === `db-${points[points.length - 1]?.id}`) {
-    const live = { reply_chars: 0, tool_calls: 0, result_chars: 0, iterations: 0 };
+    const live = { visual_outputs: 0, reply_chars: 0, tool_calls: 0, result_chars: 0, iterations: 0 };
     for (let i = messages.length - 1; i >= 0 && messages[i].role !== "user"; i--) {
       const m = messages[i];
       if (m.role === "assistant") {
@@ -260,6 +260,7 @@ function TimelineView(props: Props) {
         live.iterations++;
       }
       if (m.role === "tool_call") live.tool_calls++;
+      if (m.role === "tool_result" && m.toolVisual) live.visual_outputs++;
       if (m.role === "tool_result" && !m.content.slice(0, 512).includes("data:image/"))
         live.result_chars += Math.min(4000, m.content.length);
     }
@@ -486,6 +487,7 @@ const Rail = memo(function Rail({
               {(selected.tool_calls !== undefined || selected.elapsed !== undefined) && (
                 <small>
                   {t("questionRail.calls", { n: selected.tool_calls ?? 0 })}
+                  {!!selected.visual_outputs && ` · ${t("questionRail.visual", { n: selected.visual_outputs })}`}
                   {selected.elapsed !== undefined ? ` · ${selected.elapsed}s` : ""}
                 </small>
               )}

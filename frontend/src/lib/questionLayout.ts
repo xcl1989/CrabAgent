@@ -4,8 +4,10 @@ import type { QuestionPoint } from "../api/sessions";
 export function turnGap(p: Partial<QuestionPoint>, compact = false) {
   const scale = (n: number, unit: number, max: number) =>
     Math.min(1, Math.log1p(n / unit) / Math.log1p(max / unit));
+  // Count each visual result once, independently of image size and encoding.
+  const replyUnits = (p.reply_chars ?? 0) + 300 * (p.visual_outputs ?? 0);
   const weight =
-    0.35 * scale(p.reply_chars ?? 0, 150, 6000) +
+    0.35 * scale(replyUnits, 150, 6000) +
     0.4 * scale(p.tool_calls ?? 0, 2, 40) +
     0.15 * scale(Math.max(0, (p.iterations ?? 0) - 1), 2, 20) +
     0.1 * scale(p.result_chars ?? 0, 1000, 40000);

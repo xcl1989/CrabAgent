@@ -449,6 +449,7 @@
     "noTask": "Working…"
   },
   "questionRail": {
+    "visual": "Visual replies: {{n}}",
     "calls": "Tool calls: {{n}}",
     "title": "Question timeline",
     "first": "First question",

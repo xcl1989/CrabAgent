@@ -45,21 +45,34 @@ async def list_messages(
 # Multimodal prompts start with a text block followed by potentially huge
 # data URLs. Decode only the first string from a bounded projection.
 _TEXT_BLOCK = re.compile(r'^\[\s*\{\s*"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*')
+_VISUAL_MARKER = re.compile(r"Visual output returned by tool `[^`\n]+`\. Inspect it directly\.")
 
 
 def _question_preview(prefix: str) -> str | None:
-    if match := _TEXT_BLOCK.match(prefix):
-        raw = prefix[match.end():]
+    """None means a visual reply envelope; an empty string is a genuine image prompt."""
+    if prefix.startswith("[{"):
         try:
-            prefix, _ = json.JSONDecoder().raw_decode(raw)
+            block, end = json.JSONDecoder().raw_decode(prefix, 1)
         except ValueError:
-            prefix = raw.lstrip('"')
-        if not isinstance(prefix, str):
-            return ""
-        if re.fullmatch(r"Visual output returned by tool `[^`\n]+`\. Inspect it directly\.", prefix):
-            return None
-    elif prefix.startswith('[{') and '"image_url"' in prefix:
-        return ""
+            # A long user caption may run past the projection limit.
+            match = _TEXT_BLOCK.match(prefix)
+            if match:
+                prefix = prefix[match.end():].lstrip('"')
+            elif '"image_url"' in prefix:
+                return ""
+        else:
+            if isinstance(block, dict) and block.get("type") == "text":
+                caption = block.get("text")
+                prefix_tail = prefix[end:]
+                prefix = caption if isinstance(caption, str) else ""
+                # Match the visual transport contract, not JSON key order.
+                # Older envelopes lack visual_call_id; both have an image block.
+                if _VISUAL_MARKER.fullmatch(prefix) and re.match(
+                    r'\s*,\s*\{\s*"type"\s*:\s*"image_url"', prefix_tail
+                ):
+                    return None
+            elif isinstance(block, dict) and block.get("type") == "image_url":
+                return ""
     text = " ".join(prefix.split())
     text = re.split(r"data:image/[^;]+;base64,", text, maxsplit=1, flags=re.I)[0]
     return text[:100] + ("…" if len(text) > 100 else "")
@@ -110,7 +123,12 @@ async def question_outline(
     for mid, seq, role, created, text, length in rows:
         if role == "user":
             preview = _question_preview(text or "")
-            if preview is not None:
+            if preview is None:
+                # Each envelope is one visual result, possibly containing multiple
+                # images. Its tool call is already counted by the tool/stats row.
+                if points:
+                    points[-1]["visual_outputs"] += 1
+            else:
                 points.append(
                     dict(
                         id=mid,
@@ -118,6 +136,7 @@ async def question_outline(
                         created_at=created,
                         preview=preview,
                         reply_chars=0,
+                        visual_outputs=0,
                         tool_calls=0,
                         result_chars=0,
                         iterations=0,

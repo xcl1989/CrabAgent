@@ -343,6 +343,7 @@ export function getMessagePage(sessionId: string, params: Record<string, string>
 
 export interface QuestionPoint {
   reply_chars?: number;
+  visual_outputs?: number;
   tool_calls?: number;
   result_chars?: number;
   iterations?: number;

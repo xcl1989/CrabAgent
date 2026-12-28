@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Conversation timeline
 - Added a branch-specific timeline in Chat and Work Mode with date groups, active-question highlighting, hover previews, first/latest shortcuts and a compact list on narrow screens. The rail uses more vertical space and smaller 6 px dots.
 - Reply length, tool calls, iterations and result volume determine spacing (16–56 px on desktop, at least 36 px on narrow screens). The last segment can grow during execution. Previews show tool counts and recorded duration when available.
-- Added `/api/sessions/{session_id}/outline` with incremental refresh, compressed history and filtering of tool-generated image messages. Virtualize timeline nodes and jump directly to a cursor page. Historical browsing is separate from live output, with bidirectional paging, lazy images and return to the prior position. Session and branch changes cancel stale requests.
+- Added `/api/sessions/{session_id}/outline` with incremental refresh, compressed history and attribution of tool-generated images to the originating reply rather than a new user turn. Virtualize timeline nodes and jump directly to a cursor page. Historical browsing is separate from live output, with bidirectional paging, lazy images and return to the prior position. Session and branch changes cancel stale requests.
 
 ### Usage analytics
 - Split Overview, session details and the yearly heatmap into separate views. Load details and the heatmap on demand. Added trend legends, peaks and exact-value tooltips, disambiguated same-name projects and improved narrow layouts. Search and sort persist across views.
