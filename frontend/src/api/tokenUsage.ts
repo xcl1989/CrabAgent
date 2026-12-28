@@ -115,10 +115,21 @@ export function getOverview(days = 30, workspace = "") {
   });
 }
 
-export function getSessionsUsage(limit = 20, offset = 0, days = 30, workspace = "") {
+export type SessionSort = "total" | "recent" | "cache" | "calls";
+
+export function getSessionsUsage(
+  limit = 20,
+  offset = 0,
+  days = 30,
+  workspace = "",
+  search = "",
+  sort: SessionSort = "total",
+) {
   return api.get<{ sessions: SessionUsage[]; total: number }>("/token-usage/sessions", {
     limit: String(limit),
     offset: String(offset),
+    search,
+    sort,
     days: String(days),
     ...(workspace ? { workspace } : {}),
   });
@@ -128,8 +139,10 @@ export function getWorkspacesUsage() {
   return api.get<WorkspaceUsage[]>("/token-usage/workspaces");
 }
 
-export function getSessionUsageDetail(sessionId: string) {
-  return api.get<SessionUsageDetail>(`/token-usage/sessions/${encodeURIComponent(sessionId)}`);
+export function getSessionUsageDetail(sessionId: string, days = 365) {
+  return api.get<SessionUsageDetail>(`/token-usage/sessions/${encodeURIComponent(sessionId)}`, {
+    days: String(days),
+  });
 }
 
 /** Lightweight session summary for the chat stats bar (zeroed when empty). */
@@ -153,7 +166,5 @@ export interface SessionUsageSummary {
 }
 
 export function getSessionUsageSummary(sessionId: string) {
-  return api.get<SessionUsageSummary>(
-    `/token-usage/session/${encodeURIComponent(sessionId)}/summary`,
-  );
+  return api.get<SessionUsageSummary>(`/token-usage/session/${encodeURIComponent(sessionId)}/summary`);
 }

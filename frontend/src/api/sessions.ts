@@ -340,3 +340,19 @@ export interface MessagePage {
 export function getMessagePage(sessionId: string, params: Record<string, string>, signal?: AbortSignal) {
   return api.get<MessagePage>(`/sessions/${encodeURIComponent(sessionId)}/message-page`, { limit: '100', ...params }, signal);
 }
+
+export interface QuestionPoint {
+  reply_chars?: number;
+  tool_calls?: number;
+  result_chars?: number;
+  iterations?: number;
+  elapsed?: number;
+  id: number;
+  sequence: number;
+  preview: string;
+  created_at: string | null;
+}
+
+export function getQuestionOutline(sessionId: string, branch: string, signal: AbortSignal, since?: number) {
+  return api.get<QuestionPoint[]>(`/sessions/${encodeURIComponent(sessionId)}/outline`, { branch, ...(since === undefined ? {} : {since:String(since)}) }, signal);
+}

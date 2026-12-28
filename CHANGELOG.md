@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.3] — Conversation timeline, usage analytics and local file links (2026-12-28)
+
+### Conversation timeline
+- Added a branch-specific timeline in Chat and Work Mode with date groups, active-question highlighting, hover previews, first/latest shortcuts and a compact list on narrow screens. The rail uses more vertical space and smaller 6 px dots.
+- Reply length, tool calls, iterations and result volume determine spacing (16–56 px on desktop, at least 36 px on narrow screens). The last segment can grow during execution. Previews show tool counts and recorded duration when available.
+- Added `/api/sessions/{session_id}/outline` with incremental refresh, compressed history and filtering of tool-generated image messages. Virtualize timeline nodes and jump directly to a cursor page. Historical browsing is separate from live output, with bidirectional paging, lazy images and return to the prior position. Session and branch changes cancel stale requests.
+
+### Usage analytics
+- Split Overview, session details and the yearly heatmap into separate views. Load details and the heatmap on demand. Added trend legends, peaks and exact-value tooltips, disambiguated same-name projects and improved narrow layouts. Search and sort persist across views.
+- Filter by project, period and session title or ID before pagination. Stable server-side sorting by tokens, recent activity, cache hit rate or call count now covers all matching sessions, not just loaded rows.
+- Aligned date filtering across totals, lists and expanded details. Desktop and narrow layouts show model totals and progressively reveal recent records with time, agent, model, input, output and cached tokens.
+
+### Workspace and maintenance
+- Resolve local `file:///` links and line/column fragments in Markdown before detecting videos. Invalid links and remote file URIs no longer produce clickable empty anchors.
+- Added regression tests for timeline indexing and positioning, usage filters, workspace links and media previews. Ignore local audio test outputs and refresh localized UI strings and bundled frontend assets.
+
 ## [0.22.2] — Audio generation, workspace previews and tool permissions (2026-12-25)
 
 ### Added

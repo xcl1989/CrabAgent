@@ -72,3 +72,7 @@ ios/scripts/.cache/
 # iOS docs stay local like docs/ (design notes are not shipped)
 ios/README.md
 scripts/probe_acp_*.py
+
+# Local audio generation test artifacts
+/sound-test-*/
+/sound-*.wav

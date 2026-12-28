@@ -59,3 +59,27 @@ it("routes documents, media and downloads without navigating away", () => {
     });
   } finally { act(() => root.unmount()); rootHost.remove(); download.mockRestore(); vi.unstubAllGlobals(); }
 });
+
+it("routes local file:/// links with line anchors to the workspace panel and never renders blank anchor tags", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const rootHost = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(rootHost);
+  const open = vi.fn();
+  try {
+    act(() => root.render(<OpenWorkspaceFileContext.Provider value={open}>
+      <RichMarkdown workspace="/Users/me/repo">
+        {"[files.ts](file:///Users/me/repo/frontend/src/api/files.ts#L48-L77) [demo.mp4](file:///Users/me/repo/demo.mp4) [remote-file](file://evil.example/share/a.ts) [unsafe](javascript:alert(1))"}
+      </RichMarkdown>
+    </OpenWorkspaceFileContext.Provider>));
+    expect(rootHost.querySelectorAll("a")).toHaveLength(0);
+    const buttons = rootHost.querySelectorAll("button");
+    expect(buttons).toHaveLength(2);
+    act(() => buttons[0].click());
+    expect(open).toHaveBeenCalledWith("/Users/me/repo/frontend/src/api/files.ts", "files.ts");
+    act(() => buttons[1].click());
+    const video = document.querySelector("video")!;
+    expect(video).not.toBeNull();
+    expect(new URL(video.src).searchParams.get("path")).toBe("/Users/me/repo/demo.mp4");
+    act(() => document.querySelector<HTMLButtonElement>("[role=dialog] button")!.click());
+  } finally { act(() => root.unmount()); rootHost.remove(); vi.unstubAllGlobals(); }
+});

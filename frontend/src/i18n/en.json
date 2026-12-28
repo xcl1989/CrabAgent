@@ -86,7 +86,7 @@
     "passwordPlaceholder": "At least 6 characters",
     "createAccount": "Create Account",
     "defaultHint": "Default: admin / xcl1989",
-    "version": "v0.22.2 · Local-first AI agent platform"
+    "version": "v0.22.3 · Local-first AI agent platform"
   },
   "chat": {
     "attachFile": "Attach file",
@@ -447,6 +447,18 @@
     "viewFull": "View full process",
     "steps": "steps",
     "noTask": "Working…"
+  },
+  "questionRail": {
+    "calls": "Tool calls: {{n}}",
+    "title": "Question timeline",
+    "first": "First question",
+    "latest": "Latest messages",
+    "back": "Return to position",
+    "more": "Load later messages",
+    "retry": "Could not jump. Retry",
+    "today": "Today",
+    "image": "Image message",
+    "close": "Close timeline"
   },
   "chatPanel": {
     "mediaPreview": "Media preview · Press Esc to close",
@@ -886,11 +898,20 @@
     "passwordMismatchError": "Passwords do not match"
   },
   "usage": {
+    "loadError": "Load failed",
+    "moreRecords": "Show more records",
     "summaryNav": "Overview",
     "distributionNav": "Breakdown",
     "lessRanks": "Show less",
     "allRanks": "Show all ({{count}})",
-    "matches": "Loaded {{loaded}} of {{total}} sessions · {{matches}} matches",
+    "matches": "Showing {{loaded}} of {{total}} sessions",
+    "yearNav": "Year",
+    "viewSessions": "View sessions",
+    "callCount": "Calls",
+    "peak": "Peak usage",
+    "history": "Call history",
+    "sessionHint": "Expand to see models and calls",
+    "flow": "In {{input}} · Out {{output}}",
     "sessionSort": "Session order",
     "detailError": "Could not load details. Retry",
     "heatmapTitle": "Yearly Usage Heatmap",
@@ -938,7 +959,6 @@
     "trendTotal": "Total",
     "trendFlow": "Input/output",
     "trendCache": "Cache",
-    "sessionHint": "Expand for session summary",
     "searchSessions": "Search session name or ID",
     "sortUsage": "Sort by usage",
     "sortRecent": "Sort by recent",

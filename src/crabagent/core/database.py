@@ -3108,26 +3108,25 @@ async def _resolve_session_ids_by_workspace(user_id: int, workspace: str) -> set
         return {r[0] for r in result.fetchall()}
 
 
+def _usage_window(days: int):
+    if days >= 365:  # API sentinel for all history
+        return []
+    now = datetime.datetime.now()
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0) if days <= 1 else now - datetime.timedelta(days=days)
+    return [TokenUsage.created_at >= start]
+
+
 async def token_usage_overview(user_id: int, days: int = 30, workspace: str = "") -> dict:
     """Aggregate overview: totals, by_agent, by_model, trend (daily or hourly)."""
     from sqlalchemy import func, select
 
     hourly = days <= 1  # hourly buckets for "today"
-    if days <= 1:
-        # "Today" means from midnight, not 24h ago
-        cutoff_dt = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    elif days < 365:
-        cutoff_ts = _time.time() - days * 86400
-        cutoff_dt = datetime.datetime.fromtimestamp(cutoff_ts)
-    else:
-        cutoff_dt = datetime.datetime.min
-
     # Resolve workspace → session_ids filter
     ws_session_ids = await _resolve_session_ids_by_workspace(user_id, workspace)
 
     async with async_session_factory() as db:
         # Build base conditions
-        conds = [TokenUsage.user_id == user_id, *_cutoff_filter(cutoff_dt)]
+        conds = [TokenUsage.user_id == user_id, *_usage_window(days)]
         if ws_session_ids is not None:
             if not ws_session_ids:
                 # No sessions match this workspace → empty result
@@ -3304,15 +3303,14 @@ def _empty_overview() -> dict:
     }
 
 
-def _cutoff_filter(cutoff_dt):
-    """Return filter conditions for created_at >= cutoff."""
-    if cutoff_dt == datetime.datetime.min:
-        return []
-    return [TokenUsage.created_at >= cutoff_dt]
-
-
 async def token_usage_sessions(
-    user_id: int, limit: int = 20, offset: int = 0, days: int = 30, workspace: str = ""
+    user_id: int,
+    limit: int = 20,
+    offset: int = 0,
+    days: int = 30,
+    workspace: str = "",
+    search: str = "",
+    sort: str = "total",
 ) -> tuple[list[dict], int]:
     """Per-session aggregated token usage."""
     from sqlalchemy import func, select
@@ -3320,19 +3318,30 @@ async def token_usage_sessions(
     ws_session_ids = await _resolve_session_ids_by_workspace(user_id, workspace)
 
     async with async_session_factory() as db:
-        if days <= 1:
-            cutoff_dt = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-        elif days < 365:
-            cutoff_dt = datetime.datetime.fromtimestamp(_time.time() - days * 86400)
-        else:
-            cutoff_dt = datetime.datetime.min
-        conds = [TokenUsage.user_id == user_id, *_cutoff_filter(cutoff_dt)]
+        conds = [TokenUsage.user_id == user_id, *_usage_window(days)]
         if ws_session_ids is not None:
             if not ws_session_ids:
                 return [], 0
             conds.append(TokenUsage.session_id.in_(ws_session_ids))
 
-        # Get aggregated stats per session
+        if query := search.strip():
+            matching_titles = select(Conversation.session_id).where(
+                Conversation.user_id == user_id, Conversation.title.icontains(query, autoescape=True)
+            )
+            conds.append(
+                TokenUsage.session_id.icontains(query, autoescape=True) | TokenUsage.session_id.in_(matching_titles)
+            )
+
+        # Apply ranking before pagination, with a deterministic tie-breaker.
+        total = func.sum(TokenUsage.total_tokens)
+        ranking = {
+            "recent": func.max(TokenUsage.created_at),
+            "calls": func.sum(func.coalesce(TokenUsage.call_count, 1)),
+            "cache": func.coalesce(
+                func.sum(TokenUsage.cached_tokens) / func.nullif(func.sum(TokenUsage.prompt_tokens), 0), 0
+            ),
+        }.get(sort, total)
+
         result = await db.execute(
             select(
                 TokenUsage.session_id,
@@ -3348,7 +3357,7 @@ async def token_usage_sessions(
             )
             .where(*conds)
             .group_by(TokenUsage.session_id)
-            .order_by(func.sum(TokenUsage.total_tokens).desc())
+            .order_by(ranking.desc(), TokenUsage.session_id)
             .offset(offset)
             .limit(limit)
         )
@@ -3359,7 +3368,9 @@ async def token_usage_sessions(
         titles: dict[str, str] = {}
         if session_ids:
             conv_result = await db.execute(
-                select(Conversation.session_id, Conversation.title).where(Conversation.session_id.in_(session_ids))
+                select(Conversation.session_id, Conversation.title).where(
+                    Conversation.session_id.in_(session_ids), Conversation.user_id == user_id
+                )
             )
             for cid, title in conv_result.fetchall():
                 titles[cid] = title or ""
@@ -3408,14 +3419,14 @@ async def token_usage_workspaces(user_id: int) -> list[dict]:
         return [{"workspace": r[0], "total_tokens": r[1] or 0, "calls": r[2] or 0} for r in result.fetchall()]
 
 
-async def token_usage_session_detail(user_id: int, session_id: str) -> dict | None:
+async def token_usage_session_detail(user_id: int, session_id: str, days: int = 365) -> dict | None:
     """Detailed token usage for a single session."""
     from sqlalchemy import select
 
     async with async_session_factory() as db:
         result = await db.execute(
             select(TokenUsage)
-            .where(TokenUsage.user_id == user_id, TokenUsage.session_id == session_id)
+            .where(TokenUsage.user_id == user_id, TokenUsage.session_id == session_id, *_usage_window(days))
             .order_by(TokenUsage.id.asc())
         )
         rows = result.scalars().all()

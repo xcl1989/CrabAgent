@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, tuple_
+from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crabagent.core.agent.session_memory import SessionMemory
@@ -38,6 +40,106 @@ async def list_messages(
     # Filter out internal messages from frontend display
     msgs = [m for m in msgs if m.role not in ("agent_switch", "experience")]
     return await _display_messages(db, user, conv, branch_id, msgs)
+
+
+# Multimodal prompts start with a text block followed by potentially huge
+# data URLs. Decode only the first string from a bounded projection.
+_TEXT_BLOCK = re.compile(r'^\[\s*\{\s*"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*')
+
+
+def _question_preview(prefix: str) -> str | None:
+    if match := _TEXT_BLOCK.match(prefix):
+        raw = prefix[match.end():]
+        try:
+            prefix, _ = json.JSONDecoder().raw_decode(raw)
+        except ValueError:
+            prefix = raw.lstrip('"')
+        if not isinstance(prefix, str):
+            return ""
+        if re.fullmatch(r"Visual output returned by tool `[^`\n]+`\. Inspect it directly\.", prefix):
+            return None
+    elif prefix.startswith('[{') and '"image_url"' in prefix:
+        return ""
+    text = " ".join(prefix.split())
+    text = re.split(r"data:image/[^;]+;base64,", text, maxsplit=1, flags=re.I)[0]
+    return text[:100] + ("…" if len(text) > 100 else "")
+
+
+@router.get("/sessions/{session_id}/outline")
+async def question_outline(
+    session_id: str,
+    since: int | None = None,
+    branch: str | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Only navigation metadata, including questions in compressed history."""
+    conv = await get_owned_conversation(db, session_id, user)
+    branch_id = branch or conv.active_branch or "main"
+    # Bound every projection: no full replies, tool payloads or inline image
+    # data cross the database boundary. Stats can end with a large file diff.
+    prefix = func.substr(Message.content, 1, 512)
+    size = case(
+        (Message.role == "assistant", func.length(func.substr(Message.content, 1, 6000))),
+        (
+            Message.role == "tool",
+            case(
+                (prefix.like("[{%"), 0),
+                (prefix.ilike("%data:image/%"), 0),
+                else_=func.length(func.substr(Message.content, 1, 4000)),
+            ),
+        ),
+        else_=0,
+    )
+    stmt = select(
+        Message.id,
+        Message.sequence,
+        Message.role,
+        Message.created_at,
+        case((Message.role.in_(("user", "stats")), prefix), else_=None),
+        size,
+    ).where(
+        Message.conversation_id == conv.id,
+        Message.branch_id == branch_id,
+        Message.role.in_(("user", "assistant", "tool", "stats")),
+    )
+    if since is not None:
+        stmt = stmt.where(Message.sequence >= since)
+    rows = await db.execute(stmt.order_by(Message.sequence, Message.id))
+    points = []
+    for mid, seq, role, created, text, length in rows:
+        if role == "user":
+            preview = _question_preview(text or "")
+            if preview is not None:
+                points.append(
+                    dict(
+                        id=mid,
+                        sequence=seq,
+                        created_at=created,
+                        preview=preview,
+                        reply_chars=0,
+                        tool_calls=0,
+                        result_chars=0,
+                        iterations=0,
+                    )
+                )
+        elif points:
+            turn = points[-1]
+            if role == "assistant":
+                turn["reply_chars"] += length or 0
+                turn["iterations"] += 1
+            elif role == "tool":
+                turn["tool_calls"] += 1
+                turn["result_chars"] += length or 0
+            elif role == "stats" and text:
+                # Read numeric fields even when the trailing molt_changes was truncated.
+                values = dict(re.findall(r'"(iterations|tool_count|elapsed_seconds)"\s*:\s*(\d+(?:\.\d+)?)', text))
+                for field, key in (("iterations", "iterations"), ("tool_count", "tool_calls")):
+                    if field in values and values[field].isdigit() and len(values[field]) < 10:
+                        turn[key] = max(turn[key], int(values[field]))
+                if "elapsed_seconds" in values and len(values["elapsed_seconds"]) < 24:
+                    turn["elapsed"] = round(float(values["elapsed_seconds"]), 1)
+    return points
 
 
 def _page_query(conversation_id: int, branch: str, cursor: tuple[int, int] | None, forward: bool, limit: int):

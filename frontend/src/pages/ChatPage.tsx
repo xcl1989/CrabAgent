@@ -38,7 +38,7 @@ import {
   listAgentProfiles,
 } from "../api/agents";
 import SessionList from "../components/SessionList";
-import ChatPanel from "../components/ChatPanel";
+import ConversationTimeline from "../components/ConversationTimeline";
 import { ChatComposerBar } from "../components/ChatComposerBar";
 import { WorkspaceCanvasHeader } from "../components/WorkspaceCanvasHeader";
 import McpStatusBar from "../components/McpStatusBar";
@@ -1625,7 +1625,7 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
                     </div>
                   )}
                   {goal && <GoalCard goal={goal} busy={goalSaving || sending} onPause={() => setGoalStatus("paused")} onResume={() => setGoalStatus("active")} onEdit={() => setGoalComposerOpen(true)} onHistory={() => setGoalTimelineOpen(true)} />}
-                  <ChatPanel
+                  <ConversationTimeline branch={activeBranch}
                     sessionId={activeSession.session_id}
                     workspace={activeSession.workspace || workspace || undefined}
                     onVisibleImage={requestMessageImages}
@@ -1953,7 +1953,7 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
             )}
 
             {goal && <GoalCard goal={goal} busy={goalSaving || sending} onPause={() => setGoalStatus("paused")} onResume={() => setGoalStatus("active")} onEdit={() => setGoalComposerOpen(true)} onHistory={() => setGoalTimelineOpen(true)} />}
-            <ChatPanel
+            <ConversationTimeline branch={activeBranch}
               sessionId={activeSession.session_id}
               workspace={activeSession.workspace || workspace || undefined}
               onVisibleImage={requestMessageImages}

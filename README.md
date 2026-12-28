@@ -52,6 +52,14 @@ playwright install chromium
 
 The Web server listens on `0.0.0.0:5210` by default and may be reachable from other devices. Review authentication, network access, and firewall settings before remote use.
 
+### Conversation navigation, usage analytics and local file links (0.22.3)
+
+- **Revisit a question.** In Chat or Work Mode, hover over a dot on the right to preview a question and click to jump. On narrow screens, tap the timeline icon. The gap below a dot estimates relative output and tool activity, not time or cost. Browse in either direction, then return to your previous position or the latest messages.
+- **Investigate token usage.** Check peaks and rankings in Overview, then search by title or ID in session details. Search and sorting cover all sessions in the selected project and period. Expand a session for model totals and call history. The yearly heatmap has its own view.
+- **Open local files.** Chat routes supported `file:///` links to the workspace. Line fragments such as `#L48-L77` are stripped when resolving a path; they do not move the editor cursor.
+
+Upgrade the frontend and backend together and restart the service. Keep your existing database. Rebuild or reinstall packaged desktop apps.
+
 ### Audio and tool permissions (0.22.2)
 
 - **Narration and subtitles:** Ask “Use Edge TTS with en-US-JennyNeural at −10% speed and include subtitles.” `narration_generate` sends up to 20,000 characters of plain text to Microsoft's online speech service and returns an MP3, an SRT file and duration. Voice, rate, volume and pitch are adjustable. No Edge browser is required. Only submit text you can share with Microsoft.

@@ -30,10 +30,11 @@ it.each([true, false])("opens workspace videos only on click, streaming=%s", str
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
-it("handles encoded filenames but excludes external URLs and traversal", () => {
+it("handles encoded filenames and local file URIs but excludes external URLs and traversal", () => {
   expect(workspaceVideoPath("./demo%201.MP4", "/work/")).toBe("/work/demo 1.MP4");
   expect(workspaceVideoPath("/home/a.mov", "/work")).toBe("/home/a.mov");
-  for (const path of ["//host/a.mp4", "https://host/a.mp4", "../a.mp4", "%2e%2e/a.mp4", "file:///a.mp4", "/api/a.mp4", "a.pdf"]) {
+  expect(workspaceVideoPath("file:///home/a.mp4", "/work")).toBe("/home/a.mp4");
+  for (const path of ["//host/a.mp4", "https://host/a.mp4", "../a.mp4", "%2e%2e/a.mp4", "file://host/a.mp4", "file:///../a.mp4", "/api/a.mp4", "a.pdf"]) {
     expect(workspaceVideoPath(path)).toBeNull();
   }
 });

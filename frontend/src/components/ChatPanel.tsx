@@ -87,6 +87,11 @@ interface ChatMessage {
 }
 
 interface Props {
+  historyView?: boolean;
+  initialTop?: number;
+  branch?: string;
+  onReachEnd?: () => void;
+  endControl?: React.ReactNode;
   sessionId?: string | null;
   workspace?: string;
   onVisibleImage?: (id: number, sessionId: string) => void;
@@ -177,6 +182,7 @@ function ModelWait({ streamingText }: { streamingText?: string }) {
 const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
   (
     {
+      historyView, initialTop, branch, onReachEnd, endControl,
       sessionId,
       workspace,
       onVisibleImage,
@@ -224,7 +230,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     const scrollRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
     const bottomRef = useRef<HTMLDivElement>(null);
-    const isPinnedRef = useRef(true);
+    const isPinnedRef = useRef(!historyView);
     const programmaticScrollRef = useRef(false);
     const scrollGuardTimerRef = useRef<number | null>(null);
     const scrollEndCleanupRef = useRef<(() => void) | null>(null);
@@ -334,6 +340,10 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       if (curTop < prevTop && curTop < 240) fetchOlder();
       const dist = getDistanceFromBottom();
 
+      if (historyView) {
+        if (curTop > prevTop && dist < 180) onReachEnd?.();
+        return;
+      }
       if (programmaticScrollRef.current) {
         // User manually dragged/paged upward away from bottom mid-scroll
         if (curTop < prevTop - 2 && dist > BOTTOM_THRESHOLD) {
@@ -365,7 +375,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       isPinnedRef.current = pinned;
       setShowJumpBtn(!pinned);
       if (pinned) setNewMsgHint(0);
-    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, fetchOlder, cancelWheelAssist]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, fetchOlder, cancelWheelAssist, historyView, onReachEnd]);
 
     const assistDownWheel = useCallback((el: HTMLElement, pixels: number) => {
       const top = el.scrollTop;
@@ -398,6 +408,10 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       if (isHandledByInnerScroller(e.target, el, e.deltaY)) return;
 
+      if (historyView) {
+        if (el.scrollTop <= 0 && e.deltaY < -WHEEL_UNPIN_MIN_DELTA) fetchOlder();
+        return;
+      }
       if (e.deltaY < -WHEEL_UNPIN_MIN_DELTA) {
         if (el.scrollTop > 0) {
           clearProgrammaticScrollGuard(true);
@@ -416,7 +430,7 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
           setNewMsgHint(0);
         }
       }
-    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, assistDownWheel, cancelWheelAssist]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, assistDownWheel, cancelWheelAssist, historyView, fetchOlder]);
 
     /** Touch handlers: detect swipe direction by tracking Y delta.
      *  NOTE: Do not check programmaticScrollRef — touch is a user intent gesture. */
@@ -429,6 +443,13 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       if (!el) return;
       const currentY = e.touches[0]?.clientY ?? 0;
       const delta = currentY - touchStartYRef.current;
+      if (historyView) {
+        if (delta > 12 && el.scrollTop <= 0 && !isHandledByInnerScroller(e.target, el, -delta)) {
+          touchStartYRef.current = currentY;
+          fetchOlder();
+        }
+        return;
+      }
       // Finger moving down (positive delta) = content scrolling up (wheel deltaY < 0)
       if (delta > 5) {
         touchStartYRef.current = currentY;
@@ -448,13 +469,14 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
           setNewMsgHint(0);
         }
       }
-    }, [getDistanceFromBottom, clearProgrammaticScrollGuard]);
+    }, [getDistanceFromBottom, clearProgrammaticScrollGuard, historyView, fetchOlder]);
 
     // Persist across switches and remounts. Wait for history before restoring.
-    const positionKey = sessionId ? JSON.stringify([workspace ?? "", sessionId]) : null;
+    const positionKey = sessionId ? JSON.stringify([workspace ?? "", sessionId, branch]) : null;
     const pendingRestoreRef = useRef<{ top: number; pinned: boolean } | null>(null);
     useLayoutEffect(() => {
-      pendingRestoreRef.current = (positionKey && readingPositions.get(positionKey)) || { top: 0, pinned: true };
+      if (historyView) return;
+      pendingRestoreRef.current = initialTop !== undefined ? { top: initialTop, pinned: false } : (positionKey && readingPositions.get(positionKey)) || { top: 0, pinned: true };
       isPinnedRef.current = pendingRestoreRef.current.pinned;
       prevMsgCountRef.current = messages.length;
       prepend.current = null;
@@ -493,9 +515,10 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
       if (snapshot && el) {
         el.scrollTop = snapshot.top + el.scrollHeight - snapshot.height;
         lastScrollTopRef.current = el.scrollTop;
-        isPinnedRef.current = getDistanceFromBottom() <= BOTTOM_THRESHOLD;
+        isPinnedRef.current = !historyView && getDistanceFromBottom() <= BOTTOM_THRESHOLD;
         return;
       }
+      if (historyView) return;
       const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
       // When the user sends a new message in this session, re-pin to the bottom
       // so the new turn follows automatically even if they were reading history.
@@ -910,13 +933,14 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
             streamingText={last?.role === "assistant" && last.isStreaming ? last.content : undefined} />;
         })()}
 
+        {endControl}
         {/* Scroll sentinel — also serves as CSS scroll-anchor target */}
         <div ref={bottomRef} className="chat-scroll-sentinel" />
         </div>{/* end contentRef wrapper */}
       </div>
 
       {/* Jump-to-bottom floating button (outside scroll flow so it never shifts scrollHeight) */}
-      {showJumpBtn && (
+      {showJumpBtn && !historyView && (
         <div className="absolute bottom-4 inset-x-0 flex justify-center z-30 pointer-events-none">
           <button
             onClick={jumpToBottom}

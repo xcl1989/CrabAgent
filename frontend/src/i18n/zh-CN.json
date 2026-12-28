@@ -86,7 +86,7 @@
     "passwordPlaceholder": "至少 6 个字符",
     "createAccount": "创建账号",
     "defaultHint": "默认：admin / xcl1989",
-    "version": "v0.22.2 · 本地优先的 AI Agent 平台"
+    "version": "v0.22.3 · 本地优先的 AI Agent 平台"
   },
   "chat": {
     "attachFile": "添加附件",
@@ -447,6 +447,18 @@
     "viewFull": "查看完整过程",
     "steps": "步",
     "noTask": "任务进行中"
+  },
+  "questionRail": {
+    "calls": "{{n}} 次工具调用",
+    "title": "问题时间轴",
+    "first": "回到开头",
+    "latest": "回到最新",
+    "back": "返回原位置",
+    "more": "加载后续消息",
+    "retry": "无法定位问题，点击重试",
+    "today": "今天",
+    "image": "图片消息",
+    "close": "关闭时间轴"
   },
   "chatPanel": {
     "mediaPreview": "媒体预览 · 按 Esc 关闭",
@@ -886,11 +898,20 @@
     "passwordMismatchError": "两次输入的新密码不一致"
   },
   "usage": {
+    "loadError": "加载失败",
+    "moreRecords": "查看更多记录",
     "summaryNav": "概览",
     "distributionNav": "消耗分布",
     "lessRanks": "收起",
     "allRanks": "查看全部（{{count}}）",
-    "matches": "已加载 {{loaded}} / {{total}} 个会话，匹配 {{matches}} 个",
+    "matches": "已显示 {{loaded}} / {{total}} 个会话",
+    "yearNav": "全年",
+    "viewSessions": "查看会话",
+    "callCount": "调用次数",
+    "peak": "消耗峰值",
+    "history": "调用记录",
+    "sessionHint": "展开查看模型和调用记录",
+    "flow": "输入 {{input}} · 输出 {{output}}",
     "sessionSort": "会话排序",
     "detailError": "明细加载失败，点击重试",
     "heatmapTitle": "全年用量热力图",
@@ -938,7 +959,6 @@
     "trendTotal": "总量",
     "trendFlow": "输入输出",
     "trendCache": "缓存",
-    "sessionHint": "展开查看会话摘要",
     "searchSessions": "搜索会话名称或 ID",
     "sortUsage": "按消耗排序",
     "sortRecent": "按最近活动排序",

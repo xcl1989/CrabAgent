@@ -1,4 +1,4 @@
-import { OpenWorkspaceFileContext, workspaceLinkPath } from "./workspaceLink";
+import { isLocalFileUri, OpenWorkspaceFileContext, workspaceLinkPath } from "./workspaceLink";
 import { createContext, memo, useCallback, useContext, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { WorkspaceMedia, workspaceVideoPath } from "./WorkspaceVideo";
@@ -43,6 +43,9 @@ function MarkdownLink({ children, node: _node, ...props }: any) {
     const url = citationUrl(props.href);
     const citation = url && citations.get(url.href);
     if (citation) return <WebCitationLink source={citation} />;
+  }
+  if (!href || /^file:/i.test(href)) {
+    return <span className="text-[var(--text-secondary)]">{children}</span>;
   }
   return <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>;
 }
@@ -138,7 +141,11 @@ function RichMarkdownBase({
   // Skip synchronous highlight.js tokenization during streaming; full highlighting
   // runs once streaming finishes (isStreaming -> false).
   const urlTransform = useCallback(
-    (url: string, key: string) => (key === "src" ? markdownImageUrl(url, workspace) : defaultUrlTransform(url)),
+    (url: string, key: string) => {
+      if (key === "src") return markdownImageUrl(url, workspace);
+      if (key === "href" && isLocalFileUri(url)) return url;
+      return defaultUrlTransform(url);
+    },
     [workspace],
   );
   return (

@@ -1063,7 +1063,7 @@ const UserMessageItem = memo(function UserMessageItem({
   };
 
   return (
-    <div className="mb-4 group/msg relative flex flex-col items-end">
+    <div data-question={msg.id} className="mb-4 group/msg relative flex flex-col items-end">
       <div className="chat-bubble-user relative">
         {msg.lazy_images && (
           <div className="w-[200px] h-[200px] rounded-lg border border-[var(--border)] flex items-center justify-center text-xs text-[var(--text-secondary)] animate-pulse mb-2">

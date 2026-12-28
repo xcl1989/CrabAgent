@@ -5,8 +5,8 @@ import { getDownloadUrl, isVideoFile, type MediaKind } from "../../api/files";
 import { Modal } from "../ui";
 
 export function workspaceVideoPath(href: string, workspace?: string): string | null {
-  if (!isVideoFile(href)) return null;
-  return workspaceLinkPath(href, workspace);
+  const path = workspaceLinkPath(href, workspace);
+  return path && isVideoFile(path) ? path : null;
 }
 
 export function WorkspaceMediaModal({
