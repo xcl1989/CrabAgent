@@ -911,6 +911,30 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
     clearAgentRunBoard();
   }, [newSession, selectedModel, models, setSelectedModel, clearAgentRunBoard]);
 
+  // Keep the snapshot visible and editable. Never send or overwrite an existing draft.
+  const [workbenchDraft, setWorkbenchDraft] = useState("");
+  useEffect(() => {
+    const receive = (event: Event) => setWorkbenchDraft((event as CustomEvent<string>).detail);
+    window.addEventListener("workbench-draft", receive);
+    return () => window.removeEventListener("workbench-draft", receive);
+  }, []);
+  const creatingForWorkbench = useRef(false);
+  useEffect(() => {
+    if (!visible || !workbenchDraft) return;
+    if (!activeSession) {
+      if (creatingForWorkbench.current) return;
+      creatingForWorkbench.current = true;
+      void onNewSession().catch(() => {
+        setWorkbenchDraft("");
+        toast.error("创建会话失败，请重试");
+      }).finally(() => { creatingForWorkbench.current = false; });
+      return;
+    }
+    setDraftText(prev => prev ? `${prev}\n\n${workbenchDraft}` : workbenchDraft);
+    setWorkbenchDraft("");
+    toast.info("已将工作台数据放入草稿，请确认后发送");
+  }, [visible, workbenchDraft, activeSession, onNewSession]);
+
   // Global keyboard shortcuts: / focus input, Cmd+Shift+N new session (Cmd+K opens Command Palette)
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {

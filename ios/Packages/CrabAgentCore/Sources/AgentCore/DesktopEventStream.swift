@@ -80,7 +80,7 @@ public enum DesktopEventParser: Sendable {
             return .inputRequest(key: key, title: title, question: question)
         case "request_resolved":
             let key = (json["request_key"] as? String) ?? (json["input_id"] as? String) ?? ""
-            let decision = (json["decision"] as? String) ?? ""
+            let decision = (json["decision"] as? String) ?? (json["status"] as? String) ?? ""
             return .requestResolved(key: key, decision: decision)
         case "task_updated", "task_created":
             let taskID = (json["task_id"] as? Int) ?? (json["id"] as? Int) ?? 0
@@ -102,10 +102,20 @@ public enum DesktopEventParser: Sendable {
 /// consuming `AsyncThrowingStream` terminates (e.g. view disappears or app
 /// enters background).
 public struct DesktopEventStream: @unchecked Sendable {
+    private static let sharedStreamSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        // Server emits keepalive every 15s (session) / 30s (global). Failing
+        // fast after 45s detects half-open TCP sockets after Wi-Fi ↔ 5G switches.
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 60 * 60
+        return URLSession(configuration: cfg)
+    }()
+
     private let session: URLSession
 
     public init(session: URLSession? = nil) {
-        self.session = session ?? ProviderSessionPool.shared
+        self.session = session ?? Self.sharedStreamSession
     }
 
     public func subscribe(
@@ -117,8 +127,9 @@ public struct DesktopEventStream: @unchecked Sendable {
             return AsyncThrowingStream { $0.finish(throwing: DesktopLinkError.invalidResponse) }
         }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 65
+        request.timeoutInterval = 45
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let session = self.session
         let req = request
 

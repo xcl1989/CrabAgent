@@ -145,11 +145,11 @@ class ApiClient {
     return this.request<T>(`${path}${qs}`, { signal });
   }
 
-  post<T>(path: string, body: unknown) {
+  post<T>(path: string, body: unknown, signal?: AbortSignal) {
     if (body instanceof FormData) {
-      return this.request<T>(path, { method: "POST", body });
+      return this.request<T>(path, { method: "POST", body, signal });
     }
-    return this.request<T>(path, { method: "POST", body: JSON.stringify(body) });
+    return this.request<T>(path, { method: "POST", body: JSON.stringify(body), signal });
   }
 
   patch<T>(path: string, body: unknown) {

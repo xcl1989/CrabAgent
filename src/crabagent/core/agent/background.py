@@ -10,12 +10,13 @@ import uuid
 from sqlalchemy import select, update
 
 from crabagent.core import database as db
+from crabagent.core.agent import subagent_limit
 from crabagent.core.agent.context import AgentContext
 from crabagent.core.agent.tools.registry import ToolRegistry
 
 # The executor is deliberately single-process: other processes fail closed.
 SAFE_TOOLS: frozenset[str] = frozenset({"read"})
-MAX_ACTIVE_JOBS = 4
+MAX_ACTIVE_JOBS = subagent_limit.DEFAULT
 JOB_TIMEOUT_SECONDS = 300
 _jobs: dict[str, asyncio.Task] = {}
 _reservations: set[str] = set()
@@ -476,11 +477,12 @@ async def _set(job_id, status, result="", previous=("queued", "running")):
 async def _run(job_id, context, agent_name, task):
     from crabagent.core.agent.agents import BackgroundAgentResult, spawn_sub_agent
     try:
-        if not await _set(job_id, "running", previous=("queued",)):
-            return
-        result = await asyncio.wait_for(
-            spawn_sub_agent(agent_name, task, context, background=True), timeout=JOB_TIMEOUT_SECONDS
-        )
+        async with subagent_limit.gate.slot():
+            if not await _set(job_id, "running", previous=("queued",)):
+                return
+            result = await asyncio.wait_for(
+                spawn_sub_agent(agent_name, task, context, background=True), timeout=JOB_TIMEOUT_SECONDS
+            )
         if not isinstance(result, BackgroundAgentResult) or result.status not in ("succeeded", "failed"):
             raise TypeError("Invalid background agent result")
         await _set(job_id, result.status, result.result)

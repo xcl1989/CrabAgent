@@ -49,6 +49,11 @@ async def request_confirmation(
     args_summary = full_args_json[:200] + "..." if len(full_args_json) > 200 else full_args_json
     args_detail = full_args_json[:2000] + "..." if len(full_args_json) > 2000 else full_args_json
 
+    script_approval = tool_name == "workbench_bash_source"
+    personal_write = tool_name == "workbench_personal_write"
+    if script_approval or personal_write:
+        args_summary = args_detail = full_args_json
+
     # Build a concise human-readable description so mobile/desktop cards always
     # show what will actually run even before parsing display_payload.
     readable_desc = ""
@@ -60,6 +65,8 @@ async def request_confirmation(
                 break
     if not readable_desc:
         readable_desc = args_detail
+    if script_approval:
+        readable_desc = "请展开详情审核完整 Bash 脚本。批准后将试读并保存，刷新时可重复运行。"
     if len(readable_desc) > 600:
         readable_desc = readable_desc[:600] + "..."
 
@@ -67,10 +74,12 @@ async def request_confirmation(
     if isinstance(args, dict):
         for k, v in args.items():
             text_v = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-            safe_args[str(k)] = text_v[:1500] + "..." if len(text_v) > 1500 else text_v
+            compact = not (script_approval or personal_write) and len(text_v) > 1500
+            safe_args[str(k)] = text_v[:1500] + "..." if compact else text_v
 
     _pending_confirms[confirm_id] = (future, session_id, tool_name, args_summary, origin)
     await _persist_confirmation(session_id, confirm_id, tool_name, args_summary, origin)
+    display_tool = "个人应用变更" if personal_write else tool_name
     origin_label = f"（{origin['display_name']}）" if origin and origin.get("display_name") else ""
 
     # Trusted work system: also persist a TaskRequest so the approval
@@ -85,7 +94,7 @@ async def request_confirmation(
                 user_id=user_id,
                 request_type="approval",
                 request_key=confirm_id,
-                title=f"确认执行 {tool_name}{origin_label}",
+                title=f"确认执行 {display_tool}{origin_label}",
                 session_id=session_id,
                 operation=f"tool:{tool_name}",
                 description=readable_desc,
@@ -116,8 +125,11 @@ async def request_confirmation(
             notify_request_created(
                 request_key=confirm_id,
                 request_type="approval",
-                title=f"确认执行 {tool_name}{origin_label}",
-                body=args_summary,
+                title=f"确认执行 {display_tool}{origin_label}",
+                body=(
+                    "请在工作台对话中审阅完整脚本及持续授权。" if script_approval
+                    else "请在对话中审核个人应用变更。" if personal_write else args_summary
+                ),
                 session_id=session_id,
             )
         )

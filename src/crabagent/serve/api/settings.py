@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from crabagent.core.agent import subagent_limit
 from crabagent.core.config import settings as app_settings
 from crabagent.core.database import AppSetting, UserPreference, get_db
 from crabagent.serve.deps import get_current_user
@@ -47,6 +48,9 @@ async def update_settings(
         user_setting_keys.add("language")
         if not req.settings.keys() <= user_setting_keys:
             raise HTTPException(403, "Administrator required")
+    limit = req.settings.get(subagent_limit.KEY)
+    if limit is not None and limit not in {str(n) for n in range(1, subagent_limit.MAXIMUM + 1)}:
+        raise HTTPException(422, f"Sub-agent concurrency must be 1–{subagent_limit.MAXIMUM}")
     for key, value in req.settings.items():
         if key in user_setting_keys:
             result = await db.execute(
@@ -65,6 +69,9 @@ async def update_settings(
         else:
             db.add(AppSetting(key=key, value=value))
     await db.commit()
+
+    if limit is not None:
+        subagent_limit.configure(int(limit))
 
     # Invalidate the sub-agent model map cache if it was touched.
     if "sub_agent_model_map" in req.settings:

@@ -67,6 +67,7 @@ public enum DesktopLinkError: Error, Equatable {
     case notPaired
     case unreachable(String)
     case unauthorized
+    case conflict(String)
     case http(Int, String)
     case invalidResponse
     case badQR
@@ -78,6 +79,7 @@ public enum DesktopLinkError: Error, Equatable {
         case .notPaired: return "还没有连接桌面。"
         case .unreachable(let why): return "连不上桌面：\(why)。请确认 Mac 已开机，且手机在同一 Wi-Fi 或已连 Tailscale。"
         case .unauthorized: return "桌面拒绝了这次请求，请重新配对。"
+        case .conflict(let detail): return detail.isEmpty ? "该请求已变更或已被其他设备处理，请刷新查看。" : detail
         case .http(let code, let detail): return "桌面返回错误 \(code)\(detail.isEmpty ? "" : "：" + detail)"
         case .invalidResponse: return "桌面的响应无法识别。"
         case .badQR: return "这个二维码不是 CrabAgent 配对码。"
@@ -237,17 +239,20 @@ public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
     public let argsSummary: String?
     public let argsFields: [String: String]
     public let originDisplayName: String?
+    public let resourceVersion: String?
+    public let status: String?
     public let expiresAt: String?
     public let createdAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, question, options, description, operation
+        case id, title, question, options, description, operation, status
         case requestKey = "request_key"
         case taskID = "task_id"
         case sessionID = "session_id"
         case requestType = "request_type"
         case riskLevel = "risk_level"
         case displayPayload = "display_payload"
+        case resourceVersion = "resource_version"
         case expiresAt = "expires_at"
         case createdAt = "created_at"
     }
@@ -380,13 +385,19 @@ public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
         } else if ["write", "write_file", "edit", "edit_file"].contains(tool) {
             actionBadge = "文件修改"
             headline = tool.contains("write") ? "写入文件" : "编辑文件"
+        } else if tool == "workbench_bash_source" {
+            actionBadge = "工作台脚本"
+            headline = "审核工作台 Bash 脚本"
         } else if tool.hasPrefix("macos_") || tool.hasPrefix("computer_") {
             actionBadge = "桌面控制 · \(tool)"
         }
 
         // Choose the most informative primary preview.
+        let scriptText = merged["script"] ?? merged["bash_script"]
         let primaryPreview: String?
-        if let command, !command.isEmpty {
+        if let scriptText, !scriptText.isEmpty, tool == "workbench_bash_source" {
+            primaryPreview = scriptText
+        } else if let command, !command.isEmpty {
             primaryPreview = command
         } else if let summary, !summary.isEmpty {
             primaryPreview = summary
@@ -452,6 +463,8 @@ public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
         question = try c.decodeIfPresent(String.self, forKey: .question)
         riskLevel = try c.decodeIfPresent(String.self, forKey: .riskLevel) ?? "low"
         description = try c.decodeIfPresent(String.self, forKey: .description)
+        resourceVersion = try c.decodeIfPresent(String.self, forKey: .resourceVersion)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
         expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
 
@@ -498,6 +511,8 @@ public struct DesktopRequest: Codable, Equatable, Sendable, Identifiable {
         try c.encodeIfPresent(options, forKey: .options)
         try c.encode(riskLevel, forKey: .riskLevel)
         try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(resourceVersion, forKey: .resourceVersion)
+        try c.encodeIfPresent(status, forKey: .status)
         try c.encodeIfPresent(expiresAt, forKey: .expiresAt)
         try c.encodeIfPresent(createdAt, forKey: .createdAt)
     }
@@ -793,6 +808,335 @@ public struct UploadedDesktopFile: Codable, Equatable, Sendable {
     }
 }
 
+/// Active desktop agent / sub-agent snapshot returned by `GET /api/mobile/dashboard`.
+public struct DesktopRunningAgent: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public var id: String {
+        if let subAgentID, !subAgentID.isEmpty { return "\(sessionID)#\(subAgentID)" }
+        return sessionID
+    }
+    public let sessionID: String
+    public let model: String
+    public let status: String
+    public let elapsed: Double
+    public let workspace: String
+    public let title: String
+    public let subAgentID: String?
+    public let agentName: String?
+    public let displayName: String?
+    public let task: String?
+
+    enum CodingKeys: String, CodingKey {
+        case model, status, elapsed, workspace, title, task
+        case sessionID = "session_id"
+        case subAgentID = "sub_agent_id"
+        case agentName = "agent_name"
+        case displayName = "display_name"
+    }
+
+    public var isSubAgent: Bool { !(subAgentID ?? "").isEmpty }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "running"
+        elapsed = try c.decodeIfPresent(Double.self, forKey: .elapsed) ?? 0
+        workspace = try c.decodeIfPresent(String.self, forKey: .workspace) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        subAgentID = try c.decodeIfPresent(String.self, forKey: .subAgentID)
+        agentName = try c.decodeIfPresent(String.self, forKey: .agentName)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        task = try c.decodeIfPresent(String.self, forKey: .task)
+    }
+
+    public init(
+        sessionID: String,
+        model: String = "",
+        status: String = "running",
+        elapsed: Double = 0,
+        workspace: String = "",
+        title: String = "",
+        subAgentID: String? = nil,
+        agentName: String? = nil,
+        displayName: String? = nil,
+        task: String? = nil
+    ) {
+        self.sessionID = sessionID
+        self.model = model
+        self.status = status
+        self.elapsed = elapsed
+        self.workspace = workspace
+        self.title = title
+        self.subAgentID = subAgentID
+        self.agentName = agentName
+        self.displayName = displayName
+        self.task = task
+    }
+}
+
+/// Aggregated payload returned by `GET /api/mobile/dashboard`.
+public struct DesktopDashboardResponse: Codable, Equatable, Sendable {
+    public let requests: [DesktopRequest]?
+    public let running: [DesktopRunningAgent]?
+    public let tasks: [DesktopTask]?
+    public let sessions: [DesktopSessionSummary]?
+    public let curtain: DesktopCurtainStatus?
+    public let errors: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case requests, running, tasks, sessions, curtain, errors
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        requests = try c.decodeIfPresent([DesktopRequest].self, forKey: .requests)
+        running = try c.decodeIfPresent([DesktopRunningAgent].self, forKey: .running)
+        tasks = try c.decodeIfPresent([DesktopTask].self, forKey: .tasks)
+        sessions = try c.decodeIfPresent([DesktopSessionSummary].self, forKey: .sessions)
+        curtain = try c.decodeIfPresent(DesktopCurtainStatus.self, forKey: .curtain)
+        errors = try c.decodeIfPresent([String].self, forKey: .errors) ?? []
+    }
+}
+
+/// Lightweight conversation timeline node from `GET /api/sessions/{id}/outline` (0.22.3).
+public struct DesktopOutlinePoint: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public let id: Int
+    public let sequence: Int
+    public let createdAt: String?
+    public let preview: String
+    public let replyChars: Int
+    public let visualOutputs: Int
+    public let toolCalls: Int
+    public let resultChars: Int
+    public let iterations: Int
+    public let elapsed: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, sequence, preview, iterations, elapsed
+        case createdAt = "created_at"
+        case replyChars = "reply_chars"
+        case visualOutputs = "visual_outputs"
+        case toolCalls = "tool_calls"
+        case resultChars = "result_chars"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        sequence = try c.decode(Int.self, forKey: .sequence)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        preview = try c.decodeIfPresent(String.self, forKey: .preview) ?? ""
+        replyChars = try c.decodeIfPresent(Int.self, forKey: .replyChars) ?? 0
+        visualOutputs = try c.decodeIfPresent(Int.self, forKey: .visualOutputs) ?? 0
+        toolCalls = try c.decodeIfPresent(Int.self, forKey: .toolCalls) ?? 0
+        resultChars = try c.decodeIfPresent(Int.self, forKey: .resultChars) ?? 0
+        iterations = try c.decodeIfPresent(Int.self, forKey: .iterations) ?? 0
+        elapsed = try c.decodeIfPresent(Double.self, forKey: .elapsed)
+    }
+
+    public init(
+        id: Int,
+        sequence: Int,
+        createdAt: String? = nil,
+        preview: String,
+        replyChars: Int = 0,
+        visualOutputs: Int = 0,
+        toolCalls: Int = 0,
+        resultChars: Int = 0,
+        iterations: Int = 0,
+        elapsed: Double? = nil
+    ) {
+        self.id = id
+        self.sequence = sequence
+        self.createdAt = createdAt
+        self.preview = preview
+        self.replyChars = replyChars
+        self.visualOutputs = visualOutputs
+        self.toolCalls = toolCalls
+        self.resultChars = resultChars
+        self.iterations = iterations
+        self.elapsed = elapsed
+    }
+}
+
+/// Snapshot returned by `GET /api/push/status`.
+public struct DesktopPushStatus: Codable, Equatable, Sendable {
+    public let enabled: Bool
+    public let provider: String
+    public let deepLinkBase: String
+    public let deepLinkTarget: String
+    public let nativeScheme: String
+    public let notifyTaskDone: Bool
+    public let notifyTaskWaiting: Bool
+    public let notifyScheduleResult: Bool
+    public let notifyEmailSummary: Bool
+    public let sound: String
+    public let timeSensitive: Bool
+    public let configured: Bool
+    public let savedAt: String
+    public let barkServer: String
+    public let barkDeviceKeyMasked: String
+    public let ntfyServer: String
+    public let ntfyTopicMasked: String
+
+    private struct NestedConfig: Decodable {
+        let barkServer: String?
+        let barkDeviceKey: String?
+        let ntfyServer: String?
+        let ntfyTopic: String?
+
+        enum CodingKeys: String, CodingKey {
+            case barkServer = "bark_server"
+            case barkDeviceKey = "bark_device_key"
+            case ntfyServer = "ntfy_server"
+            case ntfyTopic = "ntfy_topic"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, provider, sound, configured, config
+        case deepLinkBase = "deep_link_base"
+        case deepLinkTarget = "deep_link_target"
+        case nativeScheme = "native_scheme"
+        case notifyTaskDone = "notify_task_done"
+        case notifyTaskWaiting = "notify_task_waiting"
+        case notifyScheduleResult = "notify_schedule_result"
+        case notifyEmailSummary = "notify_email_summary"
+        case timeSensitive = "time_sensitive"
+        case savedAt = "saved_at"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "bark"
+        deepLinkBase = try c.decodeIfPresent(String.self, forKey: .deepLinkBase) ?? ""
+        deepLinkTarget = try c.decodeIfPresent(String.self, forKey: .deepLinkTarget) ?? "web"
+        nativeScheme = try c.decodeIfPresent(String.self, forKey: .nativeScheme) ?? "crabagent"
+        notifyTaskDone = try c.decodeIfPresent(Bool.self, forKey: .notifyTaskDone) ?? true
+        notifyTaskWaiting = try c.decodeIfPresent(Bool.self, forKey: .notifyTaskWaiting) ?? true
+        notifyScheduleResult = try c.decodeIfPresent(Bool.self, forKey: .notifyScheduleResult) ?? true
+        notifyEmailSummary = try c.decodeIfPresent(Bool.self, forKey: .notifyEmailSummary) ?? false
+        sound = try c.decodeIfPresent(String.self, forKey: .sound) ?? "minuet"
+        timeSensitive = try c.decodeIfPresent(Bool.self, forKey: .timeSensitive) ?? true
+        configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+        savedAt = try c.decodeIfPresent(String.self, forKey: .savedAt) ?? ""
+        let nested = try c.decodeIfPresent(NestedConfig.self, forKey: .config)
+        barkServer = nested?.barkServer ?? "https://api.day.app"
+        barkDeviceKeyMasked = nested?.barkDeviceKey ?? ""
+        ntfyServer = nested?.ntfyServer ?? "https://ntfy.sh"
+        ntfyTopicMasked = nested?.ntfyTopic ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(provider, forKey: .provider)
+        try c.encode(deepLinkBase, forKey: .deepLinkBase)
+        try c.encode(deepLinkTarget, forKey: .deepLinkTarget)
+        try c.encode(nativeScheme, forKey: .nativeScheme)
+        try c.encode(notifyTaskDone, forKey: .notifyTaskDone)
+        try c.encode(notifyTaskWaiting, forKey: .notifyTaskWaiting)
+        try c.encode(notifyScheduleResult, forKey: .notifyScheduleResult)
+        try c.encode(notifyEmailSummary, forKey: .notifyEmailSummary)
+        try c.encode(sound, forKey: .sound)
+        try c.encode(timeSensitive, forKey: .timeSensitive)
+        try c.encode(configured, forKey: .configured)
+        try c.encode(savedAt, forKey: .savedAt)
+    }
+
+    public var usesNativeAppLinks: Bool {
+        deepLinkTarget == "native" && !nativeScheme.isEmpty
+    }
+}
+
+/// Partial update payload for `PUT /api/push/config`.
+public struct DesktopPushConfigUpdate: Codable, Equatable, Sendable {
+    public var enabled: Bool?
+    public var provider: String?
+    public var barkServer: String?
+    public var barkDeviceKey: String?
+    public var ntfyServer: String?
+    public var ntfyTopic: String?
+    public var deepLinkBase: String?
+    public var deepLinkTarget: String?
+    public var nativeScheme: String?
+    public var notifyTaskDone: Bool?
+    public var notifyTaskWaiting: Bool?
+    public var notifyScheduleResult: Bool?
+    public var notifyEmailSummary: Bool?
+    public var sound: String?
+    public var timeSensitive: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, provider, sound
+        case barkServer = "bark_server"
+        case barkDeviceKey = "bark_device_key"
+        case ntfyServer = "ntfy_server"
+        case ntfyTopic = "ntfy_topic"
+        case deepLinkBase = "deep_link_base"
+        case deepLinkTarget = "deep_link_target"
+        case nativeScheme = "native_scheme"
+        case notifyTaskDone = "notify_task_done"
+        case notifyTaskWaiting = "notify_task_waiting"
+        case notifyScheduleResult = "notify_schedule_result"
+        case notifyEmailSummary = "notify_email_summary"
+        case timeSensitive = "time_sensitive"
+    }
+
+    public init(
+        enabled: Bool? = nil,
+        provider: String? = nil,
+        barkServer: String? = nil,
+        barkDeviceKey: String? = nil,
+        ntfyServer: String? = nil,
+        ntfyTopic: String? = nil,
+        deepLinkBase: String? = nil,
+        deepLinkTarget: String? = nil,
+        nativeScheme: String? = nil,
+        notifyTaskDone: Bool? = nil,
+        notifyTaskWaiting: Bool? = nil,
+        notifyScheduleResult: Bool? = nil,
+        notifyEmailSummary: Bool? = nil,
+        sound: String? = nil,
+        timeSensitive: Bool? = nil
+    ) {
+        self.enabled = enabled
+        self.provider = provider
+        self.barkServer = barkServer
+        self.barkDeviceKey = barkDeviceKey
+        self.ntfyServer = ntfyServer
+        self.ntfyTopic = ntfyTopic
+        self.deepLinkBase = deepLinkBase
+        self.deepLinkTarget = deepLinkTarget
+        self.nativeScheme = nativeScheme
+        self.notifyTaskDone = notifyTaskDone
+        self.notifyTaskWaiting = notifyTaskWaiting
+        self.notifyScheduleResult = notifyScheduleResult
+        self.notifyEmailSummary = notifyEmailSummary
+        self.sound = sound
+        self.timeSensitive = timeSensitive
+    }
+}
+
+/// Reachability & latency check result for one saved desktop address.
+public struct DesktopCandidateProbeResult: Equatable, Sendable, Identifiable {
+    public var id: String { url.absoluteString }
+    public let url: URL
+    public let reachable: Bool
+    public let latencyMs: Int?
+    public let isActive: Bool
+    public let transportLabel: String
+
+    public init(url: URL, reachable: Bool, latencyMs: Int?, isActive: Bool, transportLabel: String) {
+        self.url = url
+        self.reachable = reachable
+        self.latencyMs = latencyMs
+        self.isActive = isActive
+        self.transportLabel = transportLabel
+    }
+}
+
 // MARK: - Pairing payload
 
 public enum PairingQR {
@@ -837,14 +1181,35 @@ public final class DesktopLink {
     public private(set) var reachability: Reachability = .checking
     public private(set) var lastError: String?
     public private(set) var requests: [DesktopRequest] = []
+    public private(set) var runningAgents: [DesktopRunningAgent] = []
     public private(set) var tasks: [DesktopTask] = []
     public private(set) var capabilities: DesktopCapabilities?
     public private(set) var curtainStatus: DesktopCurtainStatus?
     public private(set) var sessions: [DesktopSessionSummary] = []
     public private(set) var cachedProviders: [DesktopProviderInfo] = []
+    public private(set) var latencyMs: Int?
     public private(set) var isRefreshing = false
 
+    /// Called when `probe()` / failover switches the active `serverURL` so
+    /// `DesktopManager` can persist the newly working address.
+    public var onConfigChanged: ((DesktopLinkConfig) -> Void)?
+
     public var isPaired: Bool { config != nil }
+
+    public var activeTransportLabel: String {
+        guard let url = config?.serverURL else { return "未连接" }
+        return Self.transportLabel(for: url)
+    }
+
+    public nonisolated static func transportLabel(for url: URL) -> String {
+        let host = (url.host ?? "").lowercased()
+        if host.hasSuffix(".ts.net") || host.hasPrefix("100.") { return "Tailscale" }
+        if host == "localhost" || host.hasPrefix("127.") || host.hasPrefix("192.168.")
+            || host.hasPrefix("10.") || host.hasSuffix(".local") || url.scheme?.lowercased() == "http" {
+            return "局域网"
+        }
+        return "远程"
+    }
 
     private static let metadataTTL: TimeInterval = 300
     private var capabilitiesFetchedAt: Date?
@@ -952,77 +1317,136 @@ public final class DesktopLink {
         _ = store.clear()
         config = nil
         requests = []
+        runningAgents = []
         tasks = []
         capabilities = nil
+        curtainStatus = nil
         sessions = []
         cachedProviders = []
+        latencyMs = nil
         capabilitiesFetchedAt = nil
         providersFetchedAt = nil
         acpModelsCache = [:]
         reachability = .unreachable("未配对")
     }
 
-    /// Probe candidates concurrently; return the first that answers /health.
-    private func firstReachable(_ servers: [URL], timeout: TimeInterval = 4.0) async -> URL? {
+    /// Probe candidates concurrently; return the first that answers /health along with RTT ms.
+    private func firstReachableWithLatency(_ servers: [URL], timeout: TimeInterval = 4.0) async -> (URL, Int)? {
         guard !servers.isEmpty else { return nil }
-        return await withTaskGroup(of: (URL, Bool).self) { group in
+        return await withTaskGroup(of: (URL, Bool, Int).self) { group in
             for server in servers {
                 group.addTask { [transport] in
                     var comps = URLComponents(url: server, resolvingAgainstBaseURL: false)
                     let prefix = (comps?.path.isEmpty ?? true) ? "" : (comps!.path == "/" ? "" : comps!.path)
                     comps?.path = prefix + "/health"
-                    guard let url = comps?.url else { return (server, false) }
+                    guard let url = comps?.url else { return (server, false, 0) }
                     let req = URLRequest(url: url, timeoutInterval: timeout)
+                    let start = CFAbsoluteTimeGetCurrent()
                     do {
                         let (_, status) = try await transport.send(req)
-                        return (server, status == 200)
+                        let ms = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
+                        return (server, status == 200, ms)
                     } catch {
-                        return (server, false)
+                        return (server, false, 0)
                     }
                 }
             }
-            for await (server, ok) in group where ok {
+            for await (server, ok, ms) in group where ok {
                 group.cancelAll()
-                return server
+                return (server, ms)
             }
             return nil
         }
+    }
+
+    private func firstReachable(_ servers: [URL], timeout: TimeInterval = 4.0) async -> URL? {
+        await firstReachableWithLatency(servers, timeout: timeout)?.0
+    }
+
+    /// Probes every candidate URL concurrently and returns reachability + latency
+    /// in candidate order (for Settings connection diagnostics).
+    public func probeAllCandidates(timeout: TimeInterval = 4.0) async -> [DesktopCandidateProbeResult] {
+        guard let cfg = config else { return [] }
+        let candidates = cfg.candidateURLs
+        let activeURL = cfg.serverURL
+        let raw = await withTaskGroup(of: (Int, DesktopCandidateProbeResult).self) { group in
+            for (idx, server) in candidates.enumerated() {
+                group.addTask { [transport] in
+                    var comps = URLComponents(url: server, resolvingAgainstBaseURL: false)
+                    let prefix = (comps?.path.isEmpty ?? true) ? "" : (comps!.path == "/" ? "" : comps!.path)
+                    comps?.path = prefix + "/health"
+                    guard let url = comps?.url else {
+                        return (idx, DesktopCandidateProbeResult(
+                            url: server, reachable: false, latencyMs: nil,
+                            isActive: server == activeURL, transportLabel: Self.transportLabel(for: server)
+                        ))
+                    }
+                    let req = URLRequest(url: url, timeoutInterval: timeout)
+                    let start = CFAbsoluteTimeGetCurrent()
+                    do {
+                        let (_, status) = try await transport.send(req)
+                        let ms = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
+                        return (idx, DesktopCandidateProbeResult(
+                            url: server, reachable: status == 200, latencyMs: status == 200 ? ms : nil,
+                            isActive: server == activeURL, transportLabel: Self.transportLabel(for: server)
+                        ))
+                    } catch {
+                        return (idx, DesktopCandidateProbeResult(
+                            url: server, reachable: false, latencyMs: nil,
+                            isActive: server == activeURL, transportLabel: Self.transportLabel(for: server)
+                        ))
+                    }
+                }
+            }
+            var out: [(Int, DesktopCandidateProbeResult)] = []
+            for await item in group { out.append(item) }
+            return out.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+        return raw
     }
 
     // MARK: Reachability
 
     /// Cheap liveness check. If the active address is unreachable and alternate
     /// addresses were saved (e.g. Tailscale + LAN), automatically switches to
-    /// whichever one answers right now.
+    /// whichever one answers right now and notifies `onConfigChanged`.
     public func probe() async {
-        guard var cfg = config else { reachability = .checking; return }
+        guard var cfg = config else { reachability = .checking; latencyMs = nil; return }
         reachability = .checking
+        let start = CFAbsoluteTimeGetCurrent()
         do {
             let (_, status) = try await transport.send(
                 try makeRequest(path: "/health", method: "GET", body: nil, base: cfg.serverURL, auth: false, timeout: 4)
             )
             if status == 200 {
+                latencyMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
                 reachability = .reachable
                 return
             }
             let alternates = cfg.candidateURLs.filter { $0 != cfg.serverURL }
-            if let fallback = await firstReachable(alternates, timeout: 4.0) {
+            if let (fallback, ms) = await firstReachableWithLatency(alternates, timeout: 4.0) {
                 cfg.serverURL = fallback
                 _ = store.save(cfg)
                 config = cfg
+                onConfigChanged?(cfg)
+                latencyMs = ms
                 reachability = .reachable
                 return
             }
+            latencyMs = nil
             reachability = .unreachable("HTTP \(status)")
         } catch {
             let alternates = cfg.candidateURLs.filter { $0 != cfg.serverURL }
-            if let fallback = await firstReachable(alternates, timeout: 4.0) {
+            if let (fallback, ms) = await firstReachableWithLatency(alternates, timeout: 4.0) {
                 cfg.serverURL = fallback
                 _ = store.save(cfg)
                 config = cfg
+                onConfigChanged?(cfg)
+                latencyMs = ms
                 reachability = .reachable
                 return
             }
+            latencyMs = nil
             reachability = .unreachable(error is DesktopLinkError ? (error as! DesktopLinkError).message : "网络不可达")
         }
     }
@@ -1057,24 +1481,46 @@ public final class DesktopLink {
             for attempt in 0..<2 {
                 let current = cfg
                 do {
-                    async let r = fetchRequests(current)
-                    async let t = fetchTasks(current)
-                    async let sessionsTask = try? fetchSessions(limit: 50)
-                    async let curtainTask = try? fetchCurtainStatus()
-                    if needCaps {
-                        async let capsTask = try? fetchCapabilities()
-                        requests = try await r
-                        tasks = try await t
-                        if let caps = await capsTask {
-                            capabilities = caps
-                            capabilitiesFetchedAt = Date()
+                    async let capsTask: DesktopCapabilities? = needCaps ? (try? fetchCapabilities()) : nil
+                    if let dash = try await fetchDashboardIfSupported(current) {
+                        if let reqs = dash.requests {
+                            requests = reqs
+                        } else {
+                            requests = try await fetchRequests(current)
+                        }
+                        if let tks = dash.tasks {
+                            tasks = tks
+                        } else {
+                            tasks = try await fetchTasks(current)
+                        }
+                        if let running = dash.running {
+                            runningAgents = running
+                        }
+                        if let recent = dash.sessions {
+                            sessions = recent
+                        } else if let recent = try? await fetchSessions(limit: 50) {
+                            sessions = recent
+                        }
+                        if let curtain = dash.curtain {
+                            curtainStatus = curtain
+                        } else if let curtain = try? await fetchCurtainStatus() {
+                            curtainStatus = curtain
                         }
                     } else {
+                        async let r = fetchRequests(current)
+                        async let t = fetchTasks(current)
+                        async let sessionsTask = try? fetchSessions(limit: 50)
+                        async let curtainTask = try? fetchCurtainStatus()
                         requests = try await r
                         tasks = try await t
+                        runningAgents = []
+                        if let recent = await sessionsTask { sessions = recent }
+                        if let curtain = await curtainTask { curtainStatus = curtain }
                     }
-                    if let recent = await sessionsTask { sessions = recent }
-                    if let curtain = await curtainTask { curtainStatus = curtain }
+                    if needCaps, let caps = await capsTask {
+                        capabilities = caps
+                        capabilitiesFetchedAt = Date()
+                    }
                     lastError = nil
                     reachability = .reachable
                     finished = true
@@ -1116,6 +1562,29 @@ public final class DesktopLink {
         } while refreshPendingForce
     }
 
+    private func fetchDashboardIfSupported(_ cfg: DesktopLinkConfig) async throws -> DesktopDashboardResponse? {
+        let path = "/api/mobile/dashboard?task_status=all&include_sessions=true&include_curtain=true&session_limit=50"
+        let (data, status) = try await transport.send(
+            try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: 15)
+        )
+        if status == 404 { return nil }
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(DesktopDashboardResponse.self, from: data)
+    }
+
+    /// Fetch the aggregated 0.21.5+ / 0.22.x mobile dashboard in a single roundtrip.
+    public func fetchDashboard(
+        taskStatus: String = "all",
+        includeSessions: Bool = true,
+        includeCurtain: Bool = true,
+        sessionLimit: Int = 50
+    ) async throws -> DesktopDashboardResponse {
+        let path = "/api/mobile/dashboard?task_status=\(percentEncode(taskStatus))&include_sessions=\(includeSessions ? "true" : "false")&include_curtain=\(includeCurtain ? "true" : "false")&session_limit=\(max(1, min(200, sessionLimit)))"
+        let (data, status) = try await sendWithFailover(path: path, method: "GET", body: nil, timeout: 15)
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(DesktopDashboardResponse.self, from: data)
+    }
+
     private func fetchRequests(_ cfg: DesktopLinkConfig) async throws -> [DesktopRequest] {
         let (data, status) = try await transport.send(try makeRequest(path: "/api/task-requests?status=pending", method: "GET", body: nil, base: cfg.serverURL))
         guard status == 200 else { throw mapFailure(status, data) }
@@ -1131,13 +1600,22 @@ public final class DesktopLink {
 
     /// Approve / reject / answer a pending request. High-risk requests are the
     /// caller's responsibility to confirm twice; the transport layer does not
-    /// know about UI.
+    /// know about UI. Carries `resource_version` (0.21.6+) for optimistic locking.
     public func decide(_ request: DesktopRequest, decision: Decision, answer: String = "") async throws {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let body = try JSONSerialization.data(withJSONObject: ["answer": answer])
-        let (data, status) = try await transport.send(try makeRequest(
-            path: "/api/task-requests/\(request.requestKey)/\(decision.rawValue)", method: "POST", body: body, base: cfg.serverURL
-        ))
+        var payload: [String: String] = ["answer": answer]
+        if let version = request.resourceVersion, !version.isEmpty {
+            payload["resource_version"] = version
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let (data, status) = try await sendWithFailover(
+            path: "/api/task-requests/\(request.requestKey)/\(decision.rawValue)",
+            method: "POST",
+            body: body
+        )
+        if status == 409 {
+            requests.removeAll { $0.requestKey == request.requestKey }
+            throw mapFailure(status, data)
+        }
         guard status == 200 else { throw mapFailure(status, data) }
         requests.removeAll { $0.requestKey == request.requestKey }
     }
@@ -1180,8 +1658,7 @@ public final class DesktopLink {
     }
 
     public func fetchCapabilities() async throws -> DesktopCapabilities {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(path: "/api/mobile/capabilities", method: "GET", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: "/api/mobile/capabilities")
         guard status == 200 else { throw mapFailure(status, data) }
         let decoded = try decode(DesktopCapabilities.self, from: data)
         capabilities = decoded
@@ -1190,10 +1667,7 @@ public final class DesktopLink {
     }
 
     public func fetchCurtainStatus() async throws -> DesktopCurtainStatus {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(
-            try makeRequest(path: "/api/computer/curtain", method: "GET", body: nil, base: cfg.serverURL, timeout: 8)
-        )
+        let (data, status) = try await sendWithFailover(path: "/api/computer/curtain", timeout: 8)
         guard status == 200 else { throw mapFailure(status, data) }
         let decoded = try decode(DesktopCurtainResponse.self, from: data)
         curtainStatus = decoded.curtain
@@ -1202,10 +1676,9 @@ public final class DesktopLink {
 
     @discardableResult
     public func exitCurtain(lockScreen: Bool = true) async throws -> DesktopCurtainExitResponse {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
         let body = try JSONSerialization.data(withJSONObject: ["lock_screen": lockScreen])
-        let (data, status) = try await transport.send(
-            try makeRequest(path: "/api/computer/curtain/exit", method: "POST", body: body, base: cfg.serverURL, timeout: 12)
+        let (data, status) = try await sendWithFailover(
+            path: "/api/computer/curtain/exit", method: "POST", body: body, timeout: 12
         )
         guard status == 200 else { throw mapFailure(status, data) }
         let decoded = try decode(DesktopCurtainExitResponse.self, from: data)
@@ -1218,31 +1691,27 @@ public final class DesktopLink {
     }
 
     public func fetchSessions(limit: Int = 15) async throws -> [DesktopSessionSummary] {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(path: "/api/sessions?limit=\(limit)", method: "GET", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: "/api/sessions?limit=\(limit)")
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode([DesktopSessionSummary].self, from: data)
     }
 
     public func taskDetail(id: Int) async throws -> DesktopTaskDetail {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(path: "/api/tasks/\(id)/detail", method: "GET", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: "/api/tasks/\(id)/detail")
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode(DesktopTaskDetail.self, from: data)
     }
 
     @discardableResult
     public func cancelTask(id: Int) async throws -> DesktopTask {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(path: "/api/tasks/\(id)/cancel", method: "POST", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: "/api/tasks/\(id)/cancel", method: "POST")
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode(DesktopTask.self, from: data)
     }
 
     @discardableResult
     public func retryTask(id: Int) async throws -> DesktopTask {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(path: "/api/tasks/\(id)/retry", method: "POST", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: "/api/tasks/\(id)/retry", method: "POST")
         guard status == 200 else { throw mapFailure(status, data) }
         struct RetryResp: Codable { let task: DesktopTask }
         return try decode(RetryResp.self, from: data).task
@@ -1303,7 +1772,7 @@ public final class DesktopLink {
         provider: String? = nil,
         reasoningEffort: String? = nil
     ) async throws {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
+        guard config != nil else { throw DesktopLinkError.notPaired }
         var payload: [String: Any] = ["message": message, "work_mode": true]
         if !images.isEmpty {
             payload["images"] = images
@@ -1323,31 +1792,28 @@ public final class DesktopLink {
             payload["reasoning_effort"] = reasoningEffort
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let (data, status) = try await transport.send(try makeRequest(
+        let (data, status) = try await sendWithFailover(
             path: "/api/sessions/\(sessionID)/prompt",
             method: "POST",
             body: body,
-            base: cfg.serverURL,
             timeout: images.isEmpty ? 20 : 60
-        ))
+        )
         guard (200...299).contains(status) else { throw mapFailure(status, data) }
     }
 
     public func abortSession(sessionID: String) async throws {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(
-            path: "/api/sessions/\(sessionID)/abort", method: "POST", body: nil, base: cfg.serverURL
-        ))
+        let (data, status) = try await sendWithFailover(
+            path: "/api/sessions/\(sessionID)/abort", method: "POST"
+        )
         guard (200...299).contains(status) else { throw mapFailure(status, data) }
     }
 
     public func fetchPendingRequests(sessionID: String? = nil) async throws -> [DesktopRequest] {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
         var path = "/api/task-requests?status=pending"
         if let sessionID, !sessionID.isEmpty {
             path += "&session_id=" + percentEncode(sessionID)
         }
-        let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: path)
         guard status == 200 else { throw mapFailure(status, data) }
         struct Wrapper: Codable { let requests: [DesktopRequest] }
         return try decode(Wrapper.self, from: data).requests
@@ -1359,8 +1825,7 @@ public final class DesktopLink {
            Date().timeIntervalSince(fetchedAt) < Self.metadataTTL {
             return cachedProviders
         }
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(path: "/api/providers", method: "GET", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: "/api/providers")
         guard status == 200 else { throw mapFailure(status, data) }
         let decoded = try decode([DesktopProviderInfo].self, from: data)
         cachedProviders = decoded
@@ -1369,9 +1834,8 @@ public final class DesktopLink {
     }
 
     public func listProviderModels(providerName: String) async throws -> [DesktopModelEntry] {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
         let path = "/api/providers/\(percentEncode(providerName))/models"
-        let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: 15))
+        let (data, status) = try await sendWithFailover(path: path, timeout: 15)
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode([DesktopModelEntry].self, from: data)
     }
@@ -1381,9 +1845,8 @@ public final class DesktopLink {
            Date().timeIntervalSince(entry.fetchedAt) < Self.metadataTTL {
             return entry.models
         }
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
         let path = "/api/agents/acp/models?agent=" + percentEncode(agent)
-        let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: 25))
+        let (data, status) = try await sendWithFailover(path: path, timeout: 25)
         guard status == 200 else { throw mapFailure(status, data) }
         let decoded = try decode(DesktopACPModels.self, from: data)
         acpModelsCache[agent] = (decoded, Date())
@@ -1391,9 +1854,8 @@ public final class DesktopLink {
     }
 
     public func officePreviewHTML(path: String) async throws -> String {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
         let route = "/api/documents/preview?path=" + percentEncode(path)
-        let (data, status) = try await transport.send(try makeRequest(path: route, method: "GET", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: route)
         guard status == 200 else { throw mapFailure(status, data) }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let html = json["html"] as? String {
@@ -1433,29 +1895,22 @@ public final class DesktopLink {
 
     /// Re-read one task so a detail view shows the latest status/summary.
     public func task(id: Int) async throws -> DesktopTask {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(
-            path: "/api/tasks/\(id)", method: "GET", body: nil, base: cfg.serverURL
-        ))
+        let (data, status) = try await sendWithFailover(path: "/api/tasks/\(id)")
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode(DesktopTask.self, from: data)
     }
 
     /// Artifacts produced for a task (latest versions).
     public func artifacts(taskID: Int) async throws -> [DesktopArtifact] {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(
-            path: "/api/tasks/\(taskID)/artifacts", method: "GET", body: nil, base: cfg.serverURL
-        ))
+        let (data, status) = try await sendWithFailover(path: "/api/tasks/\(taskID)/artifacts")
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode([DesktopArtifact].self, from: data)
     }
 
     /// Download an artifact's bytes so the user can export it.
     public func download(artifact: DesktopArtifact) async throws -> Data {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
         let path = "/api/documents/download?path=" + percentEncode(artifact.path)
-        let (data, status) = try await transport.send(try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL))
+        let (data, status) = try await sendWithFailover(path: path, timeout: 60)
         guard status == 200 else { throw mapFailure(status, data) }
         return data
     }
@@ -1475,10 +1930,7 @@ public final class DesktopLink {
     /// The desktop conversation's messages, newest last. This is how the
     /// phone shows what the desktop agent actually replied.
     public func messages(sessionID: String) async throws -> [DesktopMessage] {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(
-            path: "/api/sessions/\(sessionID)/messages", method: "GET", body: nil, base: cfg.serverURL
-        ))
+        let (data, status) = try await sendWithFailover(path: "/api/sessions/\(sessionID)/messages")
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode([DesktopMessage].self, from: data)
     }
@@ -1493,7 +1945,6 @@ public final class DesktopLink {
         after: String? = nil,
         branch: String? = nil
     ) async throws -> DesktopMessagePage {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
         let clamped = max(1, min(100, limit))
         var query = ["limit=\(clamped)"]
         if let branch, !branch.isEmpty {
@@ -1505,33 +1956,31 @@ public final class DesktopLink {
             query.append("after=" + percentEncode(after))
         }
         let path = "/api/sessions/\(percentEncode(sessionID))/message-page?" + query.joined(separator: "&")
-        let (data, status) = try await transport.send(try makeRequest(
-            path: path, method: "GET", body: nil, base: cfg.serverURL
-        ))
+        let (data, status) = try await sendWithFailover(path: path)
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode(DesktopMessagePage.self, from: data)
     }
 
     /// Lazily fetch base64 data URLs for a multimodal message (`has_images == true`).
     public func messageImages(sessionID: String, messageID: Int) async throws -> [String] {
-        guard let cfg = config else { throw DesktopLinkError.notPaired }
-        let (data, status) = try await transport.send(try makeRequest(
+        let (data, status) = try await sendWithFailover(
             path: "/api/sessions/\(sessionID)/messages/\(messageID)/images",
-            method: "GET",
-            body: nil,
-            base: cfg.serverURL,
             timeout: 30
-        ))
+        )
         guard status == 200 else { throw mapFailure(status, data) }
         struct Resp: Codable { let images: [String] }
         return try decode(Resp.self, from: data).images
     }
 
-    /// Executes a GET against the active server URL, automatically failing over
-    /// to an alternate saved address (e.g. Tailscale ↔ LAN) if the current one
-    /// is unreachable or times out.
-    private func sendGETWithFailover(
-        path: String, timeout: TimeInterval = 20
+    /// Executes an authenticated request against the active server URL,
+    /// automatically failing over to an alternate saved address (Tailscale ↔ LAN)
+    /// when a transport/network error occurs. Never retries HTTP 4xx/5xx server
+    /// responses so non-idempotent POSTs that reached the server are never duplicated.
+    private func sendWithFailover(
+        path: String,
+        method: String = "GET",
+        body: Data? = nil,
+        timeout: TimeInterval = 20
     ) async throws -> (Data, Int) {
         guard var cfg = config else { throw DesktopLinkError.notPaired }
         if cfg.candidateURLs.count > 1, reachability != .reachable {
@@ -1541,9 +1990,17 @@ public final class DesktopLink {
         for attempt in 0..<2 {
             do {
                 let result = try await transport.send(try makeRequest(
-                    path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: timeout
+                    path: path, method: method, body: body, base: cfg.serverURL, timeout: timeout
                 ))
-                reachability = .reachable
+                if result.1 == 401, !cfg.token.isEmpty {
+                    lastError = DesktopLinkError.unauthorized.message
+                    unpair()
+                    reachability = .unreachable("设备授权已失效")
+                    return result
+                }
+                if result.1 > 0 {
+                    reachability = .reachable
+                }
                 return result
             } catch {
                 if attempt == 0, cfg.candidateURLs.count > 1 {
@@ -1558,6 +2015,59 @@ public final class DesktopLink {
             }
         }
         throw DesktopLinkError.unreachable("网络不可达")
+    }
+
+    private func sendGETWithFailover(
+        path: String, timeout: TimeInterval = 20
+    ) async throws -> (Data, Int) {
+        try await sendWithFailover(path: path, method: "GET", body: nil, timeout: timeout)
+    }
+
+    /// Lightweight conversation outline (`GET /api/sessions/{id}/outline`, 0.22.3).
+    /// Returns an empty list on older desktop servers that return 404.
+    public func sessionOutline(
+        sessionID: String,
+        since: Int? = nil,
+        branch: String? = nil
+    ) async throws -> [DesktopOutlinePoint] {
+        var query: [String] = []
+        if let since { query.append("since=\(since)") }
+        if let branch, !branch.isEmpty { query.append("branch=" + percentEncode(branch)) }
+        let suffix = query.isEmpty ? "" : "?" + query.joined(separator: "&")
+        let path = "/api/sessions/\(percentEncode(sessionID))/outline" + suffix
+        let (data, status) = try await sendWithFailover(path: path, method: "GET", body: nil, timeout: 15)
+        if status == 404 { return [] }
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode([DesktopOutlinePoint].self, from: data)
+    }
+
+    /// Read desktop push notification status & masked config (`GET /api/push/status`).
+    public func fetchPushStatus() async throws -> DesktopPushStatus {
+        let (data, status) = try await sendWithFailover(path: "/api/push/status", method: "GET", body: nil, timeout: 12)
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(DesktopPushStatus.self, from: data)
+    }
+
+    /// Update desktop push notification config (`PUT /api/push/config`) and return fresh status.
+    @discardableResult
+    public func updatePushConfig(_ update: DesktopPushConfigUpdate) async throws -> DesktopPushStatus {
+        let body = try JSONEncoder().encode(update)
+        let (data, status) = try await sendWithFailover(path: "/api/push/config", method: "PUT", body: body, timeout: 12)
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try await fetchPushStatus()
+    }
+
+    /// Trigger a test push notification from the desktop (`POST /api/push/test`).
+    @discardableResult
+    public func sendPushTest(
+        title: String = "🔔 CrabAgent 推送测试",
+        body messageBody: String = "如果你看到这条通知，说明手机与 Mac 推送通道已打通。"
+    ) async throws -> Bool {
+        let body = try JSONSerialization.data(withJSONObject: ["title": title, "body": messageBody])
+        let (data, status) = try await sendWithFailover(path: "/api/push/test", method: "POST", body: body, timeout: 15)
+        guard status == 200 else { throw mapFailure(status, data) }
+        struct Resp: Codable { let success: Bool }
+        return try decode(Resp.self, from: data).success
     }
 
     public func listSkills() async throws -> [DesktopSkillSummary] {
@@ -1692,6 +2202,7 @@ public final class DesktopLink {
         struct Detail: Codable { let detail: String }
         let detail = (try? JSONDecoder().decode(Detail.self, from: data))?.detail
             ?? String(data: data.prefix(200), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if status == 409 { return .conflict(detail) }
         if status == 0 { return .unreachable("无响应") }
         return .http(status, detail)
     }
@@ -1858,6 +2369,10 @@ public final class DesktopManager {
     public func link(for desktop: PairedDesktop) -> DesktopLink {
         if let existing = links[desktop.id] { return existing }
         let created = DesktopLink(transport: transport, store: SingleConfigStore(config: desktop.link), deviceName: deviceName)
+        let desktopID = desktop.id
+        created.onConfigChanged = { [weak self] updated in
+            self?.updateConfig(desktopID, updated)
+        }
         links[desktop.id] = created
         return created
     }
@@ -1873,7 +2388,9 @@ public final class DesktopManager {
         let target = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !target.isEmpty else { return nil }
         return desktops.first {
-            $0.link.serverURL.host?.lowercased() == target || $0.name.lowercased() == target
+            $0.link.serverURL.host?.lowercased() == target
+                || $0.link.candidateURLs.contains { $0.host?.lowercased() == target }
+                || $0.name.lowercased() == target
         }
     }
 
@@ -2285,6 +2802,38 @@ public struct DesktopMessage: Codable, Equatable, Sendable, Identifiable {
 
     /// Agent replies are the ones worth showing on the phone.
     public var isAssistant: Bool { role == "assistant" }
+
+    /// 0.22.3 visual tool output envelope (`role == "user"` carrying
+    /// `Visual output returned by tool \`<name>\`. Inspect it directly.` + image block).
+    public var visualToolName: String? {
+        guard role == "user" else { return nil }
+        let text = displayContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "Visual output returned by tool `"
+        let suffix = "`. Inspect it directly."
+        guard text.hasPrefix(prefix), text.hasSuffix(suffix) else { return nil }
+        let start = text.index(text.startIndex, offsetBy: prefix.count)
+        let end = text.index(text.endIndex, offsetBy: -suffix.count)
+        guard start < end else { return nil }
+        let tool = String(text[start..<end])
+        return tool.contains("\n") ? nil : tool
+    }
+
+    public var isVisualToolOutput: Bool { visualToolName != nil }
+
+    /// Parsed status for persisted `role == "tool_confirm"` audit rows.
+    public var toolConfirmStatus: String? {
+        guard role == "tool_confirm",
+              let data = content.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return json["status"] as? String
+    }
+
+    public var toolConfirmSummary: String? {
+        guard role == "tool_confirm",
+              let data = content.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return json["args_summary"] as? String
+    }
 
     /// Multimodal messages persisted with `images` come back from `/messages` with
     /// `content` serialised as a JSON array of `{"type":"text","text":...}` and

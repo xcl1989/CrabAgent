@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time as _time
 
+from crabagent.core.agent import subagent_limit
 from crabagent.core.agent.tools.registry import registry
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,8 @@ async def delegate_task(agent_name: str, task: str, options: dict | None = None,
         return "Error: agent delegation requires an active session"
     from crabagent.core.agent.agents import spawn_sub_agent
 
-    return await spawn_sub_agent(agent_name, task, context, options=options or None)
+    async with subagent_limit.gate.slot():
+        return await spawn_sub_agent(agent_name, task, context, options=options or None)
 
 
 @registry.register(
@@ -150,7 +152,8 @@ async def handoff_to(agent_name: str, context_summary: str, context=None) -> str
         return "Error: agent handoff requires an active session"
     from crabagent.core.agent.agents import spawn_sub_agent
 
-    return await spawn_sub_agent(agent_name, context_summary, context, include_history=True)
+    async with subagent_limit.gate.slot():
+        return await spawn_sub_agent(agent_name, context_summary, context, include_history=True)
 
 
 @registry.register(
@@ -226,7 +229,8 @@ async def request_help(agent_name: str, question: str, context=None) -> str:
         return "Error: cannot request help (maximum nesting depth reached)"
     from crabagent.core.agent.agents import spawn_sub_agent
 
-    return await spawn_sub_agent(agent_name, question, context)
+    async with subagent_limit.gate.slot():
+        return await spawn_sub_agent(agent_name, question, context)
 
 
 @registry.register(
@@ -337,6 +341,10 @@ async def run_pipeline(steps: list[dict], context=None) -> str:
     pipeline_started = _time.time()
 
     async def _run_step(sid: str):
+        async with subagent_limit.gate.slot():
+            return await _execute_step(sid)
+
+    async def _execute_step(sid: str):
         step = step_map[sid]
         dep_context = ""
         for dep_id in sorted(deps[sid]):

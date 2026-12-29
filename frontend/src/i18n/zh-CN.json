@@ -20,6 +20,7 @@
   "nav": {
     "collaboration": "项目协作",
     "chat": "对话",
+    "apps": "工作台",
     "browser": "协作浏览器",
     "agents": "Agent 团队",
     "calendar": "日历",
@@ -848,6 +849,8 @@
     "defaultModel": "默认 LLM 模型",
     "defaultModelDesc": "邮件处理、定时任务等自动化流程未指定模型时使用的默认模型。",
     "defaultModelPlaceholder": "gpt-4o",
+    "concurrency": "子代理最大并发数",
+    "concurrencyHelp": "所有会话的前台和后台子代理共享此上限，默认 4 个。保存后立即生效，调低上限不会中断运行中的任务。",
     "subAgentMapTitle": "子 Agent 模型映射",
     "subAgentMapDesc": "当主 Agent 使用左侧模型委派子任务时，子 Agent 自动切换为右侧模型（可跨 Provider，用于成本控制）。未命中的组合走默认链。",
     "subAgentMapAdd": "添加映射",

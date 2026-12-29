@@ -34,6 +34,7 @@ export interface SettingsValues {
   web_proxy: string;
   llm_proxy: string;
   browser_proxy: string;
+  sub_agent_concurrency: string;
   sub_agent_model_map: string;
   conversation_history_tool_enabled: string;
 }
@@ -52,6 +53,7 @@ function normalizeSettings(raw: Record<string, string>): SettingsValues {
     web_proxy: raw.web_proxy || "",
     llm_proxy: raw.llm_proxy || "",
     browser_proxy: raw.browser_proxy || "",
+    sub_agent_concurrency: raw.sub_agent_concurrency || "4",
     sub_agent_model_map: raw.sub_agent_model_map || "",
     conversation_history_tool_enabled: raw.conversation_history_tool_enabled || "false",
   };

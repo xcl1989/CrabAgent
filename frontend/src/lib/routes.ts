@@ -1,4 +1,5 @@
 export type PageId =
+  | "apps"
   | "chat"
   | "browser"
   | "agents"
@@ -10,6 +11,7 @@ export type PageId =
 
 export const PAGE_IDS: readonly PageId[] = [
   "chat",
+  "apps",
   "browser",
   "agents",
   "memory",

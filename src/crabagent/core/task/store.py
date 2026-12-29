@@ -202,6 +202,8 @@ async def update_task(
     db: AsyncSession,
     task_id: int,
     user_id: int,
+    *,
+    expected_updated_at: datetime.datetime | None = None,
     **kwargs,
 ) -> dict | None:
     allowed = {
@@ -241,6 +243,10 @@ async def update_task(
         if current and not current.get("started_at"):
             updates["started_at"] = now
     stmt = update(Task).where(Task.id == task_id, Task.user_id == user_id).values(**updates)
+    if expected_updated_at is not None:
+        stmt = stmt.where(
+            Task.updated_at == expected_updated_at, Task.owner_type == "human", Task.active_run_id.is_(None)
+        )
     result = await db.execute(stmt)
     if result.rowcount == 0:
         return None

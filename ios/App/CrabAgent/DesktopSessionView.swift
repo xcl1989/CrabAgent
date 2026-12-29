@@ -73,6 +73,11 @@ struct DesktopSessionView: View {
     @State private var initialScrollTask: _Concurrency.Task<Void, Never>?
     @State private var sseConnected = false
     @State private var sseGeneration = 0
+    @State private var network = NetworkPathObserver.shared
+    @State private var showingOutline = false
+    @State private var outlinePoints: [DesktopOutlinePoint] = []
+    @State private var loadingOutline = false
+    @State private var pendingJumpMessageID: Int?
     @State private var recorder = VoiceRecorder()
     @State private var dictationBaseDraft = ""
     @FocusState private var composerFocused: Bool
@@ -183,7 +188,7 @@ struct DesktopSessionView: View {
     }
 
     private static func isRenderable(_ msg: DesktopMessage) -> Bool {
-        if msg.role == "user" || msg.role == "tool" { return true }
+        if msg.role == "user" || msg.role == "tool" || msg.role == "tool_confirm" { return true }
         return msg.isAssistant && (!msg.displayContent.isEmpty || !(msg.reasoningContent ?? "").isEmpty)
     }
 
@@ -323,6 +328,13 @@ struct DesktopSessionView: View {
                         }
                     }
                 }
+                .onChange(of: pendingJumpMessageID) { _, targetID in
+                    guard let targetID else { return }
+                    pendingJumpMessageID = nil
+                    _Concurrency.Task {
+                        await jumpToMessage(id: targetID, proxy: proxy)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if hasDoneInitialScroll && !isPerformingInitialScroll && !isNearBottom && (!messages.isEmpty || isStreaming) {
                         Button {
@@ -406,9 +418,19 @@ struct DesktopSessionView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showingOutline = true
+                    _Concurrency.Task { await loadOutline() }
+                } label: {
+                    Image(systemName: "list.bullet.indent")
+                }
+                .accessibilityLabel("会话大纲")
+                .disabled(loading)
+
                 Button {
                     _Concurrency.Task {
+                        await link.probe()
                         await loadInitialData()
                         sseGeneration &+= 1
                     }
@@ -420,6 +442,17 @@ struct DesktopSessionView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) { topControlStrip }
+        .sheet(isPresented: $showingOutline) {
+            DesktopOutlineSheet(
+                points: outlinePoints,
+                loading: loadingOutline,
+                onRefresh: { _Concurrency.Task { await loadOutline() } },
+                onSelect: { point in
+                    showingOutline = false
+                    pendingJumpMessageID = point.id
+                }
+            )
+        }
         .sheet(isPresented: $showingModelPicker) {
             DesktopModelPickerSheet(
                 link: link,
@@ -471,7 +504,17 @@ struct DesktopSessionView: View {
             }
         }
         .task {
+            network.start()
             await loadInitialData()
+        }
+        .onChange(of: network.pathRevision) { _, _ in
+            guard scenePhase == .active else { return }
+            _Concurrency.Task {
+                await link.probe()
+                await loadMessages()
+                await refreshPendingRequests()
+                sseGeneration &+= 1
+            }
         }
         .task(id: "\(sseGeneration)-\(scenePhase == .active)") {
             guard scenePhase == .active else {
@@ -1134,6 +1177,32 @@ struct DesktopSessionView: View {
         }
     }
 
+    private func loadOutline() async {
+        loadingOutline = true
+        defer { loadingOutline = false }
+        let branch = history.branch.isEmpty ? nil : history.branch
+        if let fetched = try? await link.sessionOutline(sessionID: session.sessionID, branch: branch) {
+            outlinePoints = fetched
+        }
+    }
+
+    private func jumpToMessage(id targetID: Int, proxy: ScrollViewProxy) async {
+        // Auto-paginate older history pages if the target turn isn't loaded yet.
+        var attempts = 0
+        while !messages.contains(where: { $0.id == targetID }), history.hasMore, attempts < 8 {
+            attempts += 1
+            loadingOlder = true
+            let loaded = (try? await history.loadOlder(using: link, sessionID: session.sessionID)) ?? false
+            loadingOlder = false
+            if !loaded { break }
+        }
+        isNearBottom = false
+        try? await _Concurrency.Task.sleep(for: .milliseconds(60))
+        withAnimation(.easeOut(duration: 0.25)) {
+            proxy.scrollTo(targetID, anchor: .top)
+        }
+    }
+
     private func decideInline(_ request: DesktopRequest, decision: DesktopLink.Decision, answer: String) async -> String? {
         do {
             try await link.decide(request, decision: decision, answer: answer)
@@ -1141,6 +1210,11 @@ struct DesktopSessionView: View {
             await link.refresh()
             return nil
         } catch let e as DesktopLinkError {
+            if case .conflict = e {
+                pendingRequests.removeAll { $0.requestKey == request.requestKey }
+                await refreshPendingRequests()
+                await loadMessages()
+            }
             return e.message
         } catch {
             return error.localizedDescription
@@ -1275,11 +1349,19 @@ struct DesktopSessionView: View {
                     }
                 }
                 coalescer.flush()
+            } catch DesktopLinkError.unauthorized {
+                coalescer.flush()
+                sseConnected = false
+                error = DesktopLinkError.unauthorized.message
+                return
             } catch {
                 coalescer.flush()
                 if _Concurrency.Task.isCancelled { return }
             }
             sseConnected = false
+            if (link.config?.candidateURLs.count ?? 0) > 1 {
+                await link.probe()
+            }
             attempt = min(attempt + 1, 5)
             let delay = min(20.0, pow(2.0, Double(attempt)))
             try? await _Concurrency.Task.sleep(for: .seconds(delay))
@@ -1949,7 +2031,48 @@ private struct DesktopMessageRow: View {
     }
 
     var body: some View {
-        if message.role == "user" {
+        if let visualTool = message.visualToolName {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.caption2)
+                        .foregroundStyle(.teal)
+                    Text("工具视觉输出 · \(visualTool)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if message.hasImages == true {
+                    if let imgs = images, !imgs.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 140, height: 100)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
+                                        )
+                                }
+                            }
+                        }
+                    } else {
+                        Label("正在加载视觉预览…", systemImage: "photo")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .task(id: message.id) {
+                await loadImagesIfNeeded()
+            }
+        } else if message.role == "user" {
             HStack {
                 Spacer(minLength: 48)
                 VStack(alignment: .trailing, spacing: 6) {
@@ -1997,6 +2120,27 @@ private struct DesktopMessageRow: View {
             .task(id: message.id) {
                 await loadImagesIfNeeded()
             }
+        } else if message.role == "tool_confirm" {
+            let status = message.toolConfirmStatus ?? "pending"
+            let (icon, label, tint): (String, String, Color) = {
+                switch status {
+                case "approved": return ("checkmark.shield.fill", "已批准", .green)
+                case "denied": return ("xmark.shield.fill", "已拒绝", .orange)
+                default: return ("hand.raised.fill", "等待确认", .orange)
+                }
+            }()
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption2)
+                    .foregroundStyle(tint)
+                Text("\(label)：\(message.name ?? "操作")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(tint.opacity(0.1), in: Capsule())
         } else if message.role == "tool" {
             HStack(spacing: 6) {
                 Image(systemName: "wrench.and.screwdriver")
@@ -2135,5 +2279,81 @@ private struct DesktopMessageRow: View {
             try? await _Concurrency.Task.sleep(for: .seconds(1.5))
             copied = false
         }
+    }
+}
+
+// MARK: - Conversation Outline Sheet (0.22.3 /outline)
+
+private struct DesktopOutlineSheet: View {
+    let points: [DesktopOutlinePoint]
+    let loading: Bool
+    let onRefresh: () -> Void
+    let onSelect: (DesktopOutlinePoint) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading && points.isEmpty {
+                    ProgressView("正在加载会话大纲…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if points.isEmpty {
+                    ContentUnavailableView(
+                        "暂无大纲记录",
+                        systemImage: "list.bullet.indent",
+                        description: Text("对话轮次会显示在这里，方便快速跳转；若桌面端版本低于 0.22.3 则暂不可用。")
+                    )
+                } else {
+                    List {
+                        ForEach(Array(points.enumerated()), id: \.element.id) { idx, point in
+                            Button {
+                                onSelect(point)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        Text("#\(idx + 1)")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(.teal)
+                                        Text(point.preview.isEmpty ? "（图片提问）" : point.preview)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                    }
+                                    HStack(spacing: 10) {
+                                        if point.toolCalls > 0 {
+                                            Label("\(point.toolCalls) 次工具", systemImage: "wrench")
+                                        }
+                                        if point.visualOutputs > 0 {
+                                            Label("\(point.visualOutputs) 张视觉输出", systemImage: "photo")
+                                        }
+                                        if let elapsed = point.elapsed, elapsed > 0 {
+                                            Label(String(format: "%.1fs", elapsed), systemImage: "clock")
+                                        } else if point.iterations > 0 {
+                                            Label("\(point.iterations) 步", systemImage: "arrow.triangle.2.circlepath")
+                                        }
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                }
+                                .padding(.vertical, 3)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("会话时间线")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { onRefresh() } label: { Image(systemName: "arrow.clockwise") }
+                        .disabled(loading)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }

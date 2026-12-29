@@ -448,6 +448,10 @@ struct DesktopTaskView: View {
             }
             return nil
         } catch let e as DesktopLinkError {
+            if case .conflict = e {
+                await refreshPendingRequests()
+                await load()
+            }
             return e.message
         } catch {
             return error.localizedDescription

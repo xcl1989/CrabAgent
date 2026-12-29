@@ -8,6 +8,7 @@ import {
   Coins,
   FolderGit2,
   FolderOpen,
+  LayoutDashboard,
   ListTodo,
   MessageSquare,
   Moon,
@@ -200,6 +201,7 @@ export function CommandPalette({ open, workspace, onClose, onNavigate, onAction 
 
     const nav: PaletteItem[] = [
       { id: "nav:chat", section: t("commandPalette.navigation", "页面导航"), label: t("nav.chat"), keywords: "chat 对话", icon: <MessageSquare size={14} />, run: () => exec(() => onNavigate("chat")) },
+      { id: "nav:apps", section: t("commandPalette.navigation", "页面导航"), label: t("nav.apps"), keywords: "apps workbench dashboard 工作台 看板", icon: <LayoutDashboard size={14} />, run: () => exec(() => onNavigate("apps")) },
       { id: "nav:browser", section: t("commandPalette.navigation", "页面导航"), label: t("nav.browser"), keywords: "browser 协作浏览器", icon: <PanelTop size={14} />, run: () => exec(() => onNavigate("browser")) },
       { id: "nav:agents", section: t("commandPalette.navigation", "页面导航"), label: t("nav.agents"), keywords: "agents 智能体", icon: <Users size={14} />, run: () => exec(() => onNavigate("agents")) },
       { id: "nav:memory", section: t("commandPalette.navigation", "页面导航"), label: t("nav.memory"), keywords: "memory 记忆", icon: <Brain size={14} />, run: () => exec(() => onNavigate("memory")) },

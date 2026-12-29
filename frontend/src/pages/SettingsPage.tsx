@@ -114,6 +114,7 @@ function AdminSettings() {
   const [webProxy, setWebProxy] = useState("");
   const [llmProxy, setLlmProxy] = useState("");
   const [browserProxy, setBrowserProxy] = useState("");
+  const [concurrency, setConcurrency] = useState("4");
   const [subAgentMapRows, setSubAgentMapRows] = useState<ModelMapRow[]>([]);
   const [conversationHistoryEnabled, setConversationHistoryEnabled] = useState(false);
   const [seeded, setSeeded] = useState(false);
@@ -132,6 +133,7 @@ function AdminSettings() {
     setWebProxy(settings.web_proxy);
     setLlmProxy(settings.llm_proxy);
     setBrowserProxy(settings.browser_proxy);
+    setConcurrency(settings.sub_agent_concurrency || "4");
     setSubAgentMapRows(parseModelMap(settings.sub_agent_model_map));
     setConversationHistoryEnabled(settings.conversation_history_tool_enabled === "true");
     setSeeded(true);
@@ -168,6 +170,7 @@ function AdminSettings() {
       data.web_proxy = webProxy;
       data.llm_proxy = llmProxy;
       data.browser_proxy = browserProxy;
+      if (concurrency !== (settings?.sub_agent_concurrency || "4")) data.sub_agent_concurrency = concurrency;
       data.sub_agent_model_map = serializeModelMap(subAgentMapRows);
       data.conversation_history_tool_enabled = String(conversationHistoryEnabled);
       await settingsApi.updateSettings(data);
@@ -180,6 +183,7 @@ function AdminSettings() {
         web_proxy: webProxy,
         llm_proxy: llmProxy,
         browser_proxy: browserProxy,
+        sub_agent_concurrency: concurrency,
         sub_agent_model_map: data.sub_agent_model_map,
         conversation_history_tool_enabled: data.conversation_history_tool_enabled,
       });
@@ -285,7 +289,8 @@ function AdminSettings() {
   ];
 
   const dirty: Partial<Record<SettingsTab, boolean>> = {
-    general: defaultModel !== settings.default_model ||
+    general: concurrency !== (settings.sub_agent_concurrency || "4") ||
+      defaultModel !== settings.default_model ||
       defaultModelProvider !== (settings.default_model_provider || resolveProviderForModel(providerModels, settings.default_model)) ||
       serializeModelMap(subAgentMapRows) !== serializeModelMap(parseModelMap(settings.sub_agent_model_map)),
     network: globalProxy !== settings.proxy || webProxy !== settings.web_proxy ||
@@ -374,6 +379,20 @@ function AdminSettings() {
                 </div>
 
                 <LinkUpdatePanel />
+
+                <div className="flex items-start justify-between gap-4 pt-5 border-t border-[var(--border)]">
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="sub-agent-limit" className="text-sm font-semibold">{t("settingsPage.concurrency")}</label>
+                    <p id="sub-agent-limit-help" className="text-xs leading-relaxed text-[var(--text-tertiary)]">
+                      {t("settingsPage.concurrencyHelp")}
+                    </p>
+                  </div>
+                  <select id="sub-agent-limit" aria-describedby="sub-agent-limit-help" value={concurrency}
+                    onChange={e => setConcurrency(e.target.value)}
+                    className="shrink-0 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-3 py-2 text-sm tabular-nums">
+                    {Array.from({ length: 32 }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
+                  </select>
+                </div>
 
                 {/* Sub-Agent Model Map */}
                 <div className="flex flex-col gap-2 pt-5 border-t border-[var(--border)]">

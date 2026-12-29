@@ -738,3 +738,192 @@ private let tasksJSON = """
     let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
     #expect(payload["lock_screen"] as? Bool == true)
 }
+
+@Test @MainActor func decisionCarriesResourceVersionAndHandles409Conflict() async throws {
+    let t = StubTransport()
+    let versionedReqs = """
+    {"requests":[{"id":1,"request_key":"req_v1","task_id":10,"request_type":"approval","operation":"tool:workbench_bash_source","title":"审核脚本","risk_level":"high","resource_version":"sha256-abc","display_payload":{"args":{"script":"echo hi"}}}]}
+    """
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/task-requests", 200, versionedReqs),
+        ("/api/tasks", 200, "[]"),
+        ("/req_v1/approve", 409, #"{"detail":"该请求已由其他设备处理或过期"}"#),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    await link.refresh()
+    let req = try #require(link.requests.first)
+    #expect(req.resourceVersion == "sha256-abc")
+    #expect(req.parsedDetail.actionBadge == "工作台脚本")
+    #expect(req.parsedDetail.codePreview == "echo hi")
+
+    do {
+        try await link.decide(req, decision: .approve)
+        Issue.record("expected 409 conflict")
+    } catch DesktopLinkError.conflict(let detail) {
+        #expect(detail.contains("其他设备"))
+    }
+    // Stale request is removed locally on 409 conflict.
+    #expect(link.requests.isEmpty)
+    let call = try #require(t.calls.last { $0.path.hasSuffix("/req_v1/approve") })
+    let bodyData = try #require(call.body)
+    let sent = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: String])
+    #expect(sent["resource_version"] == "sha256-abc")
+}
+
+@Test @MainActor func refreshUsesAggregatedDashboardWhenAvailable() async throws {
+    let t = StubTransport()
+    let dashboardJSON = """
+    {
+      "requests": [{"id":3,"request_key":"req_dash","task_id":20,"request_type":"approval","title":"部署","risk_level":"medium"}],
+      "running": [{"session_id":"s_live","model":"glm-5","status":"running","elapsed":12.5,"workspace":"/tmp","title":"修 bug"}],
+      "tasks": [{"id":20,"title":"修 bug","status":"in_progress","source":"mobile"}],
+      "sessions": [{"session_id":"s_live","title":"修 bug","workspace":"/tmp","model":"glm-5"}],
+      "curtain": {"active":true,"remainingSeconds":600,"trippedReason":""},
+      "errors": []
+    }
+    """
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/mobile/dashboard", 200, dashboardJSON),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+    await link.refresh()
+
+    #expect(link.requests.map(\.requestKey) == ["req_dash"])
+    #expect(link.runningAgents.count == 1)
+    #expect(link.runningAgents.first?.sessionID == "s_live")
+    #expect(link.tasks.map(\.id) == [20])
+    #expect(link.sessions.map(\.sessionID) == ["s_live"])
+    #expect(link.curtainStatus?.active == true)
+    // Used single dashboard roundtrip instead of falling back to separate /api/tasks.
+    #expect(t.calls.contains { $0.path.hasSuffix("/api/mobile/dashboard") })
+    #expect(!t.calls.contains { $0.path.hasSuffix("/api/tasks") })
+}
+
+@Test @MainActor func sessionOutlineAndVisualToolOutputEnvelope() async throws {
+    let t = StubTransport()
+    let outlineJSON = """
+    [{"id":101,"sequence":1,"created_at":"2026-12-29T01:00:00","preview":"帮我查日志","reply_chars":420,"visual_outputs":1,"tool_calls":3,"result_chars":800,"iterations":2,"elapsed":4.6}]
+    """
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/sessions/s1/outline", 200, outlineJSON),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+
+    let points = try await link.sessionOutline(sessionID: "s1")
+    #expect(points.count == 1)
+    #expect(points[0].preview == "帮我查日志")
+    #expect(points[0].visualOutputs == 1)
+    #expect(points[0].toolCalls == 3)
+    #expect(points[0].elapsed == 4.6)
+
+    let visualMsg = DesktopMessage(
+        id: 202,
+        role: "user",
+        content: #"[{"type":"text","text":"Visual output returned by tool `macos_capture`. Inspect it directly."},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}]"#,
+        hasImages: true
+    )
+    #expect(visualMsg.isVisualToolOutput)
+    #expect(visualMsg.visualToolName == "macos_capture")
+
+    let normalUser = DesktopMessage(id: 203, role: "user", content: "看一下截图")
+    #expect(!normalUser.isVisualToolOutput)
+    #expect(normalUser.visualToolName == nil)
+}
+
+@Test @MainActor func pushStatusConfigUpdateAndTest() async throws {
+    let t = StubTransport()
+    let pushJSON = """
+    {
+      "enabled": true,
+      "provider": "bark",
+      "deep_link_base": "https://mac.example.ts.net",
+      "deep_link_target": "native",
+      "native_scheme": "crabagent",
+      "notify_task_done": true,
+      "notify_task_waiting": true,
+      "notify_schedule_result": true,
+      "notify_email_summary": false,
+      "sound": "minuet",
+      "time_sensitive": true,
+      "configured": true,
+      "config": {"bark_server":"https://api.day.app","bark_device_key":"•••abcd"},
+      "saved_at": "2026-12-29T01:00:00"
+    }
+    """
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/push/status", 200, pushJSON),
+        ("/api/push/config", 200, #"{"success":true}"#),
+        ("/api/push/test", 200, #"{"success":true}"#),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+
+    let status = try await link.fetchPushStatus()
+    #expect(status.enabled)
+    #expect(status.usesNativeAppLinks)
+    #expect(status.barkDeviceKeyMasked == "•••abcd")
+
+    let updated = try await link.updatePushConfig(.init(enabled: true, deepLinkTarget: "native", nativeScheme: "crabagent"))
+    #expect(updated.usesNativeAppLinks)
+
+    let ok = try await link.sendPushTest()
+    #expect(ok)
+}
+
+@Test @MainActor func probePersistsFailoverToDesktopManagerAndMatchesCandidateHost() async throws {
+    let lan = URL(string: "http://192.168.1.20:5210")!
+    let ts = URL(string: "https://mac.example.ts.net")!
+    final class FailoverTransport: DesktopTransport, @unchecked Sendable {
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            if request.url?.host == "192.168.1.20" {
+                throw URLError(.cannotConnectToHost)
+            }
+            return (Data("{}".utf8), 200)
+        }
+    }
+    let suite = UserDefaults(suiteName: "test-failover-\(UUID().uuidString)")!
+    let manager = DesktopManager(transport: FailoverTransport(), store: DefaultsDesktopManagerStore(defaults: suite))
+    let cfg = DesktopLinkConfig(
+        serverURL: lan, serverURLs: [lan, ts], token: "tok", deviceID: 1, deviceName: "iPhone", defaultWorkspace: "/tmp"
+    )
+    let added = manager.add(name: "MacBook", config: cfg)
+    // Host lookup should match alternate Tailscale candidate even while LAN is active.
+    #expect(manager.desktop(matchingHost: "mac.example.ts.net")?.id == added.id)
+
+    let link = manager.link(for: added)
+    await link.probe()
+    #expect(link.reachability == .reachable)
+    #expect(link.config?.serverURL == ts)
+    #expect(link.activeTransportLabel == "Tailscale")
+    #expect(link.latencyMs != nil)
+    // Failover URL change must be persisted back into DesktopManager.
+    #expect(manager.active?.link.serverURL == ts)
+
+    let allResults = await link.probeAllCandidates()
+    #expect(allResults.count == 2)
+    #expect(allResults.first(where: { $0.url == ts })?.reachable == true)
+    #expect(allResults.first(where: { $0.url == lan })?.reachable == false)
+}
+
+@Test @MainActor func networkPathObserverDebouncesTransitions() {
+    let obs = NetworkPathObserver()
+    obs.applySnapshot(satisfied: true, interface: .wifi, hasTunnel: false, debounceMs: 0)
+    #expect(obs.pathRevision == 0) // initial snapshot does not bump
+    obs.applySnapshot(satisfied: true, interface: .wifi, hasTunnel: false, debounceMs: 0)
+    #expect(obs.pathRevision == 0) // unchanged snapshot does not bump
+    obs.applySnapshot(satisfied: true, interface: .cellular, hasTunnel: true, debounceMs: 0)
+    #expect(obs.pathRevision == 1)
+    #expect(obs.interface == .cellular)
+    #expect(obs.hasTunnel == true)
+}

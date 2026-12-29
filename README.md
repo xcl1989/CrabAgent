@@ -52,6 +52,14 @@ playwright install chromium
 
 The Web server listens on `0.0.0.0:5210` by default and may be reachable from other devices. Review authentication, network access, and firewall settings before remote use.
 
+### Workbench and personal apps (0.22.4)
+
+- **Open apps directly**: Workbench honors a pinned dashboard, otherwise opening the most recent personal app when available. Enter the studio only to edit. Start independently or create a copy linked to an existing live dashboard.
+- **Follow up on metrics**: Combine live metrics, trends, goals and local records across pages. Select a ranking to filter related local records, not underlying contract data. Expand metric details to inspect how a value was computed.
+- **Edit in chat**: Preview layout and field changes, confirm writes and restore past configurations without rolling back records. Live references are revision-bound; review them if the source layout changes.
+
+Upgrade with `python -m pip install -U crabagent==0.22.4` and restart the service. Existing databases do not need rebuilding. Standalone desktop installations require a separate update.
+
 ### Conversation navigation, usage analytics and local file links (0.22.3)
 
 - **Revisit a question.** In Chat or Work Mode, hover over a dot on the right to preview a question and click to jump. On narrow screens, tap the timeline icon. The gap below a dot estimates relative output and tool activity, not time or cost. Browse in either direction, then return to your previous position or the latest messages.

@@ -298,8 +298,9 @@ struct CrabShortcuts: AppShortcutsProvider {
 
 
 /// `crabagent://pair?code=…` (a scanned QR opened via URL),
-/// `crabagent://task/<id>?request=…&desktop=…` / `crabagent://task?id=…&request=…`
-/// and `crabagent://request/<key>?desktop=…` (notification taps).
+/// `crabagent://task/<id>?request=…&session=…&desktop=…` / `crabagent://task?id=…&request=…`,
+/// `crabagent://session/<id>?desktop=…`,
+/// and `crabagent://request/<key>?session=…&desktop=…` (notification taps).
 enum DesktopLinkInbox: Sendable {
     static let didReceive = Notification.Name("com.crabagent.ios.desktopLinkInbox.didReceive")
     nonisolated(unsafe) static var pending: Pending?
@@ -308,6 +309,7 @@ enum DesktopLinkInbox: Sendable {
     struct Pending: Equatable, Sendable {
         var requestKey: String?
         var taskID: Int?
+        var sessionID: String?
         var desktopHost: String?
         var token: Int
     }
@@ -333,6 +335,7 @@ enum DesktopLinkInbox: Sendable {
             pending = .init(
                 requestKey: items.first(where: { $0.name == "request" })?.value,
                 taskID: idFromPath ?? idFromQuery,
+                sessionID: items.first(where: { $0.name == "session" || $0.name == "session_id" })?.value,
                 desktopHost: items.first(where: { $0.name == "desktop" })?.value,
                 token: revision
             )
@@ -344,6 +347,19 @@ enum DesktopLinkInbox: Sendable {
             pending = .init(
                 requestKey: key,
                 taskID: items.first(where: { $0.name == "task" || $0.name == "id" })?.value.flatMap(Int.init),
+                sessionID: items.first(where: { $0.name == "session" || $0.name == "session_id" })?.value,
+                desktopHost: items.first(where: { $0.name == "desktop" })?.value,
+                token: revision
+            )
+            NotificationCenter.default.post(name: didReceive, object: nil)
+            return true
+        case "session":
+            let sid = pathParts.first ?? items.first(where: { $0.name == "id" || $0.name == "session" })?.value
+            revision &+= 1
+            pending = .init(
+                requestKey: nil,
+                taskID: nil,
+                sessionID: sid,
                 desktopHost: items.first(where: { $0.name == "desktop" })?.value,
                 token: revision
             )
@@ -354,6 +370,7 @@ enum DesktopLinkInbox: Sendable {
             pending = .init(
                 requestKey: nil,
                 taskID: nil,
+                sessionID: items.first(where: { $0.name == "session" || $0.name == "session_id" })?.value,
                 desktopHost: items.first(where: { $0.name == "desktop" })?.value,
                 token: revision
             )

@@ -663,3 +663,25 @@ async def test_files_upload_handles_duplicate_names_without_conflict(db, tmp_pat
     paths = [Path(r["path"]) for r in (r1, r2, r3)]
     assert len(set(paths)) == 3
     assert [p.read_bytes() for p in paths] == [b"v1", b"v2", b"v3"]
+
+
+def test_native_deep_links_include_desktop_host_and_session():
+    from crabagent.core.push import desktop_deep_link
+
+    native = PushConfig(deep_link_base="https://mac.tail.ts.net/", deep_link_target="native", native_scheme="crabagent")
+    assert (
+        request_deep_link(native, "req_1", session_id="sess_9", desktop_host="mac.tail.ts.net")
+        == "crabagent://task?request=req_1&session=sess_9&desktop=mac.tail.ts.net"
+    )
+    assert (
+        task_deep_link(native, "42", desktop_host="mac.tail.ts.net")
+        == "crabagent://task?id=42&desktop=mac.tail.ts.net"
+    )
+    assert (
+        desktop_deep_link(native, desktop_host="mac.tail.ts.net")
+        == "crabagent://desktop?desktop=mac.tail.ts.net"
+    )
+    assert desktop_deep_link(native) == "crabagent://desktop"
+
+    web = PushConfig(deep_link_base="https://mac.tail.ts.net/", deep_link_target="web")
+    assert desktop_deep_link(web, desktop_host="mac.tail.ts.net") == "https://mac.tail.ts.net/#/m"

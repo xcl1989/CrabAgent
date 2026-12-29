@@ -1,0 +1,1 @@
+"""Declarative personal application contracts."""

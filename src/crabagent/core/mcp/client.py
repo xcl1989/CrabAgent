@@ -73,6 +73,7 @@ class McpToolInfo:
     description: str
     input_schema: dict[str, Any]
     server_name: str
+    read_only: bool = False
 
 
 class McpConnection:
@@ -168,6 +169,7 @@ class McpConnection:
                 description=t.description or "",
                 input_schema=_get_schema(t),
                 server_name=self.config.name,
+                read_only=getattr(getattr(t, "annotations", None), "readOnlyHint", None) is True,
             )
             for t in result.tools
         ]

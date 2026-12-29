@@ -20,6 +20,7 @@
   "nav": {
     "collaboration": "Collaboration",
     "chat": "Chat",
+    "apps": "Workbench",
     "browser": "Browser",
     "agents": "Agents",
     "calendar": "Calendar",
@@ -848,6 +849,8 @@
     "defaultModel": "Default LLM Model",
     "defaultModelDesc": "Used by email processing, scheduled tasks, and other automated workflows when no model is specified.",
     "defaultModelPlaceholder": "gpt-4o",
+    "concurrency": "Maximum concurrent sub-agents",
+    "concurrencyHelp": "Foreground and background sub-agents share this limit across sessions. Defaults to 4. Saving applies immediately without interrupting running tasks.",
     "subAgentMapTitle": "Sub-Agent Model Mapping",
     "subAgentMapDesc": "When the main agent delegates using the left model, the sub-agent switches to the right model (cross-provider allowed, for cost control). Unmatched combos fall through to the default chain.",
     "subAgentMapAdd": "Add mapping",

@@ -49,6 +49,16 @@ describe("mobile interaction flows", () => {
     expect(container.querySelector(".settings-nav")).toBeNull();
     window.history.replaceState({}, "", "#/settings");
   });
+  it("saves the shared sub-agent concurrency limit", async () => {
+    await render(<SettingsPage />);
+    await value(container.querySelector("select")!, "general");
+    const limit = container.querySelector<HTMLSelectElement>("#sub-agent-limit")!;
+    expect(limit.value).toBe("4");
+    await value(limit, "12");
+    await click(button("settingsPage.save"));
+    expect(mocks.save).toHaveBeenCalledWith(expect.objectContaining({ sub_agent_concurrency: "12" }));
+    expect(mocks.cache).toHaveBeenCalledWith(expect.objectContaining({ sub_agent_concurrency: "12" }));
+  });
   it("switches settings categories, retains edits and saves them", async () => {
     await render(<SettingsPage />);
     const select = container.querySelector("select")!;

@@ -14,6 +14,7 @@ import { pageFromHash as parsePageFromHash, type PageId } from "./lib/routes";
 
 
 
+import WorkbenchHost from './pages/WorkbenchHost';
 const AgentsPage = lazy(() => import("./pages/AgentsPage"));
 const MemoryPage = lazy(() => import("./pages/MemoryPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
@@ -402,6 +403,10 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
         </div>
         {page === "browser" && null}
         <Suspense fallback={<div role="status" className="m-4 animate-pulse">…</div>}>
+          {page === "apps" && <div className="absolute inset-0"><WorkbenchHost onAsk={(text) => {
+            handleNavigate("chat");
+            window.dispatchEvent(new CustomEvent("workbench-draft", { detail: text }));
+          }} /></div>}
           {page === "agents" && <div className="absolute inset-0"><AgentsPage initialAgent={agentToOpen} /></div>}
           {page === "memory" && <div className="absolute inset-0"><MemoryPage /></div>}
           {page === "usage" && <div className="absolute inset-0"><UsagePage /></div>}

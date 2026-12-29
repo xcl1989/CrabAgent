@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "PushConfig",
+    "desktop_deep_link",
     "request_deep_link",
     "task_deep_link",
     "PushNotification",
@@ -80,7 +81,8 @@ async def notify_request_created(
         "human_step": "人工步骤",
         "review": "结果确认",
     }.get(request_type, "请求")
-    url = request_deep_link(cfg, request_key)
+    host = await _resolve_desktop_host(cfg)
+    url = request_deep_link(cfg, request_key, session_id=session_id, desktop_host=host)
     _mark_pushed(request_key)
     await PushNotification.send(
         f"⏸ Agent {label}",
@@ -149,7 +151,8 @@ class PushNotification:
         if summary:
             body += f"\n{summary[:300]}"
         cfg = await load_config()
-        link = task_deep_link(cfg, str(task.get("task_id") or task.get("id") or ""))
+        host = await _resolve_desktop_host(cfg)
+        link = task_deep_link(cfg, str(task.get("task_id") or task.get("id") or ""), desktop_host=host)
         return await PushNotification.send(title, body, url=link, category="task_done")
 
     @staticmethod
@@ -164,10 +167,10 @@ class PushNotification:
         return await PushNotification.send(title, body, url=deep_link, category="task_waiting")
 
 
-async def _latest_pending_request_key(task_id: str) -> str:
-    """Return the request_key of the newest pending TaskRequest for a task.
+async def _latest_pending_request_info(task_id: str) -> tuple[str, str]:
+    """Return ``(request_key, session_id)`` of the newest pending TaskRequest for a task.
 
-    Best-effort: any failure (bad id, DB down) returns "" and the push falls
+    Best-effort: any failure (bad id, DB down) returns ("", "") and the push falls
     back to the generic deep_link_base.
     """
     try:
@@ -177,47 +180,119 @@ async def _latest_pending_request_key(task_id: str) -> str:
 
         async with async_session_factory() as db:
             result = await db.execute(
-                select(TaskRequest.request_key)
+                select(TaskRequest.request_key, TaskRequest.session_id)
                 .where(TaskRequest.task_id == int(task_id), TaskRequest.status == "pending")
                 .order_by(TaskRequest.id.desc())
                 .limit(1)
             )
-            return result.scalar_one_or_none() or ""
+            row = result.first()
+            if not row:
+                return "", ""
+            return str(row[0] or ""), str(row[1] or "")
     except Exception:
+        return "", ""
+
+
+async def _latest_pending_request_key(task_id: str) -> str:
+    key, _ = await _latest_pending_request_info(task_id)
+    return key
+
+
+def _extract_host(raw_url: str) -> str:
+    from urllib.parse import urlparse
+
+    url = (raw_url or "").strip()
+    if not url:
         return ""
+    parsed = urlparse(url if "://" in url else f"https://{url}")
+    return (parsed.hostname or "").strip()
 
 
-def request_deep_link(cfg: PushConfig, request_key: str) -> str:
-    """Deep link for a pending request.
+async def _resolve_desktop_host(cfg: PushConfig) -> str:
+    """Best-effort desktop host tag so multi-Mac iOS setups jump to the right Mac."""
+    if cfg.deep_link_target != "native":
+        return ""
+    try:
+        from crabagent.core.database import async_session_factory
+        from crabagent.serve.api.pairing import load_link_config
 
-    ``native`` → ``<scheme>://task?request=<key>`` (opens the iOS app; the app
-    resolves the key against the desktop). ``web`` (default) → the existing
-    ``/m`` console URL so browser-only users are unaffected. Falls back to web
-    when the native scheme is not configured.
-    """
+        async with async_session_factory() as db:
+            link_cfg = await load_link_config(db)
+        candidates = [link_cfg.server_url, *link_cfg.extra_urls]
+        hosts = [_extract_host(u) for u in candidates]
+        hosts = [h for h in hosts if h]
+        # Prefer MagicDNS/domain hostnames over bare IPs (matches iOS PairingView).
+        for h in hosts:
+            if not all(ch.isdigit() or ch == "." for ch in h):
+                return h
+        if hosts:
+            return hosts[0]
+    except Exception:
+        pass
+    return _extract_host(cfg.deep_link_base)
+
+
+def desktop_deep_link(cfg: PushConfig, *, desktop_host: str = "") -> str:
+    """Deep link to the paired desktop overview (native Desktop tab or /m console)."""
+    from urllib.parse import quote
 
     if cfg.deep_link_target == "native" and cfg.native_scheme:
-        return f"{cfg.native_scheme}://task?request={request_key}"
+        base = f"{cfg.native_scheme}://desktop"
+        if desktop_host:
+            return f"{base}?desktop={quote(desktop_host, safe='')}"
+        return base
+    return cfg.deep_link_base.rstrip("/") + "/#/m" if cfg.deep_link_base else ""
+
+
+def request_deep_link(
+    cfg: PushConfig,
+    request_key: str,
+    *,
+    session_id: str = "",
+    desktop_host: str = "",
+) -> str:
+    """Deep link for a pending request.
+
+    ``native`` → ``<scheme>://task?request=<key>`` (with optional ``&session=``
+    and ``&desktop=`` so multi-Mac iOS setups switch to the right Mac and can
+    fall back to the session if the approval already expired). ``web`` (default)
+    → the existing ``/m`` console URL so browser-only users are unaffected.
+    Falls back to web when the native scheme is not configured.
+    """
+    from urllib.parse import quote
+
+    if cfg.deep_link_target == "native" and cfg.native_scheme:
+        params = [f"request={quote(request_key, safe='')}"]
+        if session_id:
+            params.append(f"session={quote(session_id, safe='')}")
+        if desktop_host:
+            params.append(f"desktop={quote(desktop_host, safe='')}")
+        return f"{cfg.native_scheme}://task?" + "&".join(params)
     if not cfg.deep_link_base:
         return ""
     return cfg.deep_link_base.rstrip("/") + "/#/m/approve/" + request_key
 
 
-def task_deep_link(cfg: PushConfig, task_id: str) -> str:
+def task_deep_link(cfg: PushConfig, task_id: str, *, desktop_host: str = "") -> str:
     """Deep link for a finished/failed task. Native → the app's task page; web → the console root."""
+    from urllib.parse import quote
 
     if cfg.deep_link_target == "native" and cfg.native_scheme:
-        return f"{cfg.native_scheme}://task?id={task_id}"
+        url = f"{cfg.native_scheme}://task?id={quote(task_id, safe='')}"
+        if desktop_host:
+            url += f"&desktop={quote(desktop_host, safe='')}"
+        return url
     return cfg.deep_link_base.rstrip("/") + "/#/m" if cfg.deep_link_base else ""
 
 
 async def _waiting_deep_link(task_id: str) -> str:
     """Build the deep link for the newest pending request of ``task_id``."""
     cfg = await load_config()
-    key = await _latest_pending_request_key(task_id)
+    key, sid = await _latest_pending_request_info(task_id)
+    host = await _resolve_desktop_host(cfg)
     if not key:
-        return ""
-    return request_deep_link(cfg, key)
+        return task_deep_link(cfg, task_id, desktop_host=host)
+    return request_deep_link(cfg, key, session_id=sid, desktop_host=host)
 
 
 def notify_task_event(event_type: str, data: dict) -> None:

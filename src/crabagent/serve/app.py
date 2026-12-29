@@ -50,7 +50,10 @@ async def lifespan(app: FastAPI):
     # Mark app as "starting" — frontend will show a loading overlay
     app.state.ready = False
 
+    from crabagent.core.agent import subagent_limit
+
     await init_db()
+    await subagent_limit.restore()
     logger.info("Database initialized")
 
     # Memory vector index: backfill embeddings for memories saved before the
@@ -397,6 +400,7 @@ async def _background_startup(app: FastAPI) -> None:
         sched = get_scheduler()
         sched.set_global_event_queues(app.state.global_event_queues)
         await sched.start()
+        sched.start_workbench_refresh(app)
         logger.info("Scheduler started")
     except Exception as e:
         logger.exception("Failed to start scheduler: %s", e)
@@ -512,9 +516,11 @@ def create_app() -> FastAPI:
     from crabagent.serve.api.token_usage import router as token_usage_router
     from crabagent.serve.api.wechat import router as wechat_router
     from crabagent.serve.api.work import router as work_router
+    from crabagent.serve.api.workbench import router as workbench_router
 
     app.include_router(agent_router, prefix="/api")
     app.include_router(auth_router, prefix="/api")
+    app.include_router(workbench_router, prefix="/api")
     app.include_router(background_tasks_router, prefix="/api")
     app.include_router(session_router, prefix="/api")
     app.include_router(browser_tasks_router, prefix="/api")

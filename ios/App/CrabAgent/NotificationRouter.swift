@@ -23,9 +23,17 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate, @unc
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        let id = response.notification.request.content.userInfo["suggestionID"] as? String
+        let userInfo = response.notification.request.content.userInfo
+        let desktopURLString = userInfo["desktopURL"] as? String
+        let id = userInfo["suggestionID"] as? String
         let target = self.center
         completionHandler()
+        if let desktopURLString, let url = URL(string: desktopURLString) {
+            _Concurrency.Task { @MainActor in
+                _ = DesktopLinkInbox.handle(url: url)
+            }
+            return
+        }
         guard let id else { return }
         _Concurrency.Task { @MainActor in
             if let target { target.handleTap(suggestionID: id) }

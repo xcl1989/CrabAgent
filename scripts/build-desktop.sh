@@ -53,6 +53,7 @@ cd "$PROJECT_ROOT"
 PYTHON="${PYTHON:-python3}"
 "$PYTHON" -m pip install -r src/crabagent/desktop-requirements.txt -q
 "$PYTHON" -m PyInstaller crabagent.spec --clean --noconfirm 2>&1 | tail -1
+"$PYTHON" scripts/check_workbench_bundle.py dist/crabagent-backend/crabagent-backend
 ls -lh dist/crabagent-backend
 echo "  Done."
 

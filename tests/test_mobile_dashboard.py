@@ -25,3 +25,30 @@ async def test_dashboard_isolates_users_and_partial_errors(sessions, monkeypatch
         partial = await mobile_dashboard(request, SimpleNamespace(id=7), db)
         assert partial["errors"] == ["requests"] and "requests" not in partial
         assert partial["running"] and partial["tasks"] == data["tasks"]
+
+
+async def test_dashboard_optional_all_tasks_sessions_and_curtain(sessions, monkeypatch):
+    from crabagent.core.database import Conversation
+
+    monkeypatch.delenv("CRAB_COLLAB_BROWSER_PORT", raising=False)
+    monkeypatch.delenv("CRAB_COLLAB_BROWSER_TOKEN", raising=False)
+
+    state = SimpleNamespace(active_agents={"s1": {"user_id": 77, "status": "running", "model": "glm-5"}})
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    async with sessions.begin() as db:
+        db.add(Task(user_id=77, title="open-task", status="in_progress"))
+        db.add(Task(user_id=77, title="done-task", status="done"))
+        db.add(Conversation(user_id=77, session_id="s1", title="桌面会话 1", workspace="/tmp"))
+    async with sessions() as db:
+        full = await mobile_dashboard(
+            request,
+            SimpleNamespace(id=77),
+            db,
+            task_status="all",
+            include_sessions=True,
+            include_curtain=True,
+        )
+        assert full["errors"] == []
+        assert {t["title"] for t in full["tasks"]} == {"open-task", "done-task"}
+        assert [s["session_id"] for s in full["sessions"]] == ["s1"]
+        assert full["curtain"]["active"] is False

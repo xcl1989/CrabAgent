@@ -39,6 +39,10 @@ struct RootView: View {
 
     enum Tab: Hashable { case today, desktop, chat, personal, settings }
 
+    private var pendingDesktopApprovals: Int {
+        (model.desktops.activeLink ?? model.desktop).requests.count
+    }
+
     var body: some View {
         TabView(selection: $tab) {
             TodayView(
@@ -62,6 +66,7 @@ struct RootView: View {
             .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
             DesktopView(pendingNavigation: $pendingDesktopNav, pendingPair: $pendingDesktopPair)
                 .tabItem { Label("桌面", systemImage: "desktopcomputer") }.tag(Tab.desktop)
+                .badge(pendingDesktopApprovals)
             ChatView(
                 tab: $tab,
                 ready: ready,
@@ -332,6 +337,7 @@ struct RootView: View {
     }
 
     private func bootstrapIfNeeded() async {
+        NetworkPathObserver.shared.start()
         schedule.refresh()
         guard !bootstrapped else { return }
         bootstrapped = true
@@ -341,6 +347,14 @@ struct RootView: View {
         await suggestions.refreshAuthorization()
         await refreshSuggestions()
         openPendingTapIfNeeded()
+        await refreshDesktopBadgeIfNeeded()
+    }
+
+    private func refreshDesktopBadgeIfNeeded() async {
+        guard tab != .desktop else { return }
+        let activeLink = model.desktops.activeLink ?? model.desktop
+        guard activeLink.isPaired, activeLink.config != nil else { return }
+        await activeLink.refresh()
     }
 
     private func openPendingTapIfNeeded() {
@@ -354,6 +368,7 @@ struct RootView: View {
         if phase == .active {
             schedule.refresh()
             _Concurrency.Task { await refreshSuggestions() }
+            _Concurrency.Task { await refreshDesktopBadgeIfNeeded() }
         }
         if phase == .background {
             _Concurrency.Task {

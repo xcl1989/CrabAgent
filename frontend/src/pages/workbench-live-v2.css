@@ -1,0 +1,117 @@
+.wv2-tabs {
+  display: flex;
+  gap: 0.5rem;
+  margin: 1rem 0;
+  flex-wrap: wrap;
+}
+.wv2-tabs button {
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--border, #d8dce3);
+  border-radius: 0.5rem;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.wv2-tabs button[aria-current="page"] {
+  background: var(--brand, #356ae6);
+  color: white;
+}
+.wv2-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 0.75rem;
+}
+.wv2-rank {
+  width: 100%;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+}
+.wv2-value {
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.wv2-rank:focus-visible,
+.wv2-value:focus-visible,
+.wv2-tabs button:focus-visible {
+  outline: 2px solid var(--brand, #356ae6);
+  outline-offset: 2px;
+}
+@media (max-width: 600px) {
+  .wv2-tabs button {
+    flex: 1;
+  }
+  .wv2-embed,
+  .wv2-embed .wb-blocks {
+    min-width: 0;
+  }
+}
+
+/* Container queries keep the embedded grid independent of the outer runtime. */
+.wv2-embed {
+  container-type: inline-size;
+  min-width: 0;
+}
+.wv2-embed .wb-blocks {
+  min-width: 0;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+}
+.wv2-actions {
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--text-muted, #687386);
+}
+.wv2-actions button {
+  padding: 0.3rem 0.65rem;
+}
+.wv2-details {
+  display: block;
+  margin-top: 0.75rem;
+}
+.wv2-details summary {
+  cursor: pointer;
+}
+.wv2-details div {
+  overflow-wrap: anywhere;
+  margin-top: 0.35rem;
+}
+@container (min-width: 900px) {
+  .wv2-embed .wb-blocks > :is(.wv2-auto-count, .wv2-auto-metric) {
+    grid-column: span 3;
+  }
+}
+@container (min-width: 480px) and (max-width: 899px) {
+  .wv2-embed .wb-blocks > :is(.wv2-auto-count, .wv2-auto-metric) {
+    grid-column: span 6;
+  }
+}
+@container (max-width: 479px) {
+  .wv2-embed .wb-blocks > :is(.wv2-auto-count, .wv2-auto-metric) {
+    grid-column: 1 / -1;
+  }
+}
+@container (max-width: 479px) {
+  .wv2-embed .wb-blocks > .wb-block {
+    grid-column: 1/-1;
+  }
+}
+.wv2-embed .wv2-auto-metric,
+.wv2-embed .wv2-auto-count {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.wv2-embed .wc-value {
+  font-size: clamp(22px, 2.65cqw, 34px);
+}

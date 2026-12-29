@@ -8,14 +8,14 @@ import uuid
 from sqlalchemy import select, update
 
 from crabagent.core import database as db
-from crabagent.core.agent import background, background_outbox
+from crabagent.core.agent import background, background_outbox, subagent_limit
 
 _groups: dict[str, asyncio.Task] = {}
 _cancellations: dict[str, asyncio.Task] = {}
 _starting_groups: set[str] = set()
 
 MAX_ACTIVE_GROUPS = 8
-MAX_PARALLEL_STEPS = 4
+MAX_PARALLEL_STEPS = subagent_limit.DEFAULT
 MAX_GROUP_INPUT_BYTES = 64 * 1024
 MAX_STEP_INPUT_BYTES = 16 * 1024
 MAX_DEPENDENCY_BYTES = 64 * 1024

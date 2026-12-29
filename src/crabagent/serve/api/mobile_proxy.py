@@ -26,7 +26,13 @@ router = APIRouter(prefix="/mobile", tags=["mobile"])
 
 @router.get("/dashboard")
 async def mobile_dashboard(
-    request: Request, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    task_status: str = "pending",
+    include_sessions: bool = False,
+    include_curtain: bool = False,
+    session_limit: int = 50,
 ):
     """A missing section is stale, not empty. Never share an AsyncSession concurrently."""
     from crabagent.core.task.request_service import list_pending_requests
@@ -34,13 +40,38 @@ async def mobile_dashboard(
     from crabagent.serve.api.agent import monitor_agents
 
     user_id = user.id
-    errors: list[str] = []
-    result: dict = {"errors": errors}
-    for key, load in (
+    safe_task_status = task_status if task_status in {"all", "pending", "done", "overdue"} else "pending"
+    clamped_limit = max(1, min(200, int(session_limit or 50)))
+
+    loaders: list[tuple[str, object]] = [
         ("requests", lambda: list_pending_requests(db, user_id)),
         ("running", lambda: monitor_agents(request, user, db)),
-        ("tasks", lambda: list_tasks(db, user_id, "pending")),
-    ):
+        ("tasks", lambda: list_tasks(db, user_id, safe_task_status)),
+    ]
+    if include_sessions:
+        from crabagent.serve.api.session import _conv_to_response
+        from crabagent.serve.services import conversation as conv_svc
+
+        async def _load_sessions():
+            convs = await conv_svc.list_conversations(db, user_id, limit=clamped_limit)
+            return [_conv_to_response(c).model_dump() for c in convs]
+
+        loaders.append(("sessions", _load_sessions))
+    if include_curtain:
+        from crabagent.serve.api.curtain import get_curtain_status
+
+        async def _load_curtain():
+            try:
+                res = await get_curtain_status(user)
+            except HTTPException as exc:
+                raise RuntimeError(str(exc.detail)) from exc
+            return res.get("curtain") if isinstance(res, dict) else res
+
+        loaders.append(("curtain", _load_curtain))
+
+    errors: list[str] = []
+    result: dict = {"errors": errors}
+    for key, load in loaders:
         try:
             async with db.begin_nested():
                 rows = await load()

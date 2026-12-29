@@ -1,6 +1,6 @@
 import { useVoiceAssistant } from './VoiceAssistant';
 import { VoiceToggleButton } from './VoiceButton';
-import { MessageSquare, Users, Brain, Settings, Sun, Moon, LogOut, Globe, Coins, Calendar, PanelTop, FolderGit2, MoreHorizontal, Search } from "lucide-react";
+import { LayoutDashboard, MessageSquare, Users, Brain, Settings, Sun, Moon, LogOut, Globe, Coins, Calendar, PanelTop, FolderGit2, MoreHorizontal, Search } from "lucide-react";
 import { useTheme } from "../lib/theme";
 import { cn } from "../lib/cn";
 import { useEffect, useRef, useState } from "react";
@@ -19,6 +19,7 @@ interface NavItem {
 
 const primaryItems: NavItem[] = [
   { id: "chat", labelKey: "nav.chat", icon: <MessageSquare size={14} strokeWidth={1.75} /> },
+  { id: "apps", labelKey: "nav.apps", icon: <LayoutDashboard size={14} strokeWidth={1.75} /> },
   { id: "browser", labelKey: "nav.browser", icon: <PanelTop size={14} strokeWidth={1.75} /> },
   { id: "agents", labelKey: "nav.agents", icon: <Users size={14} strokeWidth={1.75} /> },
   { id: "memory", labelKey: "nav.memory", icon: <Brain size={14} strokeWidth={1.75} /> },

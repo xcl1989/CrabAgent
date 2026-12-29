@@ -654,6 +654,7 @@ It uses the most recently attached image automatically; do not use image_generat
 
     mcp_manager = request.app.state.mcp_manager
     register_mcp_tools(context.tool_registry, mcp_manager)
+    context.metadata["_mcp_manager"] = mcp_manager
     context.metadata["mcp_status"] = mcp_manager.get_status()
 
     context.metadata["session_id"] = session_id

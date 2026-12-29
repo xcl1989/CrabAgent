@@ -149,6 +149,9 @@ HIDDEN_IMPORTS = [
     "PIL.ImageChops",
     "PIL.ImageDraw",
     "PIL._typing",
+    "crabagent.core.agent.tools.workbench",
+    "crabagent.serve.services.workbench_bash",
+    "openpyxl",
     # Serve services
     "crabagent.serve.services",
     "crabagent.serve.services.persistence",

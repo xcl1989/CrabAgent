@@ -163,3 +163,5 @@ from crabagent.core.agent.tools.registry import registry as tool_registry
 from crabagent.core.config import settings
 
 __all__ = ["settings", "AgentContext", "run_agent", "tool_registry"]
+
+import crabagent.core.agent.tools.workbench  # noqa: F401

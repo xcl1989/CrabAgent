@@ -136,6 +136,14 @@ class SchedulerService:
         self._scheduler.shutdown(wait=False)
         logger.info("Scheduler stopped")
 
+    def start_workbench_refresh(self, app):
+        from crabagent.serve.api.workbench import daily_job
+
+        self._scheduler.add_job(
+            daily_job, "cron", hour="8-23", minute="*/15", args=[app, self],
+            id="workbench_daily", replace_existing=True, coalesce=True, max_instances=1,
+        )
+
     async def _load_tasks(self) -> list[ScheduledTask]:
         async with async_session_factory() as db:
             result = await db.execute(select(ScheduledTask).where(ScheduledTask.enabled.is_(True)))

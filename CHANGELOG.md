@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.4] — Workbench and personal apps (2026-12-29)
+
+- Added the unified workbench, data connections, record forms, configuration history and chat operations. Personal app writes require confirmation, authorization and revision checks.
+- Foreground and background subagents share a concurrency limit (default 4, range 1–32). Mobile dashboards can filter tasks and optionally include sessions. Improved desktop connectivity and notification links.
+- Added Excel reading dependencies and HTTPX SOCKS support.
+
+---
+
 ## [0.22.3] — Conversation timeline, usage analytics and local file links (2026-12-28)
 
 ### Conversation timeline

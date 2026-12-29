@@ -11,6 +11,7 @@ struct DesktopView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Binding var pendingNavigation: DesktopLinkInbox.Pending?
     @Binding var pendingPair: DesktopLinkInbox.Pair?
+    @State private var network = NetworkPathObserver.shared
     @State private var showPairing = false
     @State private var activePairSeed: DesktopLinkInbox.Pair?
     @State private var showNewHandoff = false
@@ -158,11 +159,22 @@ struct DesktopView: View {
                 }
             }
             .task(id: "\(activeDesktopID?.uuidString ?? "legacy")-\(sseGeneration)-\(scenePhase == .active)") {
+                network.start()
                 guard scenePhase == .active, isPaired, link.config != nil else { return }
+                await link.probe()
                 await link.refresh()
                 syncDesktopWidgetSnapshot()
                 await handlePendingNavigationIfNeeded()
                 await subscribeGlobalSSE()
+            }
+            .onChange(of: network.pathRevision) { _, _ in
+                guard scenePhase == .active, isPaired, link.config != nil else { return }
+                _Concurrency.Task {
+                    await link.probe()
+                    await link.refresh()
+                    syncDesktopWidgetSnapshot()
+                    sseGeneration &+= 1
+                }
             }
             .task(id: pendingNavigation?.token) {
                 await handlePendingNavigationIfNeeded()
@@ -267,6 +279,10 @@ struct DesktopView: View {
                 requestsSection
             }
 
+            if !link.runningAgents.isEmpty {
+                runningAgentsSection
+            }
+
             Section {
                 Picker("视图", selection: $segment) {
                     Text(runningTasks.isEmpty ? "任务" : "任务 (\(runningTasks.count))").tag(Segment.tasks)
@@ -350,7 +366,12 @@ struct DesktopView: View {
     private var statusText: String {
         guard link.config != nil else { return "配对已失效，请重新扫码" }
         switch link.reachability {
-        case .reachable: return "Mac 在线"
+        case .reachable:
+            let via = link.activeTransportLabel
+            if let ms = link.latencyMs {
+                return "Mac 在线 · \(via) · \(ms)ms"
+            }
+            return "Mac 在线 · \(via)"
         case .checking: return "正在连接…"
         case .unreachable(let why): return "连不上 Mac（\(why)）"
         }
@@ -442,6 +463,77 @@ struct DesktopView: View {
                     .foregroundStyle(.orange)
             }
         }
+    }
+
+    // MARK: Running Agents
+
+    private var runningAgentsSection: some View {
+        Section {
+            ForEach(link.runningAgents) { agent in
+                Button {
+                    let targetSession = link.sessions.first(where: { $0.sessionID == agent.sessionID })
+                        ?? DesktopSessionSummary(
+                            sessionID: agent.sessionID,
+                            title: agent.title.isEmpty ? (agent.displayName ?? "桌面会话") : agent.title,
+                            workspace: agent.workspace.isEmpty ? nil : agent.workspace,
+                            model: agent.model.isEmpty ? nil : agent.model,
+                            agent: agent.agentName
+                        )
+                    sessionTarget = SessionTarget(desktopID: activeDesktopID, session: targetSession)
+                } label: {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.teal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(agent.isSubAgent
+                                 ? "子 Agent：\(agent.displayName ?? agent.agentName ?? "执行中")"
+                                 : (agent.title.isEmpty ? "桌面会话执行中" : agent.title))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                if !agent.model.isEmpty {
+                                    Text(agent.model)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                if agent.elapsed > 0 {
+                                    Text("已运行 \(Self.formatElapsed(agent.elapsed))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.teal)
+                                }
+                            }
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Text("Mac 正在运行")
+                Text("\(link.runningAgents.count)")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(Color.teal.opacity(0.16), in: Capsule())
+                    .foregroundStyle(.teal)
+            }
+        }
+    }
+
+    private static func formatElapsed(_ seconds: Double) -> String {
+        let total = max(1, Int(seconds.rounded()))
+        if total < 60 { return "\(total)s" }
+        let mins = total / 60
+        let secs = total % 60
+        if mins < 60 { return "\(mins)m \(secs)s" }
+        return "\(mins / 60)h \(mins % 60)m"
     }
 
     // MARK: Tasks
@@ -574,8 +666,15 @@ struct DesktopView: View {
                         break
                     }
                 }
+            } catch DesktopLinkError.unauthorized {
+                link.unpair()
+                syncDesktopWidgetSnapshot()
+                return
             } catch {
                 if _Concurrency.Task.isCancelled { return }
+            }
+            if (link.config?.candidateURLs.count ?? 0) > 1 {
+                await link.probe()
             }
             attempt = min(attempt + 1, 5)
             let delay = min(30.0, pow(2.0, Double(attempt)))
@@ -623,6 +722,10 @@ struct DesktopView: View {
             syncDesktopWidgetSnapshot()
             return nil
         } catch let e as DesktopLinkError {
+            if case .conflict = e {
+                await targetLink.refresh()
+                syncDesktopWidgetSnapshot()
+            }
             return e.message
         } catch {
             return error.localizedDescription
@@ -652,6 +755,10 @@ struct DesktopView: View {
                 confirmTarget = ConfirmTarget(desktopID: targetDesktopID, request: req)
                 deepLinkNotice = nil
                 return
+            } else if let sid = pending.sessionID, !sid.isEmpty {
+                deepLinkNotice = "这条审批已在其他端处理或过期，已为你打开对应会话。"
+                openDesktopSession(sessionID: sid, desktopID: targetDesktopID, using: targetLink)
+                return
             } else {
                 deepLinkNotice = "这条审批请求已在其他端处理或已过期。"
             }
@@ -667,7 +774,18 @@ struct DesktopView: View {
                 return
             }
             deepLinkNotice = "找不到任务 #\(taskID)（可能已被删除或桌面离线）。"
+            return
         }
+        if let sid = pending.sessionID, !sid.isEmpty {
+            segment = .sessions
+            openDesktopSession(sessionID: sid, desktopID: targetDesktopID, using: targetLink)
+        }
+    }
+
+    private func openDesktopSession(sessionID: String, desktopID: UUID?, using targetLink: DesktopLink) {
+        let summary = targetLink.sessions.first(where: { $0.sessionID == sessionID })
+            ?? DesktopSessionSummary(sessionID: sessionID, title: "桌面会话")
+        sessionTarget = SessionTarget(desktopID: desktopID, session: summary)
     }
 }
 

@@ -23,6 +23,41 @@ def utcnow() -> datetime.datetime:
     return datetime.datetime.now()
 
 
+class WorkbenchRecord(Base):
+    __tablename__ = "workbench_records"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    app_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    values_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class WorkbenchState(Base):
+    """Private preferences and opt-in alert state, never exposed by /settings."""
+    __tablename__ = "workbench_state"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    value: Mapped[str] = mapped_column(Text, default="")
+
+
+class WorkbenchSnapshot(Base):
+    __tablename__ = "workbench_snapshots"
+    app_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    checked_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=lambda: datetime.datetime(1970, 1, 1))
+    data: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class WorkbenchApp(Base):
+    __tablename__ = "workbench_apps"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    data: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 class CollaborationProject(Base):
     __tablename__ = "collaboration_projects"
     __table_args__ = (UniqueConstraint("user_id", "workspace", name="uq_collaboration_project_workspace"),)
@@ -1501,6 +1536,12 @@ async def init_db() -> None:
         await ensure_column(conn, "token_usage", "call_count", "INTEGER NOT NULL DEFAULT 1")
         await ensure_column(conn, "token_usage", "context_tokens", "INTEGER NOT NULL DEFAULT 0")
         await ensure_column(conn, "token_usage", "context_limit", "INTEGER NOT NULL DEFAULT 0")
+        await ensure_column(
+            conn,
+            "workbench_snapshots",
+            "checked_at",
+            "DATETIME DEFAULT '1970-01-01 00:00:00'",
+        )
 
     from crabagent.core.provider_store import migrate_plaintext_keys
 

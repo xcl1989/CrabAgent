@@ -103,5 +103,10 @@ async def send_test(
     user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    ok = await PushNotification.send(req.title, req.body, category="")
+    from crabagent.core.push import _resolve_desktop_host, desktop_deep_link
+
+    cfg = await load_config()
+    host = await _resolve_desktop_host(cfg)
+    url = desktop_deep_link(cfg, desktop_host=host)
+    ok = await PushNotification.send(req.title, req.body, url=url, category="")
     return {"success": ok}
