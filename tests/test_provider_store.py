@@ -384,3 +384,51 @@ def test_configure_litellm_forwards_proxy_client_through_chatgpt_responses_bridg
     direct_client = seen_handlers[1].client
     assert direct_client._trust_env is False
     assert getattr(direct_client._transport._pool, "_proxy_url", None) is None
+
+
+def test_pooled_litellm_http_handler_compatible_with_legacy_async_http_handler(monkeypatch):
+    """Ensure _get_pooled_litellm_http_handler does not rely on AsyncHTTPHandler(transport=...)."""
+    import asyncio
+
+    from litellm.llms.custom_httpx import http_handler as litellm_http_handler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    import crabagent.core as core_mod
+
+    orig_init = AsyncHTTPHandler.__init__
+
+    def legacy_init(
+        self,
+        timeout=None,
+        event_hooks=None,
+        concurrent_limit=None,
+        client_alias=None,
+        ssl_verify=None,
+        shared_session=None,
+    ):
+        return orig_init(
+            self,
+            timeout=timeout,
+            event_hooks=event_hooks,
+            concurrent_limit=concurrent_limit,
+            client_alias=client_alias,
+            ssl_verify=ssl_verify,
+            shared_session=shared_session,
+        )
+
+    monkeypatch.setattr(litellm_http_handler.AsyncHTTPHandler, "__init__", legacy_init)
+    monkeypatch.setattr(core_mod, "_ISOLATED_LITELLM_HTTP_HANDLER_CLS", None)
+
+    async def _run():
+        proxied = core_mod._get_pooled_litellm_http_handler("http://127.0.0.1:17891")
+        direct = core_mod._get_pooled_litellm_http_handler("")
+        assert isinstance(proxied, AsyncHTTPHandler)
+        assert isinstance(direct, AsyncHTTPHandler)
+        assert proxied.client._trust_env is False
+        assert direct.client._trust_env is False
+        proxy_url = getattr(proxied.client._transport._pool, "_proxy_url", None)
+        assert proxy_url is not None
+        assert (proxy_url.scheme, proxy_url.host, proxy_url.port) == (b"http", b"127.0.0.1", 17891)
+        assert getattr(direct.client._transport._pool, "_proxy_url", None) is None
+
+    asyncio.run(_run())

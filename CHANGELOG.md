@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.7] — LiteLLM AsyncHTTPHandler compatibility fix for ChatGPT & non-OpenAI providers (2026-12-30)
+
+### Bug Fixes
+- Fixed `TypeError: AsyncHTTPHandler.__init__() got an unexpected keyword argument 'transport'` on older LiteLLM versions (such as `litellm 1.90.x`, matching `litellm>=1.40`): replaced `AsyncHTTPHandler(transport=...)` in `core/__init__.py` (`_get_pooled_litellm_http_handler`) with an `AsyncHTTPHandler` subclass overriding `create_client()`, preserving `trust_env=False` and per-provider proxy isolation across LiteLLM versions (`tests/test_provider_store.py`).
+
+---
+
 ## [0.22.6] — Rich visualization suite, interactive calendar, strict task ownership and LLM proxy fixes (2026-12-30)
 
 ### Rich Content & Data Visualization

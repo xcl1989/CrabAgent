@@ -8,6 +8,13 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.22.7] — 修复旧版 LiteLLM 下 ChatGPT 订阅等非 OpenAI 供应商的 AsyncHTTPHandler 兼容报错 (2026-12-30)
+
+### 问题修复
+- 修复在 `litellm 1.90.x` 等旧版本（满足 `litellm>=1.40`）中调用 ChatGPT 订阅等非 OpenAI 兼容供应商时触发 `TypeError: AsyncHTTPHandler.__init__() got an unexpected keyword argument 'transport'` 的问题：将 `core/__init__.py` 中的 `_get_pooled_litellm_http_handler()` 改为通过 `AsyncHTTPHandler` 子类覆写 `create_client()` 实现，在全版本 LiteLLM 下均保持 `trust_env=False` 与按供应商显式代理隔离，并补充旧签名回归测试（`tests/test_provider_store.py`）。
+
+---
+
 ## [0.22.6] — 富文本可视化套件升级、交互式日历重构、任务归属权隔离与 LLM 代理修复 (2026-12-30)
 
 ### 富文本与数据可视化

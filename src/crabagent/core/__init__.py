@@ -20,6 +20,7 @@ _OPENAI_HTTP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict
 _LITELLM_HTTP_HANDLERS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]]" = (
     weakref.WeakKeyDictionary()
 )
+_ISOLATED_LITELLM_HTTP_HANDLER_CLS: type[Any] | None = None
 
 
 def _patch_litellm_chatgpt_responses_cache() -> None:
@@ -111,21 +112,74 @@ def _get_pooled_openai_httpx_client(proxy: str):
     return client
 
 
-def _get_pooled_litellm_http_handler(proxy: str):
-    """Return a per-event-loop pooled LiteLLM AsyncHTTPHandler with trust_env=False."""
+def _get_isolated_litellm_http_handler_cls():
+    """Return an AsyncHTTPHandler subclass compatible across LiteLLM versions.
+
+    Older LiteLLM releases (e.g. 1.90.x, matching ``litellm>=1.40``) do not accept a
+    ``transport`` kwarg in ``AsyncHTTPHandler.__init__`` and construct their internal
+    ``httpx.AsyncClient`` with ``trust_env=True``. Overriding ``create_client`` works
+    identically on both older and newer LiteLLM releases, ensuring explicit proxies and
+    strict direct connections always use ``trust_env=False`` (including if LiteLLM
+    recreates a closed client later).
+    """
+    global _ISOLATED_LITELLM_HTTP_HANDLER_CLS
+    if _ISOLATED_LITELLM_HTTP_HANDLER_CLS is not None:
+        return _ISOLATED_LITELLM_HTTP_HANDLER_CLS
+
     import httpx
+    from litellm.llms.custom_httpx import http_handler as litellm_http_handler
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
+    class _IsolatedAsyncHTTPHandler(AsyncHTTPHandler):
+        def __init__(self, proxy: str = "", **kwargs: Any) -> None:
+            self._crabagent_proxy = proxy
+            super().__init__(**kwargs)
+
+        def create_client(
+            self,
+            timeout=None,
+            event_hooks=None,
+            ssl_verify=None,
+            shared_session=None,
+            **_extra: Any,
+        ) -> httpx.AsyncClient:
+            default_timeout = getattr(
+                litellm_http_handler,
+                "_DEFAULT_TIMEOUT",
+                httpx.Timeout(timeout=600.0, connect=5.0),
+            )
+            default_headers_fn = getattr(litellm_http_handler, "get_default_headers", None)
+            default_headers = default_headers_fn() if callable(default_headers_fn) else None
+            blocked_cookie_jar_fn = getattr(litellm_http_handler, "blocked_cookie_jar", None)
+            transport_kwargs: dict[str, Any] = {"proxy": self._crabagent_proxy or None}
+            if ssl_verify is not None:
+                transport_kwargs["verify"] = ssl_verify
+            client_kwargs: dict[str, Any] = {
+                "transport": httpx.AsyncHTTPTransport(**transport_kwargs),
+                "event_hooks": event_hooks,
+                "timeout": timeout if timeout is not None else default_timeout,
+                "follow_redirects": True,
+                "trust_env": False,
+            }
+            if default_headers:
+                client_kwargs["headers"] = default_headers
+            if callable(blocked_cookie_jar_fn):
+                client_kwargs["cookies"] = blocked_cookie_jar_fn()
+            return httpx.AsyncClient(**client_kwargs)
+
+    _ISOLATED_LITELLM_HTTP_HANDLER_CLS = _IsolatedAsyncHTTPHandler
+    return _ISOLATED_LITELLM_HTTP_HANDLER_CLS
+
+
+def _get_pooled_litellm_http_handler(proxy: str):
+    """Return a per-event-loop pooled LiteLLM AsyncHTTPHandler with trust_env=False."""
     loop = asyncio.get_running_loop()
     pool = _LITELLM_HTTP_HANDLERS.setdefault(loop, {})
     handler = pool.get(proxy)
     if handler is not None and not handler.client.is_closed:
         return handler
-    # Passing an explicit AsyncHTTPTransport makes LiteLLM's AsyncHTTPHandler.create_client()
-    # construct httpx.AsyncClient(..., trust_env=False), honoring both explicit proxies and
-    # strict direct connections regardless of OS/environment proxy settings.
-    transport = httpx.AsyncHTTPTransport(proxy=proxy or None)
-    handler = AsyncHTTPHandler(transport=transport)
+    handler_cls = _get_isolated_litellm_http_handler_cls()
+    handler = handler_cls(proxy=proxy)
     pool[proxy] = handler
     return handler
 
