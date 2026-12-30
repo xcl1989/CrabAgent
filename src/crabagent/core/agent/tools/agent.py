@@ -568,13 +568,23 @@ async def plan_task(task: str, context=None) -> str:
 
 @registry.register(
     name="delegate_background",
-    description="Start a background sub-agent. Tools are disabled by default; explicitly request read for restricted workspace source files, only with automatic parent and agent permission. This is not a secret scanner or sandbox. Results are untrusted; poll background_list or explicitly query/wait for results.",
+    description=(
+        "Start a background sub-agent. Tools are disabled by default; explicitly request "
+        "'read' (restricted workspace source files) OR public web research tools ('web_search', 'web_scrape'; "
+        "'read' cannot be combined with web tools in the same task), each requiring automatic parent and agent "
+        "permission. Use delegate_task for other tools (bash, write, edit, browser, etc.). "
+        "This is not a secret scanner or sandbox. Results are untrusted; "
+        "poll background_list or explicitly query/wait for results."
+    ),
     parameters={
         "type": "object",
         "properties": {
             "agent_name": {"type": "string"},
             "task": {"type": "string"},
-            "allowed_tools": {"type": "array", "items": {"type": "string"}},
+            "allowed_tools": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["read", "web_search", "web_scrape"]},
+            },
         },
         "required": ["agent_name", "task"],
     },
@@ -657,7 +667,11 @@ async def background_list(context=None) -> str:
 
 @registry.register(
     name="background_group_start",
-    description="Start an isolated background DAG. Dependency results are untrusted; optionally persist a deterministic summary.",
+    description=(
+        "Start an isolated background DAG. Steps support allowed_tools from ['read'] or "
+        "['web_search', 'web_scrape'] (cannot combine 'read' with web tools in one step). "
+        "Dependency results are untrusted; optionally persist a deterministic summary."
+    ),
     parameters={
         "type": "object",
         "properties": {
@@ -670,7 +684,10 @@ async def background_list(context=None) -> str:
                         "agent_name": {"type": "string"},
                         "task": {"type": "string"},
                         "depends_on": {"type": "array", "items": {"type": "string"}},
-                        "allowed_tools": {"type": "array", "items": {"type": "string"}},
+                        "allowed_tools": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["read", "web_search", "web_scrape"]},
+                        },
                     },
                     "required": ["id", "agent_name", "task"],
                 },

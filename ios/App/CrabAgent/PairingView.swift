@@ -59,7 +59,7 @@ struct PairingView: View {
                                     ProgressView()
                                     Text("正在自动匹配并连接…")
                                 } else {
-                                    Text("连接这台 Mac")
+                                    Text("连接这台电脑")
                                 }
                             }
                         }
@@ -88,7 +88,7 @@ struct PairingView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .listRowInsets(EdgeInsets())
                     } header: { Text("扫码配对") } footer: {
-                        Text("在 Mac 上打开 CrabAgent → 设置 →「手机联动」→「生成二维码」，然后用这里扫描。二维码里已带 Mac 的地址，不用手输。")
+                        Text("在电脑上打开 CrabAgent → 设置 →「手机联动」→「生成二维码」，然后用这里扫描。二维码里已带服务器地址，不用手输。")
                     }
                     if cameraState == .denied {
                         Section {
@@ -98,7 +98,7 @@ struct PairingView: View {
                     Section("手动输入") {
                         TextField("配对码", text: $manualCode).font(.system(.body, design: .monospaced))
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        TextField("桌面地址（如 192.168.1.5:5210 或 https://…ts.net）", text: $serverText)
+                        TextField("桌面地址（如 https://…ts.net 或 http://<主机>:5210）", text: $serverText)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             .keyboardType(.URL)
                         Button {
@@ -142,7 +142,7 @@ struct PairingView: View {
                 } else {
                     // Desktop generated the code before saving an address.
                     // Say so instead of leaving an empty field to guess at.
-                    error = "这个二维码没有带桌面地址。请在 Mac 的 设置 →「手机联动」里填好服务器地址并重新生成，或在下方手动输入地址。"
+                    error = "这个二维码没有带桌面地址。请在桌面端的 设置 →「手机联动」里填好服务器地址并重新生成，或在下方手动输入地址。"
                 }
             }
         }
@@ -189,18 +189,25 @@ struct PairingView: View {
     /// Candidates: anything the user explicitly typed (first), plus the QR's list.
     private var serverCandidates: [URL] {
         var out: [URL] = []
-        let text = serverText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = serverText.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix("/") { text.removeLast() }
         if !text.isEmpty {
-            let normalized: String
             if text.contains("://") {
-                normalized = text
-            } else if Self.looksLikeLocalAddress(text) {
-                normalized = "http://" + text
+                if let typed = URL(string: text), let host = typed.host, !host.isEmpty {
+                    out.append(typed)
+                }
             } else {
-                normalized = "https://" + text
-            }
-            if let typed = URL(string: normalized), let host = typed.host, !host.isEmpty {
-                out.append(typed)
+                // Without an explicit scheme, try the more likely scheme first and
+                // keep the other as a fallback so custom HTTP ports, Tailscale IPs
+                // (100.x), and HTTPS reverse proxies all pair seamlessly.
+                let preferHTTP = Self.looksLikePlainHTTPAddress(text)
+                let schemes = preferHTTP ? ["http://", "https://"] : ["https://", "http://"]
+                for scheme in schemes {
+                    if let typed = URL(string: scheme + text), let host = typed.host, !host.isEmpty,
+                       !out.contains(typed) {
+                        out.append(typed)
+                    }
+                }
             }
         }
         for url in serversFromQR where !out.contains(url) {
@@ -209,10 +216,11 @@ struct PairingView: View {
         return out
     }
 
-    private static func looksLikeLocalAddress(_ raw: String) -> Bool {
+    private static func looksLikePlainHTTPAddress(_ raw: String) -> Bool {
         let lower = raw.lowercased()
         if lower.hasPrefix("localhost") || lower.hasPrefix("127.") || lower.hasPrefix("192.168.")
-            || lower.hasPrefix("10.") || lower.contains(".local") || lower.contains(":5210") {
+            || lower.hasPrefix("10.") || lower.hasPrefix("100.") || lower.contains(".local")
+            || lower.contains(":5210") {
             return true
         }
         // RFC1918 172.16.0.0/12
@@ -221,6 +229,15 @@ struct PairingView: View {
             if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
                 return true
             }
+        }
+        // Any explicit non-443 port (e.g. home.ddns:8080) or raw IPv4 address.
+        let hostPart = lower.split(separator: "/", maxSplits: 1).first.map(String.init) ?? lower
+        if let colon = hostPart.lastIndex(of: ":"), let port = Int(hostPart[hostPart.index(after: colon)...]), port != 443 {
+            return true
+        }
+        let bareHost = hostPart.split(separator: ":", maxSplits: 1).first.map(String.init) ?? hostPart
+        if !bareHost.isEmpty && bareHost.allSatisfy({ $0.isNumber || $0 == "." }) {
+            return true
         }
         return false
     }
@@ -241,7 +258,7 @@ struct PairingView: View {
                     .compactMap(\.host)
                     .first { !$0.allSatisfy { ch in ch.isNumber || ch == "." } }
                     ?? cfg.serverURL.host
-                    ?? "Mac"
+                    ?? "桌面端"
                 let added = model.desktops.add(name: host, config: cfg)
                 model.desktops.setActive(added.id)
             }

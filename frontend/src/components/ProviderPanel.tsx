@@ -6,21 +6,12 @@ import * as providersApi from "../api/providers";
 import * as chatgptApi from "../api/chatgpt";
 import * as geminiApi from "../api/gemini";
 
-/** Format a duration in seconds to a human-readable window label. */
-function formatWindow(seconds: number | null | undefined): string {
-  if (!seconds) return "";
-  if (seconds >= 86400) return `${Math.round(seconds / 86400)} 天窗口`;
-  if (seconds >= 3600) return `${Math.round(seconds / 3600)} 小时窗口`;
-  return `${Math.round(seconds / 60)} 分钟窗口`;
-}
-
-/** Format remaining time before reset. */
-function formatReset(seconds: number | null | undefined): string {
-  if (!seconds) return "";
-  if (seconds >= 86400) return `${(seconds / 86400).toFixed(1)} 天后重置`;
-  if (seconds >= 3600) return `${(seconds / 3600).toFixed(1)} 小时后重置`;
-  return `${Math.round(seconds / 60)} 分钟后重置`;
-}
+import * as quotaApi from "../api/quota";
+import { ProviderQuotaCard } from "./ProviderQuotaCard";
+import { Modal, Button, Input, PasswordInput, ConfirmDialog, EmptyState } from "./ui";
+import { toast } from "./ui/Toast";
+import { cn } from "../lib/cn";
+import { emitProvidersChanged } from "../lib/providerSync";
 
 function providerLabel(provider: Provider): string {
   const displayName = provider.display_name || provider.name;
@@ -30,11 +21,6 @@ function providerLabel(provider: Provider): string {
 function isZhipuCodingPlan(provider: Provider): boolean {
   return provider.base_url.includes("/api/coding/");
 }
-import * as quotaApi from "../api/quota";
-import { Modal, Button, Input, PasswordInput, ConfirmDialog, EmptyState } from "./ui";
-import { toast } from "./ui/Toast";
-import { cn } from "../lib/cn";
-import { emitProvidersChanged } from "../lib/providerSync";
 
 interface Props {
   providers: Provider[];
@@ -67,16 +53,10 @@ export default function ProviderPanel({
   const [chatgptDeviceCode, setChatgptDeviceCode] = useState<chatgptApi.DeviceCodeInfo | null>(null);
   const [chatgptBusy, setChatgptBusy] = useState(false);
   const [chatgptPolling, setChatgptPolling] = useState(false);
-  const [chatgptAccount, setChatgptAccount] = useState<chatgptApi.ChatGPTAccountInfo | null>(null);
-  const [chatgptAccountBusy, setChatgptAccountBusy] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
-  const [resetConfirmTarget, setResetConfirmTarget] = useState(false);
-  const [deepseekQuotas, setDeepseekQuotas] = useState<Record<string, quotaApi.ProviderQuota>>({});
-  const [deepseekBusy, setDeepseekBusy] = useState<string | null>(null);
-  const [zhipuQuotas, setZhipuQuotas] = useState<Record<string, quotaApi.ProviderQuota>>({});
-  const [zhipuBusy, setZhipuBusy] = useState<string | null>(null);
-  const [opencodeQuotas, setOpencodeQuotas] = useState<Record<string, quotaApi.OpenCodeGoQuota>>({});
-  const [opencodeBusy, setOpencodeBusy] = useState<string | null>(null);
+  const [resetConfirmTarget, setResetConfirmTarget] = useState<string | null>(null);
+  const [quotas, setQuotas] = useState<Record<string, quotaApi.NormalizedProviderQuota>>({});
+  const [quotaBusy, setQuotaBusy] = useState<string | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // gemini-subscription was retired in 0.19.6 (ToS prohibition — do not send
@@ -122,95 +102,73 @@ export default function ProviderPanel({
     }
   };
 
-  const handleChatgptLogout = async () => {
+  const handleChatgptLogout = async (providerName?: string) => {
     try {
       await chatgptApi.logout();
       setChatgptAuth({ authenticated: false });
-      setChatgptAccount(null);
+      if (providerName) {
+        setQuotas((current) => {
+          const next = { ...current };
+          delete next[providerName];
+          return next;
+        });
+      }
       toast.success("已退出 ChatGPT 登录");
     } catch {
       toast.error("退出失败");
     }
   };
 
-  const handleChatgptAccountInfo = async () => {
-    setChatgptAccountBusy(true);
+  const handleQueryQuota = async (p: Provider) => {
+    setQuotaBusy(p.name);
     try {
-      const info = await chatgptApi.getAccountInfo();
-      setChatgptAccount(info);
-    } catch {
-      toast.error("获取账户信息失败");
+      const info = await quotaApi.getProviderQuota(p.name);
+      if (info.normalized) {
+        setQuotas((current) => ({ ...current, [p.name]: info.normalized! }));
+      } else {
+        toast.error("服务端版本较旧，未返回统一额度数据");
+      }
+    } catch (error) {
+      const fallback = p.type === "deepseek" ? "获取余额失败" : "获取额度失败";
+      toast.error(error instanceof Error ? error.message : fallback);
     } finally {
-      setChatgptAccountBusy(false);
+      setQuotaBusy(null);
     }
   };
 
-  const handleConsumeReset = () => {
-    const credits = chatgptAccount?.rate_limits?.banked_resets;
+  const handleConsumeReset = (providerName: string) => {
+    const credits = quotas[providerName]?.banked_resets;
     const available = credits?.available_count ?? 0;
     if (available <= 0) {
-      toast.error("没有可用的重置额度");
+      toast.error("没有可用的重置卡");
       return;
     }
-    setResetConfirmTarget(true);
+    setResetConfirmTarget(providerName);
   };
 
   const handleConfirmReset = async () => {
-    const credits = chatgptAccount?.rate_limits?.banked_resets;
+    const targetName = resetConfirmTarget;
+    if (!targetName) return;
+    const credits = quotas[targetName]?.banked_resets;
     const firstCredit = credits?.credits?.[0];
     const creditId = firstCredit?.id;
     if (!creditId) {
-      toast.error("无法获取重置额度 ID");
+      toast.error("无法获取重置卡 ID");
       return;
     }
-    setResetConfirmTarget(false);
+    setResetConfirmTarget(null);
     setResetBusy(true);
     try {
       await chatgptApi.consumeResetCredit(creditId);
       toast.success("额度已重置！");
-      // Refresh account info after reset
-      const info = await chatgptApi.getAccountInfo();
-      setChatgptAccount(info);
+      const info = await quotaApi.getProviderQuota(targetName);
+      if (info.normalized) {
+        setQuotas((current) => ({ ...current, [targetName]: info.normalized! }));
+      }
     } catch {
       toast.error("重置失败，请稍后重试");
     } finally {
       setResetBusy(false);
-    }
-  };
-
-  const handleDeepSeekQuota = async (name: string) => {
-    setDeepseekBusy(name);
-    try {
-      const info = await quotaApi.getProviderQuota(name);
-      setDeepseekQuotas((current) => ({ ...current, [name]: info }));
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "获取 DeepSeek 余额失败");
-    } finally {
-      setDeepseekBusy(null);
-    }
-  };
-
-  const handleOpenCodeQuota = async (name: string) => {
-    setOpencodeBusy(name);
-    try {
-      const info = await quotaApi.getProviderQuota(name);
-      setOpencodeQuotas((current) => ({ ...current, [name]: info.summary as quotaApi.OpenCodeGoQuota }));
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "获取 OpenCode Go 额度失败");
-    } finally {
-      setOpencodeBusy(null);
-    }
-  };
-
-  const handleZhipuQuota = async (name: string) => {
-    setZhipuBusy(name);
-    try {
-      const info = await quotaApi.getProviderQuota(name);
-      setZhipuQuotas((current) => ({ ...current, [name]: info }));
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "获取智谱额度失败");
-    } finally {
-      setZhipuBusy(null);
     }
   };
 
@@ -517,10 +475,10 @@ export default function ProviderPanel({
                           <div className="flex items-center gap-2">
                             {chatgptAuth?.authenticated ? (
                               <>
-                                <Button variant="secondary" size="sm" onClick={handleChatgptAccountInfo} loading={chatgptAccountBusy}>
-                                  {chatgptAccountBusy ? "查询中..." : "查看额度"}
+                                <Button variant="secondary" size="sm" onClick={() => handleQueryQuota(p)} loading={quotaBusy === p.name}>
+                                  {quotaBusy === p.name ? "查询中..." : quotas[p.name] ? "刷新额度" : "查看额度"}
                                 </Button>
-                                <Button variant="ghost" size="sm" onClick={handleChatgptLogout} className="text-[var(--danger)]">
+                                <Button variant="ghost" size="sm" onClick={() => handleChatgptLogout(p.name)} className="text-[var(--danger)]">
                                   退出登录
                                 </Button>
                               </>
@@ -531,118 +489,13 @@ export default function ProviderPanel({
                             )}
                           </div>
 
-                          {/* Account Info Display */}
-                          {chatgptAccount && (
-                            <div className="p-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] space-y-2">
-                              {/* Basic info */}
-                              <div className="flex justify-between">
-                                <span className="text-[var(--text-tertiary)]">邮箱</span>
-                                <span className="text-[var(--text-primary)]">{chatgptAccount.email || "—"}</span>
-                              </div>
-                              <div className="flex justify-between">
-                                <span className="text-[var(--text-tertiary)]">订阅</span>
-                                <span className="px-1.5 py-0.5 rounded bg-[var(--brand-bg)] text-[var(--brand)] border border-[var(--brand-border)] font-medium uppercase text-[10px]">
-                                  {chatgptAccount.plan || "?"}
-                                </span>
-                              </div>
-
-                              {/* Real-time usage */}
-                              {chatgptAccount.rate_limits && !chatgptAccount.rate_limits.error && (
-                                <div className="pt-2 border-t border-[var(--border)] space-y-2.5">
-                                  <div className="text-[var(--text-secondary)] font-medium flex items-center gap-1.5">
-                                    实时额度
-                                    {chatgptAccount.rate_limits.active_limit && (
-                                      <span className="text-[10px] px-1 py-0.5 rounded bg-[var(--bg-tertiary)] text-[var(--text-tertiary)]">
-                                        {chatgptAccount.rate_limits.active_limit}
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  {/* Primary window — label and format are derived from raw seconds */}
-                                  {chatgptAccount.rate_limits.primary && (
-                                    <UsageBar
-                                      label={formatWindow(chatgptAccount.rate_limits.primary.window_seconds) || "使用窗口"}
-                                      usedPercent={chatgptAccount.rate_limits.primary.used_percent}
-                                      windowText={
-                                        chatgptAccount.rate_limits.primary.window_seconds
-                                          ? formatWindow(chatgptAccount.rate_limits.primary.window_seconds).replace("窗口", "滚动窗口")
-                                          : ""
-                                      }
-                                      resetText={formatReset(chatgptAccount.rate_limits.primary.reset_after_seconds)}
-                                    />
-                                  )}
-
-                                  {/* Secondary window — only rendered when API returns one */}
-                                  {chatgptAccount.rate_limits.secondary && (
-                                    <UsageBar
-                                      label={formatWindow(chatgptAccount.rate_limits.secondary.window_seconds) || "次级窗口"}
-                                      usedPercent={chatgptAccount.rate_limits.secondary.used_percent}
-                                      windowText={
-                                        chatgptAccount.rate_limits.secondary.window_seconds
-                                          ? formatWindow(chatgptAccount.rate_limits.secondary.window_seconds).replace("窗口", "滚动窗口")
-                                          : ""
-                                      }
-                                      resetText={formatReset(chatgptAccount.rate_limits.secondary.reset_after_seconds)}
-                                    />
-                                  )}
-
-                                  {/* Credits */}
-                                  {chatgptAccount.rate_limits.credits && (
-                                    <div className="flex justify-between text-[10px] text-[var(--text-tertiary)]">
-                                      <span>Credits</span>
-                                      <span>
-                                        {chatgptAccount.rate_limits.credits.unlimited ? "无限" :
-                                         chatgptAccount.rate_limits.credits.has_credits ? `余额: ${chatgptAccount.rate_limits.credits.balance || "—"}` :
-                                         "无额外 credits"}
-                                      </span>
-                                    </div>
-                                  )}
-
-                                  {/* Banked Rate-Limit Resets */}
-                                  {chatgptAccount.rate_limits.banked_resets && (
-                                    <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
-                                      <div className="flex items-center justify-between">
-                                        <span className="text-[var(--text-secondary)] font-medium">手动重置额度</span>
-                                        <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${chatgptAccount.rate_limits.banked_resets.available_count && chatgptAccount.rate_limits.banked_resets.available_count > 0 ? "bg-[var(--success-bg)] text-[var(--success)]" : "bg-[var(--bg-tertiary)] text-[var(--text-tertiary)]"}`}>
-                                          {chatgptAccount.rate_limits.banked_resets.available_count ?? 0} 个可用
-                                        </span>
-                                      </div>
-                                      {chatgptAccount.rate_limits.banked_resets.credits && chatgptAccount.rate_limits.banked_resets.credits.length > 0 && (
-                                        <div className="space-y-1">
-                                          {chatgptAccount.rate_limits.banked_resets.credits.map((c, idx) => (
-                                            <div key={c.id || idx} className="flex justify-between text-[10px] text-[var(--text-tertiary)]">
-                                              <span>{c.reset_type === "codex_rate_limits" ? "Codex 限流重置" : c.reset_type || "限流重置"}</span>
-                                              {c.expires_at && <span>过期: {new Date(c.expires_at).toLocaleDateString("zh-CN")}</span>}
-                                            </div>
-                                          ))}
-                                        </div>
-                                      )}
-                                      {(chatgptAccount.rate_limits.banked_resets.available_count ?? 0) > 0 && (
-                                        <Button
-                                          variant="brand"
-                                          size="sm"
-                                          onClick={handleConsumeReset}
-                                          loading={resetBusy}
-                                          className="w-full mt-1"
-                                        >
-                                          {resetBusy ? "重置中..." : "⚡ 立即使用重置"}
-                                        </Button>
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-                              )}
-
-                              {chatgptAccount.rate_limits?.error && (
-                                <div className="pt-2 border-t border-[var(--border)] text-[var(--danger)]">
-                                  {chatgptAccount.rate_limits.error}
-                                </div>
-                              )}
-
-                              {!chatgptAccount.email && !chatgptAccount.plan && (
-                                <div className="text-[var(--text-tertiary)]">无法获取账户信息，请重新登录</div>
-                              )}
-                            </div>
+                          {/* Unified Quota Card */}
+                          {quotas[p.name] && (
+                            <ProviderQuotaCard
+                              data={quotas[p.name]}
+                              onConsumeReset={() => handleConsumeReset(p.name)}
+                              resetBusy={resetBusy}
+                            />
                           )}
                         </div>
                       )}
@@ -656,62 +509,25 @@ export default function ProviderPanel({
                         </div>
                       )}
 
+                      {/* OpenCode Go Quota Section */}
                       {p.type === "opencode-go" && (
                         <div className="pt-1.5 space-y-2">
-                          <Button variant="secondary" size="sm" onClick={() => handleOpenCodeQuota(p.name)} loading={opencodeBusy === p.name}>
-                            {opencodeBusy === p.name ? "查询中..." : "查看额度"}
+                          <Button variant="secondary" size="sm" onClick={() => handleQueryQuota(p)} loading={quotaBusy === p.name}>
+                            {quotaBusy === p.name ? "查询中..." : quotas[p.name] ? "刷新额度" : "查看额度"}
                           </Button>
-                          {opencodeQuotas[p.name] && (
-                            <div className="p-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] space-y-3">
-                              {([["rolling", "5 小时窗口"], ["weekly", "每周"], ["monthly", "每月"]] as const).map(([key, label]) => {
-                                const window = opencodeQuotas[p.name][key];
-                                const reset = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
-                                return <UsageBar key={key} label={`${label} · 已用`} usedPercent={window.percent}
-                                  windowText={`剩余 ${Math.max(0, 100 - window.percent).toFixed(1)}%`}
-                                  resetText={Number.isFinite(reset) ? `${new Date(reset).toLocaleString()} 重置` : ""} />;
-                              })}
-                            </div>
-                          )}
+                          {quotas[p.name] && <ProviderQuotaCard data={quotas[p.name]} />}
                         </div>
                       )}
 
-                      {/* DeepSeek Quota Section */}
+                      {/* DeepSeek Balance Section (monetary balance, separated from quota) */}
                       {p.type === "deepseek" && (
                         <div className="pt-1.5 space-y-2">
                           <div className="flex items-center gap-2">
-                            <Button variant="secondary" size="sm" onClick={() => handleDeepSeekQuota(p.name)} loading={deepseekBusy === p.name}>
-                              {deepseekBusy === p.name ? "查询中..." : "查看余额"}
+                            <Button variant="secondary" size="sm" onClick={() => handleQueryQuota(p)} loading={quotaBusy === p.name}>
+                              {quotaBusy === p.name ? "查询中..." : quotas[p.name] ? "刷新余额" : "查看余额"}
                             </Button>
                           </div>
-                          {deepseekQuotas[p.name] && (
-                            <div className="p-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] space-y-2">
-                              <div className="flex justify-between">
-                                <span className="text-[var(--text-tertiary)]">可用</span>
-                                <span className={(deepseekQuotas[p.name].summary as quotaApi.DeepSeekQuota).is_available ? "text-green-500" : "text-[var(--danger)]"}>
-                                  {(deepseekQuotas[p.name].summary as quotaApi.DeepSeekQuota).is_available ? "是" : "否"}
-                                </span>
-                              </div>
-                              {(deepseekQuotas[p.name].summary as quotaApi.DeepSeekQuota).balances.map((b, i) => (
-                                <div key={i} className="pt-1.5 border-t border-[var(--border)] space-y-1.5">
-                                  <div className="text-[var(--text-secondary)] font-medium">
-                                    {b.currency === "CNY" ? "💴 人民币" : "💵 美元"}
-                                  </div>
-                                  <div className="flex justify-between">
-                                    <span className="text-[var(--text-tertiary)]">总余额</span>
-                                    <span className="text-[var(--text-primary)] font-medium">{b.total}</span>
-                                  </div>
-                                  <div className="flex justify-between">
-                                    <span className="text-[var(--text-tertiary)]">充值余额</span>
-                                    <span className="text-[var(--text-primary)]">{b.topped_up}</span>
-                                  </div>
-                                  <div className="flex justify-between">
-                                    <span className="text-[var(--text-tertiary)]">赠送余额</span>
-                                    <span className="text-[var(--text-primary)]">{b.granted}</span>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          )}
+                          {quotas[p.name] && <ProviderQuotaCard data={quotas[p.name]} />}
                         </div>
                       )}
 
@@ -721,44 +537,11 @@ export default function ProviderPanel({
                           {isZhipuCodingPlan(p) ? (
                             <>
                               <div className="flex items-center gap-2">
-                                <Button variant="secondary" size="sm" onClick={() => handleZhipuQuota(p.name)} loading={zhipuBusy === p.name}>
-                                  {zhipuBusy === p.name ? "查询中..." : "查看额度"}
+                                <Button variant="secondary" size="sm" onClick={() => handleQueryQuota(p)} loading={quotaBusy === p.name}>
+                                  {quotaBusy === p.name ? "查询中..." : quotas[p.name] ? "刷新额度" : "查看额度"}
                                 </Button>
                               </div>
-                              {zhipuQuotas[p.name] && (() => {
-                                const quota = zhipuQuotas[p.name].summary as quotaApi.ZhipuQuota;
-                                return (
-                                  <div className="p-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] space-y-2">
-                                    <div className="flex justify-between">
-                                      <span className="text-[var(--text-tertiary)]">套餐等级</span>
-                                      <span className="px-1.5 py-0.5 rounded bg-[var(--brand-bg)] text-[var(--brand)] border border-[var(--brand-border)] font-medium uppercase text-[10px]">
-                                        {quota.level || "?"}
-                                      </span>
-                                    </div>
-                                    {quota.token_limits.map((tl, i) => (
-                                      <div key={i} className="pt-2 border-t border-[var(--border)]">
-                                        <UsageBar
-                                          label={tl.label === "WEEK" ? "📅 周窗口" : `⏱ ${tl.number} 小时窗口`}
-                                          usedPercent={tl.percentage}
-                                          resetText={formatResetCountdown(tl.nextResetTime)}
-                                        />
-                                      </div>
-                                    ))}
-                                    {quota.time_limit && (
-                                      <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
-                                        <div className="text-[var(--text-secondary)] font-medium">📊 MCP 月度配额</div>
-                                        <UsageBar label="已用" usedPercent={quota.time_limit.percentage} />
-                                        <div className="flex justify-between text-[10px] text-[var(--text-tertiary)]">
-                                          <span>剩余: {quota.time_limit.remaining} / {quota.time_limit.usage}</span>
-                                          {quota.time_limit.nextResetTime && (
-                                            <span>{formatResetCountdown(quota.time_limit.nextResetTime)}</span>
-                                          )}
-                                        </div>
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })()}
+                              {quotas[p.name] && <ProviderQuotaCard data={quotas[p.name]} />}
                             </>
                           ) : (
                             <div className="text-[10px] text-[var(--text-tertiary)]">
@@ -957,8 +740,8 @@ export default function ProviderPanel({
 
       {/* Reset credit confirmation */}
       <ConfirmDialog
-        open={resetConfirmTarget}
-        onOpenChange={setResetConfirmTarget}
+        open={!!resetConfirmTarget}
+        onOpenChange={(o) => !o && setResetConfirmTarget(null)}
         title="确认重置额度"
         description="此操作将立即消耗一张重置卡，清除当前 5 小时窗口和 7 天窗口的使用量。确定要继续吗？"
         confirmText="确认重置"
@@ -966,55 +749,5 @@ export default function ProviderPanel({
         onConfirm={handleConfirmReset}
       />
     </>
-  );
-}
-
-/** 将时间戳（ms 或 s）转换为倒计时文本，如 "3天2h后重置" 或 "15min后重置" */
-function formatResetCountdown(nextResetTime?: number): string {
-  if (!nextResetTime) return "";
-  // 兼容秒级和毫秒级时间戳
-  const ts = nextResetTime > 1e12 ? nextResetTime : nextResetTime * 1000;
-  const diff = ts - Date.now();
-  if (diff <= 0) return "已可重置";
-  const min = Math.floor(diff / 60000);
-  const hours = Math.floor(diff / 3600000);
-  const days = Math.floor(diff / 86400000);
-  if (days > 0) return `${days}天${hours % 24}h后重置`;
-  if (hours > 0) return `${hours}h${min % 60}min后重置`;
-  return `${min}min后重置`;
-}
-
-function UsageBar({
-  label,
-  usedPercent,
-  windowText,
-  resetText,
-  valuePrefix,
-}: {
-  label: string;
-  usedPercent: number | null | undefined;
-  windowText?: string;
-  resetText?: string;
-  /** Prepended to the big number so "0.0%" is never misread as "0% left". */
-  valuePrefix?: string;
-}) {
-  const pct = usedPercent ?? 0;
-  const barColor = pct >= 80 ? "bg-[var(--danger)]" : pct >= 50 ? "bg-amber-500" : "bg-[var(--brand)]";
-  return (
-    <div className="space-y-1">
-      <div className="flex justify-between items-center">
-        <span className="text-[var(--text-tertiary)]">{label}</span>
-        <span className="text-[var(--text-primary)] font-medium">{valuePrefix ?? ""}{pct.toFixed(1)}%</span>
-      </div>
-      <div className="h-1.5 rounded-full bg-[var(--bg-tertiary)] overflow-hidden">
-        <div className={cn("h-full rounded-full transition-all duration-500", barColor)} style={{ width: `${Math.min(pct, 100)}%` }} />
-      </div>
-      {(windowText || resetText) && (
-        <div className="flex justify-between text-[10px] text-[var(--text-tertiary)]">
-          <span>{windowText}</span>
-          <span>{resetText}</span>
-        </div>
-      )}
-    </div>
   );
 }

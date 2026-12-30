@@ -50,18 +50,26 @@ export default function MobileLinkPanel() {
       const info = await pairingApi.getTailnetStatus();
       setTailnet(info);
       if (!applyToField) return;
-      // One address is stored on the phone. Prefer the Tailscale HTTPS name
-      // once its ingress is enabled — it works on the same Wi-Fi *and* away
-      // from home. Otherwise the LAN address. Never overwrite what the user typed.
-      // Primary = Tailscale when its ingress is on, else LAN. The other one
-      // rides along as an extra so the phone can try both and keep whichever
-      // answers — the user never chooses.
-      const primary = info.serve_configured && info.server_url ? info.server_url : info.lan_url;
-      const extra = primary === info.lan_url ? info.server_url : info.lan_url;
+      // Primary = Tailscale HTTPS when `tailscale serve` is on; otherwise prefer
+      // direct Tailscale HTTP (`http://<dns>:5210` / `http://<ts_ip>:5210`) + LAN,
+      // and NEVER advertise an unconfigured `https://<dns>` that times out on :443.
+      const directTailscale = [info.http_url, info.tailscale_ip_url].filter((u): u is string => !!u);
+      const primary = info.serve_configured && info.server_url
+        ? info.server_url
+        : (directTailscale[0] || info.lan_url);
+      const candidateExtras = info.serve_configured && info.server_url
+        ? [info.lan_url, ...directTailscale]
+        : [info.lan_url, ...directTailscale];
       if (primary) {
         setConfig((c) => {
-          const extras = [extra, ...c.extra_urls].filter((u, i, a): u is string => !!u && a.indexOf(u) === i);
-          return { ...c, server_url: c.server_url.trim() || primary, extra_urls: extras };
+          const existingExtras = (c.extra_urls ?? []).filter(
+            (u) => info.serve_configured || u !== info.server_url
+          );
+          const nextPrimary = c.server_url.trim() || primary;
+          const extras = [...candidateExtras, ...existingExtras].filter(
+            (u, i, a): u is string => !!u && u !== nextPrimary && a.indexOf(u) === i
+          );
+          return { ...c, server_url: nextPrimary, extra_urls: extras };
         });
       }
     } catch {

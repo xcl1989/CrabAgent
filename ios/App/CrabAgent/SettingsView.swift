@@ -20,6 +20,7 @@ struct SettingsView: View {
     @Environment(SystemLocation.self) private var location
     @Environment(AssistantIdentity.self) private var identity
     @State private var openAfterShare = ShareOpenPreference.enabled
+    @State private var liveActivityEnabled = LiveActivityPreference.enabled
 
     private var activeLink: DesktopLink { model.desktops.activeLink ?? model.desktop }
 
@@ -93,10 +94,21 @@ struct SettingsView: View {
                         Label("分享后自动打开", systemImage: "square.and.arrow.up")
                     }
                     .accessibilityIdentifier("open-app-after-share")
+
+                    Toggle(isOn: Binding(
+                        get: { liveActivityEnabled },
+                        set: { on in
+                            liveActivityEnabled = on
+                            LiveActivityPreference.set(on)
+                        }
+                    )) {
+                        Label("灵动岛实时跟踪", systemImage: "platter.filled.top.and.arrow.up.iphone")
+                    }
+                    .accessibilityIdentifier("live-activity-enabled")
                 } header: {
                     Text("偏好")
                 } footer: {
-                    Text("开启「分享后自动打开」后，在其他 App 点分享保存到 CrabAgent 时会直接跳回并自动总结内容。")
+                    Text("开启「灵动岛实时跟踪」后，手机助手与桌面会话/任务执行时会自动在灵动岛和锁屏展示实时进度与审批提醒。")
                 }
 
                 Section {
@@ -125,7 +137,10 @@ struct SettingsView: View {
                     DesktopSettingsView()
                 }
             }
-            .onAppear { openAfterShare = ShareOpenPreference.enabled }
+            .onAppear {
+                openAfterShare = ShareOpenPreference.enabled
+                liveActivityEnabled = LiveActivityPreference.enabled
+            }
         }
     }
 
@@ -156,6 +171,10 @@ struct SettingsView: View {
     }
 
     private var desktopStatusColor: Color {
+        if model.desktops.desktops.count > 1 {
+            if model.desktops.totalPendingApprovals > 0 { return .orange }
+            return model.desktops.onlineDesktopCount > 0 ? .teal : .orange
+        }
         if activeLink.config == nil {
             return model.desktops.hasDesktop ? .orange : .secondary
         }
@@ -167,11 +186,20 @@ struct SettingsView: View {
     }
 
     private var desktopStatusText: String {
+        if model.desktops.desktops.count > 1 {
+            let online = model.desktops.onlineDesktopCount
+            let total = model.desktops.desktops.count
+            let pending = model.desktops.totalPendingApprovals
+            if pending > 0 {
+                return "\(online)/\(total) 在线 · \(pending) 待处理"
+            }
+            return "\(online)/\(total) 台在线"
+        }
         if activeLink.config == nil {
             return model.desktops.hasDesktop ? "配对已失效" : "未连接"
         }
         switch activeLink.reachability {
-        case .reachable: return "Mac 在线"
+        case .reachable: return "桌面在线"
         case .checking: return "连接中…"
         case .unreachable: return "桌面离线"
         }

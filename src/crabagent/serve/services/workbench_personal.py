@@ -137,6 +137,8 @@ def describe(spec):
             items[obj.id] = (name, obj.label, i)
             for j, item in enumerate(getattr(obj, children)):
                 items[item.id] = ("字段" if children == "fields" else "组件", item.label, obj.id, j, item.model_dump())
+    for action in spec.actions:
+        items[action.id] = ("动作", action.label, action.table, 0, action.model_dump())
     return items
 
 
@@ -168,7 +170,8 @@ def assess(doc, spec, metadata):
             changes.append(("新增" if k not in before else "调整") + v[0] + "：" + v[1] + detail)
     for k in before.keys() - after.keys():
         v = before[k]
-        changes.append("移除" + v[0] + "：" + v[1])
+        detail = " · " + json.dumps(v[4], ensure_ascii=False) if v[0] == "动作" else ""
+        changes.append("移除" + v[0] + "：" + v[1] + detail)
         if v[0] in ("字段", "表"):
             warnings.append(v[1] + " 将归档，记录值保留，恢复原 ID 可见")
     for t in spec.tables:
@@ -178,6 +181,8 @@ def assess(doc, spec, metadata):
         )
         if missing:
             warnings.append(f"{t.label} 有 {missing} 条旧记录缺少必填值，编辑时需补齐")
+    if spec.actions or any(v[0] == "动作" for v in before.values()):
+        warnings.append("动作仅作用于绑定表的所选记录；每次执行均需逐次确认。")
     if metadata:
         warnings.append("引用原实时应用及版本，不复制业务数据；原应用变更后需重新核对绑定。")
     return changes, warnings

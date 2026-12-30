@@ -13,6 +13,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('voice-state', listener);
       return () => ipcRenderer.removeListener('voice-state', listener);
     },
+    meetingStatus: () => ipcRenderer.invoke('meeting-status'),
+    meetingStart: (opts) => ipcRenderer.invoke('meeting-start', opts),
+    meetingControl: (payload) => ipcRenderer.invoke('meeting-control', payload),
+    meetingStop: () => ipcRenderer.invoke('meeting-stop'),
+    meetingOpenSettings: (kind) => ipcRenderer.invoke('meeting-open-settings', kind),
+    onMeetingState: (callback) => {
+      const listener = (_event, data) => callback(data);
+      ipcRenderer.on('meeting-state', listener);
+      return () => ipcRenderer.removeListener('meeting-state', listener);
+    },
   } : {}),
   // Platform info
   platform: process.platform,

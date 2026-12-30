@@ -1,6 +1,6 @@
 {
   "name": "crabagent-desktop",
-  "version": "0.22.4",
+  "version": "0.22.5",
   "description": "CrabAgent Desktop - AI Agent Platform",
   "main": "main.js",
   "author": "Xie Congling",
@@ -30,6 +30,7 @@
     "files": [
       "main.js",
       "voice-bridge.js",
+      "meeting-bridge.js",
       "voice-asr.js",
       "voice-install.js",
       "voice-models.json",

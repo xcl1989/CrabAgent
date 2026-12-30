@@ -1,0 +1,1 @@
+import{a as t}from"./index-BPlUKqo1.js";import"./vendor-react-D_jXHvLo.js";import"./vendor-ui-DG5ZAAr0.js";async function r(){return t.get("/officecli/status")}async function c(){return t.get("/officecli/perf")}export{c as getOfficeCliPerf,r as getOfficeCliStatus};

@@ -38,13 +38,27 @@ def fake_cli(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_detects_magic_dns_name_and_reports_serve_missing(fake_cli):
     calls, responses = fake_cli
-    responses["status"] = (0, STATUS)
+    responses["status"] = (
+        0,
+        json.dumps(
+            {
+                "Self": {
+                    "DNSName": "macbook-pro.tailabc.ts.net.",
+                    "TailscaleIPs": ["100.88.1.2", "fd7a:115c:a1e0::1"],
+                    "Online": True,
+                },
+                "CurrentTailnet": {"MagicDNSSuffix": "tailabc.ts.net"},
+            }
+        ),
+    )
     responses["serve"] = (0, "No serve config")
 
     info = await ts.tailscale_status(_=None)
 
     assert info.installed and info.logged_in
     assert info.server_url == "https://macbook-pro.tailabc.ts.net"
+    assert info.http_url == f"http://macbook-pro.tailabc.ts.net:{ts.settings.serve_port}"
+    assert info.tailscale_ip_url == f"http://100.88.1.2:{ts.settings.serve_port}"
     assert info.serve_configured is False
     assert "一键开启" in info.hint
 

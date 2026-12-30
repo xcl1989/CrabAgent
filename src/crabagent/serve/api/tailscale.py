@@ -34,6 +34,8 @@ _CLI_CANDIDATES = (
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     "/opt/homebrew/bin/tailscale",
     "/usr/local/bin/tailscale",
+    r"C:\Program Files\Tailscale\tailscale.exe",
+    r"C:\Program Files (x86)\Tailscale\tailscale.exe",
 )
 
 # The CLI talks to the local daemon; a hang here would hang the request.
@@ -102,6 +104,9 @@ class TailnetInfo(BaseModel):
     """HTTPS ingress state."""
     serve_configured: bool
     serve_target: str
+    """Direct Tailscale HTTP endpoints (work immediately without `tailscale serve`)."""
+    http_url: str = ""
+    tailscale_ip_url: str = ""
     """LAN fallback (always probed; used when Tailscale is unavailable)."""
     lan_url: str
     """Suggested fix, if any."""
@@ -150,23 +155,35 @@ async def tailscale_status(_: User = Depends(get_current_user)) -> TailnetInfo:
     self_node = data.get("Self") or {}
     suffix = (data.get("CurrentTailnet") or {}).get("MagicDNSSuffix") or data.get("MagicDNSSuffix") or ""
     dns_name = (self_node.get("DNSName") or "").rstrip(".")
-    logged_in = bool(dns_name) and self_node.get("Online") is not False
-    server_url = f"https://{dns_name}" if logged_in and suffix else ""
+    ts_ips = self_node.get("TailscaleIPs") or []
+    ts_ipv4 = next((ip for ip in ts_ips if isinstance(ip, str) and "." in ip and not ip.startswith("127.")), "")
+    logged_in = bool(dns_name or ts_ipv4) and self_node.get("Online") is not False
+    port = settings.serve_port
+    server_url = f"https://{dns_name}" if logged_in and dns_name and suffix else ""
+    http_url = f"http://{dns_name}:{port}" if logged_in and dns_name else ""
+    tailscale_ip_url = f"http://{ts_ipv4}:{port}" if logged_in and ts_ipv4 else ""
 
     serve_code, serve_out = await _run(cli, "serve", "status")
     serve_text = serve_out if serve_code == 0 else ""
-    port = settings.serve_port
     serve_configured = f"127.0.0.1:{port}" in serve_text or f"localhost:{port}" in serve_text
 
     hint = ""
     if not suffix:
-        hint = "Tailnet 未启用 MagicDNS，无法生成 https 地址。"
+        hint = (
+            "Tailnet 未启用 MagicDNS，将使用 Tailscale IP 直连。"
+            if tailscale_ip_url
+            else "Tailnet 未启用 MagicDNS，无法生成 https 地址。"
+        )
     elif not serve_configured:
-        hint = "尚未开启 HTTPS 入口。点「一键开启」后，手机在任何网络都能连到这台 Mac。"
+        direct_target = http_url or tailscale_ip_url
+        hint = f"尚未开启 HTTPS 入口；当前已支持通过 {direct_target} 直连，也可点「一键开启」启用 HTTPS。"
     return TailnetInfo(
         installed=True, logged_in=logged_in, server_url=server_url, dns_name=dns_name,
         magic_dns_suffix=suffix, serve_configured=serve_configured,
-        serve_target=f"https://{dns_name}" if serve_configured else "", lan_url=lan_url, hint=hint,
+        serve_target=f"https://{dns_name}" if serve_configured else "",
+        http_url=http_url,
+        tailscale_ip_url=tailscale_ip_url,
+        lan_url=lan_url, hint=hint,
     )
 
 
@@ -253,9 +270,12 @@ async def enable_serve(_: User = Depends(get_current_user)) -> dict:
     # serve listens on HTTPS for the tailnet; the backend itself is plain HTTP,
     # so the proxy target must be http:// (https+insecure would 502).
     target = f"http://127.0.0.1:{port}"
-    log = _terminal_log(port)
-    _run_in_terminal(f'"{cli}" serve --bg --yes {target}', log)
-    out = await _wait_for_log(log)
+    if sys.platform == "darwin":
+        log = _terminal_log(port)
+        _run_in_terminal(f'"{cli}" serve --bg --yes {target}', log)
+        out = await _wait_for_log(log)
+    else:
+        _, out = await _run(cli, "serve", "--bg", "--yes", target)
 
     if await _serve_configured(cli, port):
         return {"status": "ok", "command": "", "output": "已开启。"}

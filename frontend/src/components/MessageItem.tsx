@@ -1496,9 +1496,11 @@ function MessageItemBase({
           iterations={msg.sub_agent_iterations}
           elapsed={msg.sub_agent_elapsed}
           tokens={msg.sub_agent_tokens}
-          content={msg.sub_agent_error || (completed ? msg.content : liveContent || msg.content)}
+          content={msg.sub_agent_error || (completed ? (liveContent && liveContent.includes("\n→ ") && !msg.content.includes("\n→ ") ? liveContent : msg.content) : liveContent || msg.content)}
           isActive={isActive}
           expanded={isActive}
+          workspace={workspace}
+          onPreviewImage={onPreviewImage}
           onToggleExpand={isActive ? () => onSubAgentClick?.(null) : undefined}
           onClick={() => {
             if (isActive) onSubAgentClick?.(null);

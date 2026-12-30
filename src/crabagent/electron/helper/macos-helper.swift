@@ -4178,6 +4178,7 @@ func runDaemon(secret: String) {
 // MARK: - Push-to-talk. Dedicated process; never accepts desktop actions.
 import Speech
 import AVFoundation
+import CoreMedia
 
 // One converter per clip. Only the tap produces PCM; release takes a locked snapshot.
 final class LocalVoicePCM: @unchecked Sendable {
@@ -4429,8 +4430,686 @@ final class VoiceClip {
     }
 }
 
+// MARK: - Live Meeting Dual-Channel Capture (Microphone + System Audio + Retained WAV)
+
+final class MeetingWavWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let path: String
+    private var handle: FileHandle?
+    private var dataBytes: UInt32 = 0
+    private var micQueue: [Int16] = []
+    private var sysQueue: [Int16] = []
+    private var timer: DispatchSourceTimer?
+    private var tickCount: Int = 0
+    private var paused = false
+    private let maxQueueSamples = 16000 * 3 // cap 3s drift buffer per channel
+
+    init?(path: String) {
+        self.path = path
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600])
+        guard let fh = try? FileHandle(forWritingTo: url) else { return nil }
+        self.handle = fh
+        writeHeader(dataSize: 0)
+        startMixer()
+    }
+
+    private func writeHeader(dataSize: UInt32) {
+        guard let fh = handle else { return }
+        var header = Data(capacity: 44)
+        let sampleRate: UInt32 = 16000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+        let riffSize: UInt32 = 36 &+ dataSize
+
+        header.append("RIFF".data(using: .ascii)!)
+        withUnsafeBytes(of: riffSize.littleEndian) { header.append(contentsOf: $0) }
+        header.append("WAVE".data(using: .ascii)!)
+        header.append("fmt ".data(using: .ascii)!)
+        withUnsafeBytes(of: UInt32(16).littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: channels.littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: sampleRate.littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: byteRate.littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: blockAlign.littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: bitsPerSample.littleEndian) { header.append(contentsOf: $0) }
+        header.append("data".data(using: .ascii)!)
+        withUnsafeBytes(of: dataSize.littleEndian) { header.append(contentsOf: $0) }
+        try? fh.seek(toOffset: 0)
+        try? fh.write(contentsOf: header)
+        _ = try? fh.seekToEnd()
+    }
+
+    func setPaused(_ value: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        paused = value
+        if value {
+            micQueue.removeAll(keepingCapacity: true)
+            sysQueue.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func pushMic(_ samples: [Int16]) {
+        lock.lock(); defer { lock.unlock() }
+        guard !paused, handle != nil else { return }
+        micQueue.append(contentsOf: samples)
+        if micQueue.count > maxQueueSamples {
+            micQueue.removeFirst(micQueue.count - maxQueueSamples)
+        }
+    }
+
+    func pushSys(_ samples: [Int16]) {
+        lock.lock(); defer { lock.unlock() }
+        guard !paused, handle != nil else { return }
+        sysQueue.append(contentsOf: samples)
+        if sysQueue.count > maxQueueSamples {
+            sysQueue.removeFirst(sysQueue.count - maxQueueSamples)
+        }
+    }
+
+    private func startMixer() {
+        let queue = DispatchQueue(label: "crabagent.meeting.wav", qos: .utility)
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
+        t.setEventHandler { [weak self] in
+            self?.drainTick(samplesPerTick: 800) // 50ms @ 16kHz
+        }
+        timer = t
+        t.resume()
+    }
+
+    private func drainTick(samplesPerTick: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard let fh = handle, !paused else { return }
+        let mCount = min(micQueue.count, samplesPerTick)
+        let sCount = min(sysQueue.count, samplesPerTick)
+        let count = max(mCount, sCount)
+        guard count > 0 else { return }
+
+        var mixed = [Int16](repeating: 0, count: count)
+        for i in 0..<count {
+            let a = i < mCount ? Int32(micQueue[i]) : 0
+            let b = i < sCount ? Int32(sysQueue[i]) : 0
+            mixed[i] = Int16(clamping: a + b)
+        }
+        if mCount > 0 { micQueue.removeFirst(mCount) }
+        if sCount > 0 { sysQueue.removeFirst(sCount) }
+
+        let byteCount = count * 2
+        mixed.withUnsafeBytes { raw in
+            try? fh.write(contentsOf: Data(raw))
+        }
+        dataBytes = dataBytes &+ UInt32(byteCount)
+        tickCount += 1
+        if tickCount % 40 == 0 {
+            writeHeader(dataSize: dataBytes)
+        }
+    }
+
+    func close() -> (path: String, durationMs: Int) {
+        timer?.cancel()
+        timer = nil
+        lock.lock(); defer { lock.unlock() }
+        // Drain any remaining queued samples
+        let count = max(micQueue.count, sysQueue.count)
+        if let fh = handle, count > 0 {
+            var mixed = [Int16](repeating: 0, count: count)
+            for i in 0..<count {
+                let a = i < micQueue.count ? Int32(micQueue[i]) : 0
+                let b = i < sysQueue.count ? Int32(sysQueue[i]) : 0
+                mixed[i] = Int16(clamping: a + b)
+            }
+            mixed.withUnsafeBytes { raw in try? fh.write(contentsOf: Data(raw)) }
+            dataBytes = dataBytes &+ UInt32(count * 2)
+        }
+        micQueue.removeAll()
+        sysQueue.removeAll()
+        writeHeader(dataSize: dataBytes)
+        try? handle?.close()
+        handle = nil
+        let durationMs = Int(Double(dataBytes) / 32.0) // 32 bytes per ms @ 16kHz Int16 mono
+        return (path, durationMs)
+    }
+}
+
+final class MeetingVADSegmenter: @unchecked Sendable {
+    private let lock = NSLock()
+    let channel: String
+    private let speechThreshold: Float
+    private let silenceEmitMs: Int = 750
+    private let minSegmentMs: Int = 900
+    private let maxSegmentMs: Int = 18000
+    private let preRollSamples: Int = 4800 // 300ms @ 16kHz
+    private let sampleRate: Int = 16000
+
+    private var preRoll: [Int16] = []
+    private var activeSamples: [Int16] = []
+    private var speaking = false
+    private var segmentStartOffsetMs: Int = 0
+    private var silenceSamples: Int = 0
+    private var latestLevel: Float = 0
+    private var emitHandler: (String, Int, Int, Data) -> Void
+
+    init(channel: String, speechThreshold: Float, onSegment: @escaping (String, Int, Int, Data) -> Void) {
+        self.channel = channel
+        self.speechThreshold = speechThreshold
+        self.emitHandler = onSegment
+    }
+
+    func currentLevel() -> Float {
+        lock.lock(); defer { lock.unlock() }
+        let val = latestLevel
+        latestLevel *= 0.6
+        return val
+    }
+
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        preRoll.removeAll(keepingCapacity: true)
+        activeSamples.removeAll(keepingCapacity: true)
+        speaking = false
+        silenceSamples = 0
+        latestLevel = 0
+    }
+
+    func feed(_ samples: [Int16], offsetMs: Int) {
+        guard !samples.isEmpty else { return }
+        var sumSq: Double = 0
+        for s in samples {
+            let f = Double(s) / 32768.0
+            sumSq += f * f
+        }
+        let rms = Float(sqrt(sumSq / Double(samples.count)))
+        let isSpeech = rms >= speechThreshold
+
+        var toEmit: (Int, Int, Data)? = nil
+
+        lock.lock()
+        latestLevel = max(latestLevel * 0.4, min(1.0, rms * 6.5))
+
+        if !speaking {
+            preRoll.append(contentsOf: samples)
+            if preRoll.count > preRollSamples {
+                preRoll.removeFirst(preRoll.count - preRollSamples)
+            }
+            if isSpeech {
+                speaking = true
+                silenceSamples = 0
+                let preMs = preRoll.count * 1000 / sampleRate
+                segmentStartOffsetMs = max(0, offsetMs - preMs)
+                activeSamples = preRoll
+                preRoll.removeAll(keepingCapacity: true)
+            }
+        } else {
+            activeSamples.append(contentsOf: samples)
+            if isSpeech {
+                silenceSamples = 0
+            } else {
+                silenceSamples += samples.count
+            }
+
+            let activeMs = activeSamples.count * 1000 / sampleRate
+            let silenceMs = silenceSamples * 1000 / sampleRate
+
+            if silenceMs >= silenceEmitMs && activeMs >= minSegmentMs {
+                let trimSamples = max(0, silenceSamples - 3200) // keep 200ms trailing air
+                let endIdx = max(sampleRate / 2, activeSamples.count - trimSamples)
+                let slice = Array(activeSamples.prefix(endIdx))
+                let durMs = slice.count * 1000 / sampleRate
+                toEmit = (segmentStartOffsetMs, durMs, pcmData(slice))
+                activeSamples.removeAll(keepingCapacity: true)
+                speaking = false
+                silenceSamples = 0
+            } else if activeMs >= maxSegmentMs {
+                // Soft-cut at the lowest energy 20ms frame in the last 2 seconds to avoid mid-word splits.
+                let frameSize = 320 // 20ms
+                let searchCount = min(activeSamples.count - preRollSamples, sampleRate * 2)
+                var cutIdx = activeSamples.count - preRollSamples
+                if searchCount > frameSize * 2 {
+                    let startSearch = activeSamples.count - searchCount
+                    var bestEnergy = Double.greatestFiniteMagnitude
+                    var idx = startSearch
+                    while idx + frameSize <= activeSamples.count - preRollSamples {
+                        var e: Double = 0
+                        for j in idx..<(idx + frameSize) {
+                            let v = Double(activeSamples[j])
+                            e += v * v
+                        }
+                        if e < bestEnergy {
+                            bestEnergy = e
+                            cutIdx = idx
+                        }
+                        idx += frameSize
+                    }
+                }
+                cutIdx = max(sampleRate, min(activeSamples.count, cutIdx))
+                let slice = Array(activeSamples.prefix(cutIdx))
+                let remainder = Array(activeSamples.suffix(from: max(0, cutIdx - preRollSamples)))
+                let durMs = slice.count * 1000 / sampleRate
+                toEmit = (segmentStartOffsetMs, durMs, pcmData(slice))
+                activeSamples = remainder
+                segmentStartOffsetMs = max(0, offsetMs - remainder.count * 1000 / sampleRate)
+                silenceSamples = 0
+            }
+        }
+        lock.unlock()
+
+        if let (startMs, durMs, data) = toEmit {
+            emitHandler(channel, startMs, durMs, data)
+        }
+    }
+
+    func flush() {
+        var toEmit: (Int, Int, Data)? = nil
+        lock.lock()
+        let activeMs = activeSamples.count * 1000 / sampleRate
+        if speaking && activeMs >= 450 {
+            toEmit = (segmentStartOffsetMs, activeMs, pcmData(activeSamples))
+        }
+        activeSamples.removeAll()
+        preRoll.removeAll()
+        speaking = false
+        silenceSamples = 0
+        lock.unlock()
+        if let (startMs, durMs, data) = toEmit {
+            emitHandler(channel, startMs, durMs, data)
+        }
+    }
+
+    private func pcmData(_ samples: [Int16]) -> Data {
+        return samples.withUnsafeBytes { Data($0) }
+    }
+}
+
+@available(macOS 13.0, *)
+final class MeetingSystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let onSamples: ([Int16]) -> Void
+    private let onError: (String) -> Void
+    private let converterLock = NSLock()
+    private var converter: AVAudioConverter?
+    private var lastSourceRate: Double = 0
+    private var lastSourceChannels: AVAudioChannelCount = 0
+    private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
+
+    init(onSamples: @escaping ([Int16]) -> Void, onError: @escaping (String) -> Void) {
+        self.onSamples = onSamples
+        self.onError = onError
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onError(error.localizedDescription)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio, sampleBuffer.isValid,
+              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else { return }
+
+        let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numSamples > 0 else { return }
+
+        var asbd = asbdPtr.pointee
+        guard let sourceFormat = AVAudioFormat(streamDescription: &asbd) else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        var ablSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &ablSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard ablSize > 0 else { return }
+
+        let rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawABL.deallocate() }
+        let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
+
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: ablSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(numSamples)) else { return }
+        inputBuffer.frameLength = AVAudioFrameCount(numSamples)
+
+        let srcList = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let dstList = UnsafeMutableAudioBufferListPointer(inputBuffer.mutableAudioBufferList)
+        for i in 0..<min(srcList.count, dstList.count) {
+            guard let srcData = srcList[i].mData, let dstData = dstList[i].mData else { continue }
+            let copyBytes = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
+            if copyBytes > 0 {
+                memcpy(dstData, srcData, copyBytes)
+            }
+        }
+
+        // Convert to 16kHz Int16 Mono
+        converterLock.lock()
+        if converter == nil || lastSourceRate != sourceFormat.sampleRate || lastSourceChannels != sourceFormat.channelCount {
+            converter = AVAudioConverter(from: sourceFormat, to: targetFormat)
+            lastSourceRate = sourceFormat.sampleRate
+            lastSourceChannels = sourceFormat.channelCount
+        }
+        let conv = converter
+        converterLock.unlock()
+
+        guard let conv else { return }
+        let outFrames = AVAudioFrameCount(ceil(Double(numSamples) * 16000.0 / max(1.0, sourceFormat.sampleRate))) + 64
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else { return }
+        var supplied = false
+        let convStatus = conv.convert(to: outBuffer, error: nil) { _, outState in
+            if supplied { outState.pointee = .noDataNow; return nil }
+            supplied = true
+            outState.pointee = .haveData
+            return inputBuffer
+        }
+        guard convStatus != .error, outBuffer.frameLength > 0, let ch = outBuffer.int16ChannelData else { return }
+        let count = Int(outBuffer.frameLength)
+        let arr = Array(UnsafeBufferPointer(start: ch[0], count: count))
+        onSamples(arr)
+    }
+}
+
+@available(macOS 13.0, *)
+final class MeetingSessionCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private let wantMic: Bool
+    private let wantSys: Bool
+    private let audioOutPath: String?
+
+    private var micMuted = false
+    private var sysMuted = false
+    private var paused = false
+    private var stopped = false
+    private let startedAt = ProcessInfo.processInfo.systemUptime
+
+    private let micEngine = AVAudioEngine()
+    private var micConverter: AVAudioConverter?
+    private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
+
+    private var scStream: SCStream?
+    private var sysOutput: MeetingSystemAudioOutput?
+    private let sysQueue = DispatchQueue(label: "crabagent.meeting.sysaudio", qos: .userInitiated)
+
+    private var wavWriter: MeetingWavWriter?
+    private var levelTimer: DispatchSourceTimer?
+    private var micVAD: MeetingVADSegmenter!
+    private var sysVAD: MeetingVADSegmenter!
+
+    init(wantMic: Bool, wantSys: Bool, audioOutPath: String?) {
+        self.wantMic = wantMic
+        self.wantSys = wantSys
+        self.audioOutPath = audioOutPath
+        self.micVAD = MeetingVADSegmenter(channel: "me", speechThreshold: 0.013) { [weak self] ch, startMs, durMs, pcm in
+            self?.emitSegment(channel: ch, offsetMs: startMs, durationMs: durMs, pcm: pcm)
+        }
+        self.sysVAD = MeetingVADSegmenter(channel: "other", speechThreshold: 0.008) { [weak self] ch, startMs, durMs, pcm in
+            self?.emitSegment(channel: ch, offsetMs: startMs, durationMs: durMs, pcm: pcm)
+        }
+    }
+
+    private func elapsedMs() -> Int {
+        return max(0, Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000))
+    }
+
+    private func emitSegment(channel: String, offsetMs: Int, durationMs: Int, pcm: Data) {
+        guard pcm.count >= 3200 else { return }
+        let capped = pcm.count > 992000 ? pcm.prefix(992000) : pcm
+        respond([
+            "event": "segment",
+            "id": UUID().uuidString,
+            "channel": channel,
+            "offsetMs": offsetMs,
+            "durationMs": durationMs,
+            "pcm": capped.base64EncodedString(),
+        ])
+    }
+
+    func start() async {
+        if let out = audioOutPath, !out.isEmpty {
+            wavWriter = MeetingWavWriter(path: out)
+        }
+
+        var micReady = false
+        var sysReady = false
+
+        if wantMic {
+            let micGranted = await AVCaptureDevice.requestAccess(for: .audio)
+            if micGranted {
+                do {
+                    try startMic()
+                    micReady = true
+                } catch {
+                    respond(["event": "channel_error", "channel": "mic", "text": "麦克风启动失败：\(error.localizedDescription)"])
+                }
+            } else {
+                respond(["event": "channel_error", "channel": "mic", "text": "未授予麦克风权限，请在系统设置中允许访问麦克风"])
+            }
+        }
+
+        if wantSys {
+            do {
+                try await startSystemAudio()
+                sysReady = true
+            } catch {
+                respond(["event": "channel_error", "channel": "sys", "text": "未授予系统录音（屏幕录制）权限或系统音频不可用：\(error.localizedDescription)"])
+            }
+        }
+
+        if !micReady && !sysReady {
+            let info = wavWriter?.close()
+            _ = info
+            respond(["event": "error", "text": "麦克风与系统音频均无法启动，请检查系统权限后重试"])
+            exit(1)
+        }
+
+        startLevelReporter()
+        respond([
+            "event": "ready",
+            "mic": micReady,
+            "sys": sysReady,
+            "audioPath": audioOutPath ?? "",
+        ])
+    }
+
+    private func startMic() throws {
+        let node = micEngine.inputNode
+        // Enable hardware/OS acoustic echo cancellation when supported by the current audio device.
+        try? node.setVoiceProcessingEnabled(true)
+        let source = node.outputFormat(forBus: 0)
+        guard source.sampleRate > 0, source.channelCount > 0,
+              let conv = AVAudioConverter(from: source, to: targetFormat) else {
+            throw HelperError.badRequest("麦克风音频格式不可用")
+        }
+        micConverter = conv
+        node.installTap(onBus: 0, bufferSize: 1600, format: source) { [weak self] buffer, _ in
+            guard let self else { return }
+            self.lock.lock()
+            let skip = self.paused || self.micMuted || self.stopped
+            self.lock.unlock()
+            if skip { return }
+
+            let outFrames = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000.0 / source.sampleRate)) + 64
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: self.targetFormat, frameCapacity: outFrames) else { return }
+            var supplied = false
+            let status = conv.convert(to: outBuf, error: nil) { _, state in
+                if supplied { state.pointee = .noDataNow; return nil }
+                supplied = true
+                state.pointee = .haveData
+                return buffer
+            }
+            guard status != .error, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData else { return }
+            let samples = Array(UnsafeBufferPointer(start: ch[0], count: Int(outBuf.frameLength)))
+            self.wavWriter?.pushMic(samples)
+            self.micVAD.feed(samples, offsetMs: self.elapsedMs())
+        }
+        try micEngine.start()
+    }
+
+    private func startSystemAudio() async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first else {
+            throw HelperError.preconditionFailed("未找到可用显示器以捕获系统音频")
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+        let config = SCStreamConfiguration()
+        config.capturesAudio = true
+        config.excludesCurrentProcessAudio = true
+        config.sampleRate = 16000
+        config.channelCount = 1
+        // Minimal video frame configuration so SCStream focuses strictly on audio with negligible GPU cost.
+        config.width = 2
+        config.height = 2
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+
+        let output = MeetingSystemAudioOutput(
+            onSamples: { [weak self] samples in
+                guard let self else { return }
+                self.lock.lock()
+                let skip = self.paused || self.sysMuted || self.stopped
+                self.lock.unlock()
+                if skip { return }
+                self.wavWriter?.pushSys(samples)
+                self.sysVAD.feed(samples, offsetMs: self.elapsedMs())
+            },
+            onError: { msg in
+                respond(["event": "channel_error", "channel": "sys", "text": "系统音频流中断：\(msg)"])
+            }
+        )
+        let stream = SCStream(filter: filter, configuration: config, delegate: output)
+        try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: sysQueue)
+        try await stream.startCapture()
+        self.sysOutput = output
+        self.scStream = stream
+    }
+
+    private func startLevelReporter() {
+        let q = DispatchQueue(label: "crabagent.meeting.levels", qos: .utility)
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(150))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let isPaused = self.paused || self.stopped
+            let mMuted = self.micMuted
+            let sMuted = self.sysMuted
+            self.lock.unlock()
+            if isPaused { return }
+            let micLv = mMuted ? 0 : Double(self.micVAD.currentLevel())
+            let sysLv = sMuted ? 0 : Double(self.sysVAD.currentLevel())
+            respond(["event": "level", "mic": round(micLv * 100) / 100, "sys": round(sysLv * 100) / 100])
+        }
+        levelTimer = t
+        t.resume()
+    }
+
+    func handleCommand(_ row: [String: Any]) {
+        guard let cmd = row["cmd"] as? String else { return }
+        if cmd == "mute" {
+            let ch = row["channel"] as? String ?? ""
+            let muted = row["muted"] as? Bool ?? false
+            lock.lock()
+            if ch == "mic" { micMuted = muted }
+            if ch == "sys" { sysMuted = muted }
+            lock.unlock()
+            if muted {
+                if ch == "mic" { micVAD.flush() }
+                if ch == "sys" { sysVAD.flush() }
+            }
+        } else if cmd == "pause" {
+            let p = row["paused"] as? Bool ?? false
+            lock.lock()
+            paused = p
+            lock.unlock()
+            wavWriter?.setPaused(p)
+            if p {
+                micVAD.flush()
+                sysVAD.flush()
+            }
+        } else if cmd == "stop" {
+            Task { await self.stopAndExit() }
+        }
+    }
+
+    private func markStopped() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopped { return false }
+        stopped = true
+        return true
+    }
+
+    func stopAndExit() async {
+        guard markStopped() else { return }
+
+        levelTimer?.cancel()
+        levelTimer = nil
+
+        micEngine.stop()
+        micEngine.inputNode.removeTap(onBus: 0)
+        if let stream = scStream {
+            try? await stream.stopCapture()
+            scStream = nil
+        }
+        micVAD.flush()
+        sysVAD.flush()
+
+        let closed = wavWriter?.close()
+        respond([
+            "event": "stopped",
+            "audioPath": closed?.path ?? "",
+            "durationMs": closed?.durationMs ?? elapsedMs(),
+        ])
+        exit(0)
+    }
+}
+
 // ── main ──
 var arguments = CommandLine.arguments
+if arguments.contains("--meeting") {
+    if #available(macOS 13.0, *) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        _ = CGMainDisplayID()
+
+        func argVal(_ prefix: String) -> String? {
+            return arguments.first(where: { $0.hasPrefix(prefix) }).map { String($0.dropFirst(prefix.count)) }
+        }
+        let wantMic = argVal("--mic=") != "0"
+        let wantSys = argVal("--sys=") != "0"
+        let audioOut = argVal("--audio-out=")
+
+        let capture = MeetingSessionCapture(wantMic: wantMic, wantSys: wantSys, audioOutPath: audioOut)
+        Thread.detachNewThread {
+            while let line = readLine() {
+                if let data = line.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    capture.handleCommand(obj)
+                }
+            }
+            Task { await capture.stopAndExit() }
+        }
+        Task { await capture.start() }
+        app.run()
+    } else {
+        respond(["event": "error", "text": "双通道会议转写需要 macOS 13 或更高版本"])
+    }
+    exit(0)
+}
 if arguments.contains("--voice") {
     if #available(macOS 26, *) {
         let app = NSApplication.shared

@@ -9,7 +9,6 @@ import { cn } from "./lib/cn";
 import { WorkStatusProvider } from "./hooks/useWorkStatus";
 import { toast } from "./components/ui/Toast";
 import { FtsStatusBar } from "./components/FtsStatusBar";
-import { BackgroundTasks } from "./components/BackgroundTasks";
 import { pageFromHash as parsePageFromHash, type PageId } from "./lib/routes";
 
 
@@ -385,7 +384,6 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
           </div>
         </div>
       )}
-      {page === "chat" && activeSessionId && <BackgroundTasks key={`${activeSessionId}:${activeBranch}`} sessionId={activeSessionId} activeBranch={activeBranch} />}
       <div className="flex-1 relative overflow-hidden">
         <div className={cn("absolute inset-0", page !== "chat" && "hidden")}>
           <ChatPage

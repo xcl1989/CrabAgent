@@ -1,5 +1,5 @@
 import { isLocalFileUri, OpenWorkspaceFileContext, workspaceLinkPath } from "./workspaceLink";
-import { createContext, memo, useCallback, useContext, type ReactNode } from "react";
+import { createContext, memo, useCallback, useContext, useMemo, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { WorkspaceMedia, workspaceVideoPath } from "./WorkspaceVideo";
 import { workspacePanel } from "../../lib/workspacePanel";
@@ -10,12 +10,17 @@ import rehypeHighlight from "rehype-highlight";
 import { CodeBlock } from "../ui";
 import { ChartBlock, KpiBlock } from "./ChartBlock";
 import { MermaidDiagram } from "./MermaidDiagram";
+import { isCodeBlockStreaming, type MarkdownNodePosition } from "./streamingCodeBlock";
 import { citationUrl, type WebCitations } from "./webCitations";
 import { WebCitationLink } from "./WebCitationLink";
 
 const WorkspaceContext = createContext<string | undefined>(undefined);
 const CitationContext = createContext<WebCitations | undefined>(undefined);
 const ImagePreviewContext = createContext<((url: string) => void) | undefined>(undefined);
+const StreamingContext = createContext<{ isStreaming: boolean; markdown: string }>({
+  isStreaming: false,
+  markdown: "",
+});
 
 function MarkdownLink({ children, node: _node, ...props }: any) {
   const citations = useContext(CitationContext);
@@ -94,18 +99,16 @@ function languageOf(node: any): string {
   return /language-([\w-]+)/.exec(className)?.[1]?.toLowerCase() || "";
 }
 
-function MarkdownPre({ children, isStreaming = false }: { children?: ReactNode; isStreaming?: boolean }) {
+function MarkdownPre({ node, children }: { node?: { position?: MarkdownNodePosition }; children?: ReactNode }) {
+  const { isStreaming, markdown } = useContext(StreamingContext);
   const code = Array.isArray(children) ? children[0] : children;
   const language = languageOf(code);
   const source = extractText(code).replace(/\n$/, "");
-  if (language === "mermaid") return <MermaidDiagram source={source} isStreaming={isStreaming} />;
-  if (language === "crab-chart") return <ChartBlock source={source} isStreaming={isStreaming} />;
-  if (language === "crab-kpi") return <KpiBlock source={source} isStreaming={isStreaming} />;
+  const blockStreaming = isCodeBlockStreaming(markdown, node?.position, isStreaming);
+  if (language === "mermaid") return <MermaidDiagram source={source} isStreaming={blockStreaming} />;
+  if (language === "crab-chart") return <ChartBlock source={source} isStreaming={blockStreaming} />;
+  if (language === "crab-kpi") return <KpiBlock source={source} isStreaming={blockStreaming} />;
   return <CodeBlock language={language} code={source}>{code}</CodeBlock>;
-}
-
-function StreamingMarkdownPre({ children }: { children?: ReactNode }) {
-  return <MarkdownPre isStreaming>{children}</MarkdownPre>;
 }
 
 const components = {
@@ -113,11 +116,6 @@ const components = {
   img: MarkdownImage,
   table: MarkdownTable,
   pre: MarkdownPre,
-};
-
-const streamingComponents = {
-  ...components,
-  pre: StreamingMarkdownPre,
 };
 
 const REMARK_PLUGINS = [remarkGfm];
@@ -148,18 +146,25 @@ function RichMarkdownBase({
     },
     [workspace],
   );
+  const streamingMarkdown = isStreaming ? children : "";
+  const streamingState = useMemo(
+    () => ({ isStreaming, markdown: streamingMarkdown }),
+    [isStreaming, streamingMarkdown],
+  );
   return (
     <WorkspaceContext.Provider value={workspace}>
       <CitationContext.Provider value={citations}>
         <ImagePreviewContext.Provider value={onPreviewImage}>
-          <ReactMarkdown
-            remarkPlugins={REMARK_PLUGINS}
-            rehypePlugins={isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
-            urlTransform={urlTransform}
-            components={isStreaming ? streamingComponents : components}
-          >
-            {children}
-          </ReactMarkdown>
+          <StreamingContext.Provider value={streamingState}>
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              rehypePlugins={isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
+              urlTransform={urlTransform}
+              components={components}
+            >
+              {children}
+            </ReactMarkdown>
+          </StreamingContext.Provider>
         </ImagePreviewContext.Provider>
       </CitationContext.Provider>
     </WorkspaceContext.Provider>

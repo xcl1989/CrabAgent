@@ -36,7 +36,17 @@ export type V2Block = {
   text: string;
 };
 export type V2Page = { id: string; label: string; blocks: V2Block[] };
+export type V2Action = {
+  id: string;
+  label: string;
+  kind: "task" | "calendar" | "report" | "push";
+  table: string;
+  titleField: string;
+  fields: string[];
+  dateField: string;
+};
 export type Spec = {
+  actions?: V2Action[];
   schemaVersion: 2;
   title: string;
   tables: V2Table[];
@@ -401,7 +411,7 @@ export default function WorkbenchV2({
                     </h1>
                     <p>
                       {doc
-                        ? "描述要调整的页面、指标或记录字段。"
+                        ? "描述要调整的页面、指标或记录字段。试试“给车辆添加跟进任务”或“给车辆添加全部动作”。"
                         : "连接已有数据，或从零开始。描述你需要什么，剩下的交给 AI。"}
                     </p>
                   </div>

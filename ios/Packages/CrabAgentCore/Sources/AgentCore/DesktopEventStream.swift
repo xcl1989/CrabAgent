@@ -118,6 +118,10 @@ public struct DesktopEventStream: @unchecked Sendable {
         self.session = session ?? Self.sharedStreamSession
     }
 
+    public static func resetConnections() {
+        sharedStreamSession.reset {}
+    }
+
     public func subscribe(
         serverURL: URL,
         token: String,
@@ -162,7 +166,8 @@ public struct DesktopEventStream: @unchecked Sendable {
 
     public static func streamURL(serverURL: URL, token: String, sessionID: String?) -> URL? {
         guard var comps = URLComponents(url: serverURL, resolvingAgainstBaseURL: false) else { return nil }
-        let prefix = (comps.path.isEmpty || comps.path == "/") ? "" : comps.path
+        var prefix = comps.path
+        while prefix.hasSuffix("/") { prefix.removeLast() }
         if let sessionID, !sessionID.isEmpty {
             comps.path = prefix + "/api/events"
             comps.queryItems = [

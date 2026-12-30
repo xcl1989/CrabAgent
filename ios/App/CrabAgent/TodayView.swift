@@ -276,7 +276,7 @@ struct TodayView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭引导")
             }
-            Text("连上任意模型即可随时对话、语音整理待办；扫码配对 Mac 还能远程交办与审批桌面任务。")
+            Text("连上任意模型即可随时对话、语音整理待办；扫码配对电脑还能远程交办与审批桌面任务。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
@@ -295,7 +295,7 @@ struct TodayView: View {
                     Button {
                         onOpenDesktop()
                     } label: {
-                        Label("连接 Mac", systemImage: "desktopcomputer")
+                        Label("连接电脑", systemImage: "desktopcomputer")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                     }

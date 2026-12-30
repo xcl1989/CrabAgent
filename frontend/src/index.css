@@ -627,10 +627,10 @@ pre code {
 .subagent-stat-badge {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10px;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  font-size: 10.5px;
   font-family: var(--font-mono, monospace);
   background: var(--bg-tertiary);
   color: var(--text-tertiary);
@@ -640,6 +640,16 @@ pre code {
   color: var(--accent-2);
   border-color: var(--accent-2-bg);
 }
+.subagent-markdown {
+  font-size: 12.5px;
+  line-height: 1.62;
+}
+.subagent-markdown h1 { font-size: 1.2em; margin: 0.9em 0 0.4em; }
+.subagent-markdown h2 { font-size: 1.12em; margin: 0.85em 0 0.35em; }
+.subagent-markdown h3, .subagent-markdown h4 { font-size: 1.04em; margin: 0.75em 0 0.3em; }
+.subagent-markdown p { margin: 0.45em 0; }
+.subagent-markdown ul, .subagent-markdown ol { margin: 0.4em 0; padding-left: 1.35em; }
+.subagent-markdown pre { font-size: 11.5px; }
 .subagent-timeline-entry {
   position: relative;
   padding-left: 16px;

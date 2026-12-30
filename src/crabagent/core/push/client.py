@@ -91,7 +91,9 @@ async def send_ntfy(
 
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.post(f"{base}/{topic}", content=payload.body[:2000], headers=headers)
+            resp = await client.post(
+                f"{base}/{topic}", content=payload.body[:2000], headers=httpx.Headers(headers, encoding="utf-8")
+            )
     except httpx.HTTPError as e:
         raise PushError(f"ntfy request failed: {e}") from e
 

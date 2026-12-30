@@ -581,6 +581,31 @@ class CalendarIcalSource(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class Meeting(Base):
+    """Persistent meeting record with live transcript, structured minutes, and retained audio."""
+
+    __tablename__ = "meetings"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: uuid4().hex)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, index=True)
+    session_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    workspace: Mapped[str] = mapped_column(Text, default="")
+    title: Mapped[str] = mapped_column(String(300), default="")
+    participants_json: Mapped[str] = mapped_column(Text, default="[]")
+    template: Mapped[str] = mapped_column(String(40), default="general")
+    status: Mapped[str] = mapped_column(String(20), default="active")  # active | paused | ended
+    notes_json: Mapped[str] = mapped_column(Text, default="[]")
+    minutes_json: Mapped[str] = mapped_column(Text, default="{}")
+    audio_path: Mapped[str] = mapped_column(Text, default="")
+    audio_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    asr_engine: Mapped[str] = mapped_column(String(40), default="")
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    started_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
+    ended_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class SharedMemory(Base):
     __tablename__ = "shared_memory"
 

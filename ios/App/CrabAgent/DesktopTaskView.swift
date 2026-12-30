@@ -42,8 +42,12 @@ struct DesktopTaskView: View {
         desktopID.flatMap { model.desktops.link(for: $0) } ?? model.desktops.activeLink ?? model.desktop
     }
     private var desktopName: String {
-        desktopID.flatMap { id in model.desktops.desktops.first { $0.id == id }?.name }
-            ?? model.desktops.active?.name ?? "Mac"
+        desktopID.flatMap { id in model.desktops.desktops.first { $0.id == id }?.shortDisplayName }
+            ?? model.desktops.active?.shortDisplayName ?? "桌面端"
+    }
+    private var desktopIconName: String {
+        desktopID.flatMap { id in model.desktops.desktops.first { $0.id == id }?.platformIconName }
+            ?? model.desktops.active?.platformIconName ?? "desktopcomputer"
     }
     private var desktopHost: String? {
         link.config?.serverURL.host
@@ -101,7 +105,7 @@ struct DesktopTaskView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("Mac 上的执行会被立即中止，已完成的部分成果会保留。")
+            Text("\(desktopName) 上的执行会被立即中止，已完成的部分成果会保留。")
         }
     }
 
@@ -589,8 +593,9 @@ struct DesktopTaskView: View {
     }
 
     private func refreshLiveActivityStatus() {
-        let taskID = current.id
-        trackingLiveActivity = Activity<DesktopTaskActivityAttributes>.activities.contains { $0.attributes.taskID == taskID }
+        trackingLiveActivity = LiveActivityCoordinator.shared.isTracking(
+            activityKey: LiveActivityCoordinator.desktopTaskKey(current.id)
+        )
     }
 
     private func startLiveActivityManually() {
@@ -599,87 +604,62 @@ struct DesktopTaskView: View {
             return
         }
         let step = liveStep.isEmpty ? current.label : liveStep
-        let state = DesktopTaskActivityAttributes.ContentState(
+        let ok = LiveActivityCoordinator.shared.startOrUpdateDesktopTask(
+            desktopName: desktopName,
+            iconName: desktopIconName,
+            desktopHost: desktopHost,
+            taskID: current.id,
+            title: current.title,
             status: pendingRequests.isEmpty ? current.status : "waiting_user",
             stepSummary: step,
             pendingApprovals: pendingRequests.count,
-            updatedAt: .now
+            createIfMissing: true,
+            respectPreference: false
         )
-        let taskID = current.id
-        let name = desktopName
-        let host = desktopHost
-        let title = current.title
-        _Concurrency.Task {
-            let ok = await Self.applyLiveActivityUpdate(
-                taskID: taskID, desktopName: name, desktopHost: host, title: title, state: state, createIfMissing: true
-            )
-            if ok {
-                trackingLiveActivity = true
-                liveActivityNotice = "已开启灵动岛跟踪（仅在 App 前台活跃时实时更新）。"
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            } else {
-                liveActivityNotice = "无法开启灵动岛，请检查系统「实时活动」权限。"
-            }
+        if ok {
+            trackingLiveActivity = true
+            liveActivityNotice = "已开启灵动岛跟踪。"
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } else {
+            liveActivityNotice = "无法开启灵动岛，请检查系统「实时活动」权限。"
         }
     }
 
     private func stopLiveActivityManually() {
         trackingLiveActivity = false
         liveActivityNotice = "已停止灵动岛跟踪。"
-        endLiveActivity(finalStatus: current.status, summary: "已停止跟踪", immediate: true)
+        LiveActivityCoordinator.shared.endDesktopTask(
+            taskID: current.id,
+            finalStatus: current.status,
+            summary: "已停止跟踪",
+            immediate: true
+        )
     }
 
     private func updateExistingLiveActivity(step: String, pendingApprovals: Int = 0) {
-        guard trackingLiveActivity, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let state = DesktopTaskActivityAttributes.ContentState(
+        guard trackingLiveActivity else { return }
+        LiveActivityCoordinator.shared.startOrUpdateDesktopTask(
+            desktopName: desktopName,
+            iconName: desktopIconName,
+            desktopHost: desktopHost,
+            taskID: current.id,
+            title: current.title,
             status: pendingApprovals > 0 ? "waiting_user" : current.status,
             stepSummary: step,
             pendingApprovals: pendingApprovals,
-            updatedAt: .now
+            createIfMissing: false,
+            respectPreference: false
         )
-        let taskID = current.id
-        let name = desktopName
-        let host = desktopHost
-        let title = current.title
-        _Concurrency.Task.detached {
-            _ = await Self.applyLiveActivityUpdate(
-                taskID: taskID, desktopName: name, desktopHost: host, title: title, state: state, createIfMissing: false
-            )
-        }
     }
 
     private func endLiveActivity(finalStatus: String, summary: String, immediate: Bool = false) {
         trackingLiveActivity = false
-        let state = DesktopTaskActivityAttributes.ContentState(
-            status: finalStatus, stepSummary: summary, pendingApprovals: 0, updatedAt: .now
+        LiveActivityCoordinator.shared.endDesktopTask(
+            taskID: current.id,
+            finalStatus: finalStatus,
+            summary: summary,
+            immediate: immediate
         )
-        let taskID = current.id
-        _Concurrency.Task.detached {
-            await Self.applyLiveActivityEnd(taskID: taskID, state: state, immediate: immediate)
-        }
-    }
-
-    private nonisolated static func applyLiveActivityUpdate(
-        taskID: Int, desktopName: String, desktopHost: String?, title: String,
-        state: DesktopTaskActivityAttributes.ContentState, createIfMissing: Bool
-    ) async -> Bool {
-        if let existing = Activity<DesktopTaskActivityAttributes>.activities.first(where: { $0.attributes.taskID == taskID }) {
-            await existing.update(ActivityContent(state: state, staleDate: nil))
-            return true
-        } else if createIfMissing {
-            let attrs = DesktopTaskActivityAttributes(desktopName: desktopName, desktopHost: desktopHost, taskID: taskID, taskTitle: title)
-            return (try? Activity.request(attributes: attrs, content: ActivityContent(state: state, staleDate: nil))) != nil
-        }
-        return false
-    }
-
-    private nonisolated static func applyLiveActivityEnd(
-        taskID: Int, state: DesktopTaskActivityAttributes.ContentState, immediate: Bool
-    ) async {
-        let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .after(.now.addingTimeInterval(300))
-        for activity in Activity<DesktopTaskActivityAttributes>.activities where activity.attributes.taskID == taskID {
-            await activity.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: policy)
-        }
     }
 }
 

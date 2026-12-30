@@ -53,6 +53,8 @@ struct DesktopView: View {
     private var activeDesktop: PairedDesktop? { model.desktops.active }
     private var link: DesktopLink { model.desktops.activeLink ?? model.desktop }
     private var isPaired: Bool { model.desktops.hasDesktop || model.desktop.isPaired }
+    private var desktopLabel: String { activeDesktop?.shortDisplayName ?? link.config?.serverURL.host ?? "桌面端" }
+    private var otherDesktopRequests: [AggregatedDesktopRequest] { model.desktops.otherDesktopPendingRequests }
 
     var body: some View {
         NavigationStack {
@@ -69,24 +71,26 @@ struct DesktopView: View {
                 if isPaired {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button { showNewHandoff = true } label: { Image(systemName: "square.and.pencil") }
-                            .accessibilityLabel("交给 Mac 新任务")
+                            .accessibilityLabel("交给桌面新任务")
                             .disabled(link.config == nil)
                         Menu {
                             Button {
                                 _Concurrency.Task {
+                                    async let inactive: Void = model.desktops.refreshInactiveDesktops(force: true)
                                     await link.probe()
-                                    await link.refresh()
+                                    await link.refresh(force: true)
+                                    _ = await inactive
                                     syncDesktopWidgetSnapshot()
                                     sseGeneration &+= 1
                                 }
                             } label: {
-                                Label("刷新状态", systemImage: "arrow.clockwise")
+                                Label("刷新全部电脑", systemImage: "arrow.clockwise")
                             }
                             .disabled(link.config == nil)
                             Button {
                                 showPairing = true
                             } label: {
-                                Label("连接新 Mac", systemImage: "qrcode.viewfinder")
+                                Label("连接新电脑", systemImage: "qrcode.viewfinder")
                             }
                             Button {
                                 showDesktopSettings = true
@@ -98,7 +102,7 @@ struct DesktopView: View {
                                 Button(role: .destructive) {
                                     stopCurtainAndLock()
                                 } label: {
-                                    Label("停止隐私挂机并锁定 Mac", systemImage: "lock.fill")
+                                    Label("停止隐私挂机并锁屏", systemImage: "lock.fill")
                                 }
                                 .disabled(lockingCurtain)
                             }
@@ -136,10 +140,23 @@ struct DesktopView: View {
                         let targetDesktopID = activeDesktopID
                         await link.refresh()
                         syncDesktopWidgetSnapshot()
+                        let matchedTask: DesktopTask?
                         if let existing = link.tasks.first(where: { $0.id == result.taskID }) {
-                            detailTarget = DetailTarget(desktopID: targetDesktopID, task: existing)
-                        } else if let fetched = try? await link.task(id: result.taskID) {
-                            detailTarget = DetailTarget(desktopID: targetDesktopID, task: fetched)
+                            matchedTask = existing
+                        } else {
+                            matchedTask = try? await link.task(id: result.taskID)
+                        }
+                        if let task = matchedTask {
+                            LiveActivityCoordinator.shared.startOrUpdateDesktopTask(
+                                desktopName: desktopLabel,
+                                iconName: activeDesktop?.platformIconName ?? "desktopcomputer",
+                                desktopHost: link.config?.serverURL.host,
+                                taskID: task.id,
+                                title: task.title,
+                                status: task.status,
+                                stepSummary: "已派发到 \(desktopLabel)，正在执行…"
+                            )
+                            detailTarget = DetailTarget(desktopID: targetDesktopID, task: task)
                         }
                     }
                 }
@@ -161,15 +178,41 @@ struct DesktopView: View {
             .task(id: "\(activeDesktopID?.uuidString ?? "legacy")-\(sseGeneration)-\(scenePhase == .active)") {
                 network.start()
                 guard scenePhase == .active, isPaired, link.config != nil else { return }
-                await link.probe()
-                await link.refresh()
+                // Background-sync inactive desktops without ever blocking SSE or the active host.
+                let inactiveTask = _Concurrency.Task {
+                    await model.desktops.refreshInactiveDesktops()
+                    syncDesktopWidgetSnapshot()
+                }
+                defer { inactiveTask.cancel() }
+
+                let wasReachable: Bool = {
+                    if case .reachable = link.reachability { return true }
+                    return false
+                }()
+                let recentlyProbed = wasReachable
+                    && link.lastProbedAt.map { Date().timeIntervalSince($0) < 15 } == true
+                if !recentlyProbed {
+                    // Stay silent if already reachable so switching desktops never flashes gray.
+                    await link.probe(silent: wasReachable)
+                }
+                let recentlyRefreshed = wasReachable
+                    && link.lastRefreshedAt.map { Date().timeIntervalSince($0) < 5 } == true
+                if !recentlyRefreshed {
+                    await link.refresh()
+                }
                 syncDesktopWidgetSnapshot()
                 await handlePendingNavigationIfNeeded()
                 await subscribeGlobalSSE()
             }
             .onChange(of: network.pathRevision) { _, _ in
                 guard scenePhase == .active, isPaired, link.config != nil else { return }
+                URLSessionDesktopTransport.resetConnections()
+                DesktopEventStream.resetConnections()
                 _Concurrency.Task {
+                    _Concurrency.Task {
+                        await model.desktops.refreshInactiveDesktops(force: true)
+                        syncDesktopWidgetSnapshot()
+                    }
                     await link.probe()
                     await link.refresh()
                     syncDesktopWidgetSnapshot()
@@ -181,7 +224,13 @@ struct DesktopView: View {
             }
             .refreshable {
                 if link.config != nil {
+                    async let inactive: Void = model.desktops.refreshInactiveDesktops(force: true)
+                    if link.reachability != .reachable {
+                        URLSessionDesktopTransport.resetConnections()
+                        await link.probe()
+                    }
                     await link.refresh(force: true)
+                    _ = await inactive
                     syncDesktopWidgetSnapshot()
                     if link.reachability != .reachable {
                         sseGeneration &+= 1
@@ -195,9 +244,9 @@ struct DesktopView: View {
 
     private var unpaired: some View {
         ContentUnavailableView(
-            "还没有连接 Mac",
+            "还没有连接电脑",
             systemImage: "desktopcomputer",
-            description: Text(deepLinkNotice ?? "扫码配对后，可以把事情交给 Mac 处理，在手机上跟进进度、审批、取回成果。手机和 Mac 需在同一 Wi-Fi，或通过 Tailscale 连接。")
+            description: Text(deepLinkNotice ?? "扫码配对后，可以把事情交给桌面端处理，在手机上跟进进度、审批、取回成果。手机和电脑需在同一 Wi-Fi，或通过 Tailscale 连接。")
         )
         .overlay(alignment: .bottom) {
             Button {
@@ -213,6 +262,10 @@ struct DesktopView: View {
 
     private var paired: some View {
         List {
+            if model.desktops.desktops.count > 1 {
+                desktopSwitcherSection
+            }
+
             headerSection
 
             if let curtain = link.curtainStatus, curtain.active, link.config != nil {
@@ -222,7 +275,7 @@ struct DesktopView: View {
             if link.config == nil {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label("这台 Mac 的配对授权已失效（可能已在桌面端移除）。", systemImage: "exclamationmark.triangle.fill")
+                        Label("这台电脑的配对授权已失效（可能已在桌面端移除）。", systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(.orange)
                         HStack(spacing: 10) {
@@ -230,7 +283,7 @@ struct DesktopView: View {
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                             if let activeID = model.desktops.activeID {
-                                Button("移除此 Mac", role: .destructive) {
+                                Button("移除此电脑", role: .destructive) {
                                     model.desktops.remove(activeID)
                                     if !model.desktops.hasDesktop { link.unpair(); model.desktop.unpair() }
                                     syncDesktopWidgetSnapshot()
@@ -262,6 +315,7 @@ struct DesktopView: View {
                         Spacer()
                         Button("重试") {
                             _Concurrency.Task {
+                                URLSessionDesktopTransport.resetConnections()
                                 await link.probe()
                                 await link.refresh()
                                 syncDesktopWidgetSnapshot()
@@ -277,6 +331,10 @@ struct DesktopView: View {
 
             if !link.requests.isEmpty {
                 requestsSection
+            }
+
+            if !otherDesktopRequests.isEmpty {
+                otherDesktopRequestsSection
             }
 
             if !link.runningAgents.isEmpty {
@@ -302,15 +360,106 @@ struct DesktopView: View {
         }
     }
 
-    /// Single compact status strip: active Mac name + live online/offline dot.
+    /// Horizontal multi-desktop switcher strip showing live online status,
+    /// platform icon, and pending approval / running badges across all paired computers.
+    private var desktopSwitcherSection: some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(model.desktops.desktops) { desktop in
+                        let dLink = model.desktops.link(for: desktop)
+                        let isSelected = desktop.id == model.desktops.activeID
+                        let dotColor = Self.dotColor(for: dLink)
+                        let pendingCount = dLink.requests.count
+                        let runningCount = dLink.runningAgents.count
+                        Button {
+                            if !isSelected {
+                                UISelectionFeedbackGenerator().selectionChanged()
+                                model.desktops.setActive(desktop.id)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(dotColor)
+                                    .frame(width: 7, height: 7)
+                                Image(systemName: desktop.platformIconName)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(isSelected ? Color.teal : Color.secondary)
+                                Text(desktop.shortDisplayName)
+                                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                                    .lineLimit(1)
+                                if pendingCount > 0 {
+                                    Text("\(pendingCount)")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange, in: Capsule())
+                                        .foregroundStyle(.white)
+                                } else if runningCount > 0 {
+                                    HStack(spacing: 2) {
+                                        Image(systemName: "bolt.fill")
+                                            .font(.system(size: 8))
+                                        Text("\(runningCount)")
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                    }
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.teal.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(.teal)
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(
+                                isSelected ? Color.teal.opacity(0.14) : Color(.secondarySystemGroupedBackground),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isSelected ? Color.teal.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            .listRowBackground(Color.clear)
+        }
+    }
+
+    /// Single compact status strip: active desktop name + live online/offline dot.
     private var headerSection: some View {
         Section {
             HStack(spacing: 10) {
-                Circle().fill(statusColor).frame(width: 9, height: 9)
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: activeDesktop?.platformIconName ?? "desktopcomputer")
+                        .font(.title3)
+                        .foregroundStyle(statusColor == .green ? .teal : .secondary)
+                        .frame(width: 28, height: 28)
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 9, height: 9)
+                        .overlay(Circle().stroke(Color(.secondarySystemGroupedBackground), lineWidth: 1.5))
+                        .offset(x: 2, y: 2)
+                }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(activeDesktop?.name ?? link.config?.serverURL.host ?? "Mac")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(activeDesktop?.name ?? link.config?.serverURL.host ?? "桌面端")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let platform = activeDesktop?.inferredPlatform, platform != .unknown {
+                            Text(platform.label)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Text(statusText)
                         .font(.caption)
                         .foregroundStyle(statusTextColor)
@@ -320,39 +469,30 @@ struct DesktopView: View {
                 if link.isRefreshing {
                     ProgressView().controlSize(.small)
                 } else if model.desktops.desktops.count > 1 {
-                    Menu {
-                        ForEach(model.desktops.desktops) { desktop in
-                            Button {
-                                model.desktops.setActive(desktop.id)
-                            } label: {
-                                if desktop.id == model.desktops.activeID {
-                                    Label(desktop.name, systemImage: "checkmark")
-                                } else {
-                                    Text(desktop.name)
-                                }
-                            }
-                        }
-                    } label: {
-                        Text("切换")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10).padding(.vertical, 4)
-                            .background(Color.teal.opacity(0.12), in: Capsule())
-                            .foregroundStyle(.teal)
-                    }
+                    let online = model.desktops.onlineDesktopCount
+                    let total = model.desktops.desktops.count
+                    Text("\(online)/\(total) 在线")
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background((online > 0 ? Color.teal : Color.orange).opacity(0.12), in: Capsule())
+                        .foregroundStyle(online > 0 ? Color.teal : Color.orange)
                 }
             }
             .padding(.vertical, 2)
         }
     }
 
-    private var statusColor: Color {
-        guard link.config != nil else { return .orange }
-        switch link.reachability {
+    private static func dotColor(for targetLink: DesktopLink) -> Color {
+        guard targetLink.config != nil else { return .orange }
+        switch targetLink.reachability {
         case .reachable: return .green
         case .checking: return .gray
         case .unreachable: return .orange
         }
     }
+
+    private var statusColor: Color { Self.dotColor(for: link) }
 
     private var statusTextColor: Color {
         guard link.config != nil else { return .orange }
@@ -369,11 +509,11 @@ struct DesktopView: View {
         case .reachable:
             let via = link.activeTransportLabel
             if let ms = link.latencyMs {
-                return "Mac 在线 · \(via) · \(ms)ms"
+                return "已连接 · \(via) · \(ms)ms"
             }
-            return "Mac 在线 · \(via)"
+            return "已连接 · \(via)"
         case .checking: return "正在连接…"
-        case .unreachable(let why): return "连不上 Mac（\(why)）"
+        case .unreachable(let why): return "连不上（\(why)）"
         }
     }
 
@@ -384,7 +524,7 @@ struct DesktopView: View {
                     Image(systemName: "lock.shield.fill")
                         .foregroundStyle(.indigo)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Mac 正在隐私挂机")
+                        Text("\(desktopLabel) 正在隐私挂机")
                             .font(.subheadline.weight(.semibold))
                         Text(curtainRemainingText(curtain.remainingSeconds))
                             .font(.caption)
@@ -401,7 +541,7 @@ struct DesktopView: View {
                         } else {
                             Image(systemName: "lock.fill")
                         }
-                        Text(lockingCurtain ? "正在停止并锁定 Mac…" : "停止挂机并立即锁屏")
+                        Text(lockingCurtain ? "正在停止并锁屏…" : "停止挂机并立即锁屏")
                             .font(.subheadline.weight(.medium))
                     }
                     .frame(maxWidth: .infinity)
@@ -431,7 +571,7 @@ struct DesktopView: View {
             defer { lockingCurtain = false }
             do {
                 _ = try await link.exitCurtain(lockScreen: true)
-                deepLinkNotice = "已远程停止挂机并锁定 Mac"
+                deepLinkNotice = "已远程停止挂机并锁定 \(desktopLabel)"
                 await link.refresh(force: true)
                 syncDesktopWidgetSnapshot()
             } catch let err as DesktopLinkError {
@@ -457,6 +597,40 @@ struct DesktopView: View {
             HStack(spacing: 6) {
                 Text("等你处理")
                 Text("\(link.requests.count)")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var otherDesktopRequestsSection: some View {
+        Section {
+            ForEach(otherDesktopRequests) { item in
+                Button {
+                    confirmTarget = ConfirmTarget(desktopID: item.desktopID, request: item.request)
+                } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 5) {
+                            Image(systemName: item.platformIcon)
+                                .font(.caption2.weight(.semibold))
+                            Text(item.desktopShortName)
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.teal.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.teal)
+                        RequestRow(request: item.request)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Text("其他电脑等你处理")
+                Text("\(otherDesktopRequests.count)")
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 6).padding(.vertical, 1)
                     .background(Color.orange.opacity(0.18), in: Capsule())
@@ -517,7 +691,7 @@ struct DesktopView: View {
             }
         } header: {
             HStack(spacing: 6) {
-                Text("Mac 正在运行")
+                Text("桌面正在运行")
                 Text("\(link.runningAgents.count)")
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 6).padding(.vertical, 1)
@@ -545,9 +719,9 @@ struct DesktopView: View {
                 ContentUnavailableView {
                     Label("暂无桌面任务", systemImage: "checklist")
                 } description: {
-                    Text("点右上角新建，或在「助手」对话里直接让 Mac 帮你处理电脑上的事。")
+                    Text("点右上角新建，或在「助手」对话里直接让桌面端帮你处理电脑上的事。")
                 } actions: {
-                    Button("交给 Mac 新任务") { showNewHandoff = true }
+                    Button("交给桌面新任务") { showNewHandoff = true }
                         .buttonStyle(.bordered)
                 }
             }
@@ -587,7 +761,7 @@ struct DesktopView: View {
                 ContentUnavailableView(
                     "暂无桌面会话",
                     systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Mac 端的近期对话会显示在这里，点开即可继续聊。")
+                    description: Text("桌面端的近期对话会显示在这里，点开即可继续聊。")
                 )
             }
         } else {
@@ -673,10 +847,10 @@ struct DesktopView: View {
             } catch {
                 if _Concurrency.Task.isCancelled { return }
             }
-            if (link.config?.candidateURLs.count ?? 0) > 1 {
-                await link.probe()
-            }
             attempt = min(attempt + 1, 5)
+            if attempt >= 2, (link.config?.candidateURLs.count ?? 0) > 1 {
+                await link.probe(silent: true)
+            }
             let delay = min(30.0, pow(2.0, Double(attempt)))
             try? await _Concurrency.Task.sleep(for: .seconds(delay))
         }
@@ -684,7 +858,7 @@ struct DesktopView: View {
 
     private func syncDesktopWidgetSnapshot() {
         let existing = WidgetSnapshotStore.load()
-        let nextDesktopName = isPaired ? (activeDesktop?.name ?? link.config?.serverURL.host ?? "Mac") : nil
+        let nextDesktopName = isPaired ? (activeDesktop?.shortDisplayName ?? link.config?.serverURL.host ?? "桌面端") : nil
         let nextOnline: Bool
         if case .reachable = link.reachability, link.config != nil {
             nextOnline = true
@@ -692,7 +866,7 @@ struct DesktopView: View {
             nextOnline = false
         }
         let nextOpen = runningTasks.count
-        let nextApprovals = link.requests.count
+        let nextApprovals = model.desktops.hasDesktop ? model.desktops.totalPendingApprovals : link.requests.count
         guard existing.desktopName != nextDesktopName
             || existing.desktopOnline != nextOnline
             || existing.openDesktopTasks != nextOpen
@@ -736,14 +910,14 @@ struct DesktopView: View {
         guard let pending = pendingNavigation else { return }
         pendingNavigation = nil
         guard isPaired else {
-            deepLinkNotice = "请先扫码连接 Mac，再查看对应的桌面任务或审批。"
+            deepLinkNotice = "请先扫码连接电脑，再查看对应的桌面任务或审批。"
             return
         }
         if let host = pending.desktopHost, !host.isEmpty {
             if let matched = model.desktops.desktop(matchingHost: host) {
                 model.desktops.setActive(matched.id)
             } else {
-                deepLinkNotice = "未找到名为「\(host)」的已配对 Mac，已为你显示当前连接的电脑。"
+                deepLinkNotice = "未找到名为「\(host)」的已配对电脑，已为你显示当前连接的电脑。"
             }
         }
         let targetDesktopID = model.desktops.activeID
@@ -1248,7 +1422,7 @@ struct RequestDecisionSheet: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
                 .padding(.top, 1)
-            Text("这是高风险操作，批准后将在 Mac 上立即执行。请核对上方命令或目标路径无误后再确认。")
+            Text("这是高风险操作，批准后将在目标电脑上立即执行。请核对上方命令或目标路径无误后再确认。")
                 .font(.caption)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)

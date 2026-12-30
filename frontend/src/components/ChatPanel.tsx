@@ -620,8 +620,16 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     }, [clearProgrammaticScrollGuard, getDistanceFromBottom]);
     const onPreviewImage = useCallback((url: string) => setPreviewImage(url), []);
 
-    // Poll the live content ref ONLY while the viewed sub-agent is still running
-    // (completed historical sub-agent cards never need periodic re-renders).
+    // Poll the live content ref while any sub-agent is running so both
+    // expanded cards and collapsed running summaries stay up to date.
+    const hasRunningSubAgent = useMemo(
+      () =>
+        messages.some(
+          (m) => m.role === "sub_agent" && !m.sub_agent_error && m.sub_agent_elapsed === undefined,
+        ),
+      [messages],
+    );
+
     const isViewedSubAgentRunning = useMemo(() => {
       if (!resolvedSubAgentId) return false;
       const card = messages.find(
@@ -633,17 +641,18 @@ const ChatPanel = memo(forwardRef<HTMLDivElement, Props>(
     }, [messages, resolvedSubAgentId]);
 
     useEffect(() => {
-      if (!resolvedSubAgentId || !getSubAgentContent || !isViewedSubAgentRunning) return;
+      if (!getSubAgentContent || !hasRunningSubAgent) return;
+      const intervalMs = isViewedSubAgentRunning ? 300 : 600;
       modalTimerRef.current = setInterval(() => {
         setLiveTick((t) => t + 1);
-      }, 300);
+      }, intervalMs);
       return () => {
         if (modalTimerRef.current) {
           clearInterval(modalTimerRef.current);
           modalTimerRef.current = null;
         }
       };
-    }, [resolvedSubAgentId, getSubAgentContent, isViewedSubAgentRunning]);
+    }, [getSubAgentContent, hasRunningSubAgent, isViewedSubAgentRunning]);
 
     // Reference liveTick so the linter doesn't complain; the interval
     // bumps this counter to trigger re-renders during streaming.

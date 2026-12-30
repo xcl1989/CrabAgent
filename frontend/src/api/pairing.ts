@@ -54,6 +54,8 @@ export interface TailnetInfo {
   magic_dns_suffix: string;
   serve_configured: boolean;
   serve_target: string;
+  http_url?: string;
+  tailscale_ip_url?: string;
   lan_url: string;
   hint: string;
 }

@@ -110,7 +110,7 @@ struct DesktopHandoffSheet: View {
         NavigationStack {
             Form {
                 if model.desktops.desktops.count > 1 {
-                    Section("目标 Mac") {
+                    Section("目标电脑") {
                         Picker("执行电脑", selection: Binding(
                             get: { effectiveDesktopID ?? model.desktops.desktops.first?.id ?? UUID() },
                             set: { newID in
@@ -125,7 +125,12 @@ struct DesktopHandoffSheet: View {
                             }
                         )) {
                             ForEach(model.desktops.desktops) { desktop in
-                                Text(desktop.name).tag(desktop.id)
+                                let dLink = model.desktops.link(for: desktop)
+                                let statusSuffix: String = {
+                                    if case .reachable = dLink.reachability { return " · 在线" }
+                                    return ""
+                                }()
+                                Text("\(desktop.shortDisplayName)\(statusSuffix)").tag(desktop.id)
                             }
                         }
                     }
@@ -231,7 +236,7 @@ struct DesktopHandoffSheet: View {
                             }
                         } header: { Text("桌面 Agent 与模型") } footer: {
                             if let chosen = selectedAgentObj, !chosen.isReady {
-                                Text("该外部 Agent 尚未在桌面端完成连接检查，请先在 Mac 端启用或选择其他 Agent。")
+                                Text("该外部 Agent 尚未在桌面端完成连接检查，请先在桌面端启用或选择其他 Agent。")
                                     .foregroundStyle(.orange)
                             } else {
                                 Text("可选默认助手、专业子 Agent 或已就绪的 Antigravity (ACP)，并指定本次任务使用的模型；写操作和命令仍会回到手机审批。")
@@ -287,7 +292,7 @@ struct DesktopHandoffSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .interactiveDismissDisabled(sending || isDirty)
-            .navigationTitle("交给 Mac 处理")
+            .navigationTitle("交给桌面处理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

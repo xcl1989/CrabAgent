@@ -108,3 +108,103 @@ async def test_opencode_go_request_headers(monkeypatch: pytest.MonkeyPatch):
         lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs),
     )
     assert await quota_api._query_opencode_go_quota("test-key") == {"usage": {}}
+
+
+@pytest.mark.asyncio
+async def test_normalized_quota_and_balance_separation(monkeypatch: pytest.MonkeyPatch):
+    # 1. DeepSeek returns kind == "balance" (monetary, no percentage windows)
+    ds_provider = SimpleNamespace(
+        name="ds", display_name="DeepSeek", provider_type="deepseek", api_key="k", base_url=""
+    )
+    monkeypatch.setattr(quota_api, "get_provider", lambda _n: _async_val(ds_provider))
+    monkeypatch.setattr(
+        quota_api,
+        "_query_deepseek_balance",
+        lambda _k: _async_val({
+            "is_available": True,
+            "balance_infos": [
+                {
+                    "currency": "CNY",
+                    "total_balance": "42.50",
+                    "topped_up_balance": "40.00",
+                    "granted_balance": "2.50",
+                }
+            ],
+        }),
+    )
+    ds_res = await quota_api.get_provider_quota(name="ds", user=SimpleNamespace(id=1))
+    assert ds_res["normalized"]["kind"] == "balance"
+    assert ds_res["normalized"]["windows"] == []
+    assert ds_res["normalized"]["balances"][0]["total"] == "42.50"
+
+    # 2. Zhipu Coding Plan returns kind == "quota" with remaining-first percentages and MCP counts
+    zp_provider = SimpleNamespace(
+        name="zp",
+        display_name="智谱",
+        provider_type="zhipu",
+        api_key="k",
+        base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+    )
+    monkeypatch.setattr(quota_api, "get_provider", lambda _n: _async_val(zp_provider))
+    monkeypatch.setattr(
+        quota_api,
+        "_query_zhipu_quota",
+        lambda _u, _k: _async_val({
+            "data": {
+                "level": "pro",
+                "limits": [
+                    {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 22.5, "nextResetTime": 1800000000},
+                    {"type": "TIME_LIMIT", "percentage": 12, "usage": 100, "currentValue": 12, "remaining": 88},
+                ],
+            }
+        }),
+    )
+    zp_res = await quota_api.get_provider_quota(name="zp", user=SimpleNamespace(id=1))
+    norm = zp_res["normalized"]
+    assert norm["kind"] == "quota"
+    assert norm["status"] == "ok"
+    assert norm["windows"][0]["remaining_percent"] == 77.5
+    assert norm["windows"][0]["used_percent"] == 22.5
+    assert norm["windows"][1]["remaining_value"] == 88
+    assert norm["windows"][1]["limit_value"] == 100
+
+
+@pytest.mark.asyncio
+async def test_batch_list_provider_quotas_isolates_failures(monkeypatch: pytest.MonkeyPatch):
+    p_ok = SimpleNamespace(
+        name="ds", display_name="DeepSeek", provider_type="deepseek", api_key="k", base_url="", enabled=True
+    )
+    p_fail = SimpleNamespace(
+        name="go", display_name="OpenCode Go", provider_type="opencode-go", api_key="k", base_url="", enabled=True
+    )
+    monkeypatch.setattr(quota_api, "list_providers", lambda: _async_val([p_ok, p_fail]))
+    monkeypatch.setattr(
+        quota_api,
+        "_query_deepseek_balance",
+        lambda _k: _async_val({
+            "is_available": True,
+            "balance_infos": [
+                {
+                    "currency": "CNY",
+                    "total_balance": "10.00",
+                    "topped_up_balance": "10.00",
+                    "granted_balance": "0",
+                }
+            ],
+        }),
+    )
+
+    async def boom(_k):
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(quota_api, "_query_opencode_go_quota", boom)
+
+    res = await quota_api.list_provider_quotas(include_acp=False, user=SimpleNamespace(id=1))
+    assert len(res["items"]) == 1
+    assert res["items"][0]["kind"] == "balance"
+    assert len(res["errors"]) == 1
+    assert res["errors"][0]["provider_name"] == "go"
+
+
+async def _async_val(v):
+    return v

@@ -45,6 +45,7 @@ struct ChatView: View {
     @State private var isPerformingInitialScroll = false
     @State private var prependingOlder = false
     @State private var initialScrollTask: _Concurrency.Task<Void, Never>?
+    @State private var activeLiveConversationID: String?
     @FocusState private var composerFocused: Bool
 
     private var streamingAssistantID: UUID? {
@@ -164,6 +165,9 @@ struct ChatView: View {
                         }
                     }
                     .onChange(of: model.transcriptRevision) { _, _ in
+                        if model.isRunning {
+                            syncAssistantLiveActivity()
+                        }
                         guard !prependingOlder else { return }
                         if needsInitialScroll {
                             guard !model.transcript.isEmpty else { return }
@@ -856,12 +860,10 @@ struct ChatView: View {
         composerFocused = false
         isNearBottom = true
         turn = _Concurrency.Task {
-            await BackgroundRunManager.shared.runProtected(
+            await runTrackedTurn(
                 name: "crabagent-regenerate",
                 title: String(text.prefix(40)),
-                onExpire: {
-                    model.appendSystemMessage("应用在后台时间较长，本次生成已暂停。可随时点重新生成继续。")
-                }
+                expireMessage: "应用在后台时间较长，本次生成已暂停。可随时点重新生成继续。"
             ) {
                 _ = await model.removeLastAssistantMessage()
                 await viewModel.send(text, attachments: attachments, skipUserPersist: true)
@@ -893,12 +895,10 @@ struct ChatView: View {
                 guard hasContent else { turn = nil; return }
                 model.draft = ""
                 model.clearStagedAttachments(deleteFiles: false)
-                await BackgroundRunManager.shared.runProtected(
+                await runTrackedTurn(
                     name: "crabagent-turn",
                     title: String(text.prefix(40)),
-                    onExpire: {
-                        model.appendSystemMessage("应用在后台时间较长，本次生成已暂停。返回后可继续。")
-                    }
+                    expireMessage: "应用在后台时间较长，本次生成已暂停。返回后可继续。"
                 ) {
                     await viewModel.send(text, attachments: attachments)
                 }
@@ -916,16 +916,179 @@ struct ChatView: View {
         composerFocused = false
         isNearBottom = true
         turn = _Concurrency.Task {
-            await BackgroundRunManager.shared.runProtected(
+            await runTrackedTurn(
                 name: "crabagent-turn",
                 title: String(text.prefix(40)),
-                onExpire: {
-                    model.appendSystemMessage("应用在后台时间较长，本次生成已暂停。返回后可继续。")
-                }
+                expireMessage: "应用在后台时间较长，本次生成已暂停。返回后可继续。"
             ) {
                 await viewModel.send(text, attachments: attachments)
             }
             turn = nil
+        }
+    }
+
+    private func runTrackedTurn(
+        name: String,
+        title: String,
+        expireMessage: String,
+        operation: () async -> Void
+    ) async {
+        let convID = model.activeConversationID ?? "active"
+        let displayTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (model.activeConversation?.title ?? "手机助手对话")
+            : title
+        activeLiveConversationID = convID
+        LiveActivityCoordinator.shared.beginAssistantRun(
+            conversationID: convID,
+            assistantName: identity.name,
+            title: displayTitle
+        )
+        await BackgroundRunManager.shared.runProtected(
+            name: name,
+            title: displayTitle,
+            onExpire: {
+                model.appendSystemMessage(expireMessage)
+            }
+        ) {
+            await operation()
+        }
+        activeLiveConversationID = nil
+        if _Concurrency.Task.isCancelled {
+            LiveActivityCoordinator.shared.endAssistantRun(
+                conversationID: convID,
+                finalStatus: "cancelled",
+                summary: "已停止生成",
+                immediate: true
+            )
+        } else if let err = model.lastError, !err.isEmpty {
+            LiveActivityCoordinator.shared.endAssistantRun(
+                conversationID: convID,
+                finalStatus: "failed",
+                summary: err
+            )
+        } else {
+            let replyPreview = latestAssistantPreview()
+            LiveActivityCoordinator.shared.endAssistantRun(
+                conversationID: convID,
+                finalStatus: "done",
+                summary: replyPreview.isEmpty ? "已回复，点此查看" : replyPreview
+            )
+        }
+    }
+
+    private func syncAssistantLiveActivity() {
+        let convID = activeLiveConversationID ?? model.activeConversationID ?? "active"
+        // 1. Inline approval / desktop handoff picker takes top priority (orange badge).
+        for item in model.liveItems.reversed() {
+            switch item.kind {
+            case .approval(_, let toolName, _, let summary, .pending):
+                let detail = summary.isEmpty ? Self.friendlyToolLabel(toolName) : summary
+                LiveActivityCoordinator.shared.updateAssistantRun(
+                    conversationID: convID,
+                    status: "waiting_user",
+                    stepSummary: "等待确认：\(detail)",
+                    pendingApprovals: 1
+                )
+                return
+            case .handoff(let summary, _, false):
+                let detail = summary.isEmpty ? "请选择执行电脑" : summary
+                LiveActivityCoordinator.shared.updateAssistantRun(
+                    conversationID: convID,
+                    status: "waiting_user",
+                    stepSummary: "等待选择电脑：\(detail)",
+                    pendingApprovals: 1
+                )
+                return
+            default:
+                break
+            }
+        }
+        // 2. Active tool call / reasoning / streaming reply.
+        if let lastAssistant = model.liveItems.reversed().first(where: {
+            if case .assistant = $0.kind { return true }
+            return false
+        }) {
+            if let lastTrace = lastAssistant.toolTraces.last, lastTrace.running {
+                LiveActivityCoordinator.shared.updateAssistantRun(
+                    conversationID: convID,
+                    status: "tool",
+                    stepSummary: "正在调用 \(Self.friendlyToolLabel(lastTrace.name))…"
+                )
+                return
+            }
+            if case .assistant(let text, let reasoning) = lastAssistant.kind {
+                let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanText.isEmpty {
+                    let tail = cleanText.split(separator: "\n").last.map(String.init) ?? cleanText
+                    LiveActivityCoordinator.shared.updateAssistantRun(
+                        conversationID: convID,
+                        status: "in_progress",
+                        stepSummary: tail
+                    )
+                    return
+                }
+                let cleanReasoning = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanReasoning.isEmpty {
+                    let snippet = cleanReasoning.split(separator: "\n").last.map(String.init) ?? cleanReasoning
+                    LiveActivityCoordinator.shared.updateAssistantRun(
+                        conversationID: convID,
+                        status: "thinking",
+                        stepSummary: "思考中：\(snippet)"
+                    )
+                    return
+                }
+            }
+        }
+        if let lastTool = model.liveItems.reversed().first(where: {
+            if case .tool = $0.kind { return true }
+            return false
+        }), case .tool(let name, _) = lastTool.kind {
+            LiveActivityCoordinator.shared.updateAssistantRun(
+                conversationID: convID,
+                status: "tool",
+                stepSummary: "已完成 \(Self.friendlyToolLabel(name))，继续整理…"
+            )
+            return
+        }
+        LiveActivityCoordinator.shared.updateAssistantRun(
+            conversationID: convID,
+            status: "thinking",
+            stepSummary: "正在思考…"
+        )
+    }
+
+    private func latestAssistantPreview() -> String {
+        for item in model.transcript.reversed() {
+            if case .assistant(let text, _) = item.kind {
+                let firstLine = text
+                    .split(separator: "\n", omittingEmptySubsequences: true)
+                    .first
+                    .map(String.init) ?? ""
+                let stripped = firstLine
+                    .replacingOccurrences(of: "#", with: "")
+                    .replacingOccurrences(of: "*", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stripped.isEmpty { return stripped }
+            }
+        }
+        return ""
+    }
+
+    private static func friendlyToolLabel(_ name: String) -> String {
+        switch name {
+        case "web_search": return "联网搜索"
+        case "web_fetch": return "读取网页"
+        case "read_document", "search_documents": return "读取文档"
+        case "run_skill_script": return "技能脚本"
+        case "desktop_handoff": return "转交桌面"
+        case "create_reminder", "list_reminders": return "提醒事项"
+        case "read_calendar", "create_event": return "日历"
+        case "search_contacts": return "通讯录"
+        case "get_location": return "位置"
+        case "create_artifact": return "生成成果"
+        case "save_note", "search_notes": return "笔记"
+        case "remember", "recall": return "记忆"
+        default: return name
         }
     }
 }

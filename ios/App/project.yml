@@ -136,7 +136,11 @@ targets:
         NSLocationWhenInUseUsageDescription: 用于在你询问天气、周边或生成早报时单次获取当前城市与粗略位置，不开启后台持续定位。
         NSLocalNetworkUsageDescription: 用于在同一 Wi-Fi 局域网内直接连接你的 Mac CrabAgent。
         NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
+          # Must NOT include NSAllowsLocalNetworking alongside NSAllowsArbitraryLoads:
+          # on iOS 10+, Apple ignores NSAllowsArbitraryLoads when NSAllowsLocalNetworking
+          # is present, which blocks http:// to Tailscale CGNAT (100.64.0.0/10), *.ts.net:5210,
+          # and user-configured home DDNS/IP addresses.
+          NSAllowsArbitraryLoads: true
         CFBundleIcons:
           CFBundlePrimaryIcon:
             CFBundleIconName: AppIcon

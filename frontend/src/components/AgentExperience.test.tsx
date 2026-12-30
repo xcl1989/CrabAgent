@@ -54,3 +54,33 @@ it('shows flat latest-call token breakdown, tools, elapsed, and frozen changes w
   expect(host.querySelectorAll('details').length).toBe(2);
   act(()=>root.unmount());
 });
+it('shows live activity hint while collapsed and renders markdown results when completed',()=>{
+  const host=document.createElement('div'), root=createRoot(host);
+  act(()=>root.render(
+    <SubAgentCard
+      task="检查代码质量"
+      agentName="coder"
+      agentDisplay="Code Expert"
+      status="running"
+      content={'\n→ bash({"summary":"运行单元测试"})\n← bash: ok'}
+    />
+  ));
+  expect(host.textContent).toContain('运行单元测试');
+  expect(host.textContent).toContain('1 次调用');
+
+  act(()=>root.render(
+    <SubAgentCard
+      task="检查代码质量"
+      agentName="coder"
+      agentDisplay="Code Expert"
+      status="completed"
+      elapsed={4}
+      tokens={1200}
+      expanded={true}
+      content={'## 结论\n\n- **全部通过**\n\n→ bash({"summary":"运行单元测试"})\n← bash: ok'}
+    />
+  ));
+  expect(host.querySelector('strong')?.textContent).toBe('全部通过');
+  expect(host.textContent).toContain('执行过程');
+  act(()=>root.unmount());
+});

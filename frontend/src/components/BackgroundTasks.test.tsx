@@ -3,7 +3,12 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackgroundTasks } from "./BackgroundTasks";
+import { AgentRunBoard } from "./AgentRunBoard";
 import { cancelBackgroundTask, getBackgroundTask, listBackgroundTasks, listBackgroundGroups, getBackgroundGroup, cancelBackgroundGroup, getSemanticSummary, startSemanticSummary, getSummaryProvider, deleteSemanticSummary, listDeliveries, authorizeDelivery, revokeDelivery } from "../api/backgroundTasks";
+
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (k: string) => k, i18n: { language: "zh-CN" } }),
+}));
 
 vi.mock("../api/backgroundTasks", () => ({
   listDeliveries: vi.fn(), authorizeDelivery: vi.fn(), revokeDelivery: vi.fn(),
@@ -52,6 +57,22 @@ describe("background tasks", () => {
     await act(async () => { button("取消任务").click(); });
     expect(cancelBackgroundTask).toHaveBeenCalledWith("session", "main", "1");
     expect(container.textContent).toContain("已取消");
+    await act(async () => root.unmount());
+  });
+  it("shows active badge in header and allows collapsing task result panel", async () => {
+    vi.mocked(listBackgroundTasks).mockResolvedValue({ branch: "main", tasks: [task] });
+    vi.mocked(getBackgroundTask).mockResolvedValue({ ...task, result: "hello output" });
+    const container = document.createElement("div"); document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => { root.render(<BackgroundTasks sessionId="session" />); });
+    expect(container.textContent).toContain("1 进行中");
+    await act(async () => { container.querySelector("button")!.click(); });
+    const viewBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "查看结果")!;
+    await act(async () => { viewBtn.click(); });
+    expect(container.textContent).toContain("hello output");
+    const closeBtn = container.querySelector<HTMLButtonElement>('button[aria-label="收起结果"]')!;
+    await act(async () => { closeBtn.click(); });
+    expect(container.textContent).not.toContain("hello output");
     await act(async () => root.unmount());
   });
 });
@@ -244,6 +265,82 @@ describe.each([false, true])("delivery authorization mobile=%s", (mobile) => {
     await act(async () => { container.querySelector<HTMLButtonElement>('article button')!.click(); });
     expect(revokeDelivery).toHaveBeenCalledWith("s", "main", "g1");
     expect(container.querySelector('article')).toBeNull();
+    await act(async () => root.unmount());
+  });
+});
+
+describe("unified AgentRunBoard (foreground + background)", () => {
+  it("renders foreground and background subagents together with mode tags and source filter", async () => {
+    vi.mocked(listBackgroundTasks).mockResolvedValue({
+      branch: "main",
+      tasks: [{ id: "bg1", agent_name: "researcher", task: "后台调研任务", status: "running" }],
+    });
+    vi.mocked(listBackgroundGroups).mockResolvedValue({
+      branch: "main",
+      groups: [{ id: "g9", status: "succeeded" }],
+    });
+    vi.mocked(getBackgroundTask).mockResolvedValue({
+      id: "bg1",
+      agent_name: "researcher",
+      task: "后台调研任务",
+      status: "succeeded",
+      result: "<script>xss</script>done",
+    });
+
+    const fgTask = {
+      subId: "fg1",
+      agentName: "coder",
+      displayName: "Code Expert",
+      icon: "",
+      status: "running" as const,
+      task: "前台代码修改",
+      content: "",
+      toolCalls: 1,
+      startedAt: Date.now(),
+    };
+    const onTaskClick = vi.fn();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <AgentRunBoard
+          tasks={[fgTask]}
+          sessionId="s1"
+          activeBranch="main"
+          onTaskClick={onTaskClick}
+        />,
+      );
+    });
+
+    const aside = container.querySelector("aside")!;
+    expect(aside.textContent).toContain("前台");
+    expect(aside.textContent).toContain("后台");
+    expect(aside.textContent).toContain("后台组");
+    expect(aside.textContent).toContain("前台代码修改");
+    expect(aside.textContent).toContain("后台调研任务");
+
+    // Switch to background only
+    const bgTab = [...aside.querySelectorAll("button")].find((b) => b.textContent === "后台2")!;
+    await act(async () => { bgTab.click(); });
+    expect(aside.textContent).not.toContain("前台代码修改");
+    expect(aside.textContent).toContain("后台调研任务");
+
+    // View untrusted background result safely inside the unified board
+    const viewBtn = [...aside.querySelectorAll("button")].find((b) => b.textContent === "查看结果")!;
+    await act(async () => { viewBtn.click(); });
+    expect(aside.textContent).toContain("<script>xss</script>done");
+    expect(aside.querySelector("script")).toBeNull();
+
+    // Switch to foreground only and trigger task click
+    const fgTab = [...aside.querySelectorAll("button")].find((b) => b.textContent === "前台1")!;
+    await act(async () => { fgTab.click(); });
+    expect(aside.textContent).toContain("前台代码修改");
+    expect(aside.textContent).not.toContain("后台调研任务");
+    await act(async () => { aside.querySelector<HTMLButtonElement>("button[title]")!.click(); });
+    expect(onTaskClick).toHaveBeenCalledWith(fgTask);
+
     await act(async () => root.unmount());
   });
 });

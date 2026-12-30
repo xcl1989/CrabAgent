@@ -3,6 +3,7 @@ import type { V2Doc } from "./WorkbenchV2";
 import { V2Live, type V2LiveGoal } from "./WorkbenchLive";
 import { WorkbenchV2Records } from "./WorkbenchV2Records";
 import "./v2-runtime.css";
+import { ActionHistory } from "./V2Actions";
 
 type Props = {
   doc: V2Doc;
@@ -85,6 +86,7 @@ export function V2Runtime({ doc, save, connect }: Props) {
           ))}
         </nav>
       )}
+      <ActionHistory key={doc.id} doc={doc} />
       {notice && (
         <p className="v2r-notice" role="status">
           {notice}
@@ -132,6 +134,7 @@ export function V2Runtime({ doc, save, connect }: Props) {
               return table ? (
                 <WorkbenchV2Records
                   key={block.id}
+                  doc={doc}
                   table={table}
                   rows={doc.rows[table.id] ?? []}
                   filter={filter}

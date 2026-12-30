@@ -39,6 +39,38 @@ declare global {
       voiceStartup?: (enabled?: boolean) => Promise<{enabled:boolean; start:boolean}>;
       voiceOffline?: () => void;
       onVoiceState?: (callback: (data: { event: string; text?: string; id?: string; interrupt?: string; target?: import("../api/sessions").VoiceTarget }) => void) => () => void;
+      meetingStatus?: () => Promise<{
+        supported: boolean;
+        helperAvailable: boolean;
+        micPermission: string;
+        screenPermission: boolean;
+        asrMode: string;
+        asrReady: boolean;
+        activeMeetingId: string | null;
+      }>;
+      meetingStart?: (opts: { meetingId: string; mic?: boolean; sys?: boolean; saveAudio?: boolean }) => Promise<{
+        started: boolean;
+        meetingId: string;
+        audioPath: string;
+        asrEngine: string;
+      }>;
+      meetingControl?: (payload: { cmd: "mute" | "pause"; channel?: "mic" | "sys"; muted?: boolean; paused?: boolean }) => Promise<{ ok: boolean }>;
+      meetingStop?: () => Promise<{ stopped: boolean; meetingId?: string; audioPath: string; durationMs: number; reason?: string }>;
+      meetingOpenSettings?: (kind: "microphone" | "screenRecording") => Promise<boolean>;
+      onMeetingState?: (callback: (data: {
+        event: string;
+        meetingId?: string;
+        id?: string;
+        channel?: "me" | "other" | "mic" | "sys";
+        offsetMs?: number;
+        durationMs?: number;
+        text?: string;
+        engine?: string;
+        mic?: number | boolean;
+        sys?: number | boolean;
+        audioPath?: string;
+        code?: string;
+      }) => void) => () => void;
       macosComputerGetStatus?: () => Promise<{
         config: { inputEnabled: boolean; allowlist: string[] };
         permissions: {

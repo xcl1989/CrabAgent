@@ -8,6 +8,31 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.22.5] — 实时会议助手、个人应用受控行动、统一额度视图与流式/后台体验升级 (2026-12-30)
+
+### 实时会议助手
+- 新增完整的会议助手（`core/meeting/service.py`、`/api/meetings`、`MeetingPanel.tsx`），支持会议记录持久化、实时转写、五套纪要模板（通用/周会/评审/1v1/复盘）、会议 Copilot 问答、转写导入与 Markdown 导出、音频留存以及行动项沉淀到记忆。
+- 新增 macOS 麦克风 + 系统音频双路采集（`electron/meeting-bridge.js`、`macos-helper.swift`），内置外放回声去重（`isEchoDuplicate`）、静音/暂停控制及本地 Qwen3-ASR / Apple 听写协同。
+
+### 智能工作台个人应用 — 受控行动（阶段 2）
+- 新增 `Spec.actions`（`task`、`calendar`、`report`、`push`），落实「记录 → 动作 → 预览 → 确认/拒绝」全流程（`/api/workbench/v2/apps/actions/preview|decide|revoke` 及最近 100 条历史）。预览 10 分钟有效且重启失效，确认时复核账号、版本、记录状态、撤权标记与目标。
+- 本地跟进任务、全天日程与私有报告草稿与回执同事务落库；系统共享 Bark/ntfy 推送仅限管理员，先持久化受理再发送且异常不自动重发。工作室与主对话共用预览保存配置动作，模型只提议定义、不执行动作。
+
+### 统一 Provider 额度与余额
+- 升级 `/api/providers/.../quota`，新增剩余优先的标准化结构，清晰区分周期性用量窗口（`kind="quota"`，覆盖 ChatGPT、智谱 Coding Plan、OpenCode Go 及就绪的外部 ACP Agent 如 Antigravity）与现金余额（`kind="balance"`，DeepSeek）；Web 端（`ProviderQuotaCard`）与 iOS 端同步展示进度条与动态重置倒计时。
+
+### Agent 运行、后台联网调研与流式渲染
+- 后台委派（`delegate_background`、`background_group_start`）开放 `web_search` 与带 SSRF 防护的 `web_scrape`（`core/agent/background_web.py`），逐跳校验初始目标及 HTTP 重定向，拦截环回/私网/链路本地/Tailscale CGNAT 地址并兼容 TUN fake-ip 代理；同一任务内禁止混用 `read` 与联网工具防外泄，补齐参数 `enum` 与具体错误提示。
+- 优化 Mermaid 流程图渲染时机（`streamingCodeBlock.ts`）：按代码块围栏闭合判定而非等待整条消息结束，未闭合时后台预加载引擎，并通过 Context + `memo` 保持组件稳定，避免正文续流与结束时重挂闪烁。
+- 重构 `AgentRunBoard`、`AgentRunCard`、`SubAgentCard` 与 `BackgroundTasks`（`useBackgroundTasks`），整合前后台任务运行视图；未匹配的 `/api/*` 路径现直接返回 404 而非回退 SPA 页面。
+
+### iOS 伴侣端与互联体验
+- 新增统一 Live Activity 协调器（`BackgroundRunManager.swift`、`DesktopTaskLiveActivity.swift`），整合手机助手、桌面会话与桌面任务，支持防闪烁延迟与退后台即时拉起。
+- 新增多桌面横向切换条与实时在线状态、用量统计页 Mac 额度/余额视图，并优化桌面会话、设置与配对体验。
+- 改进 Tailscale 地址发现（`serve/api/tailscale.py`、`MobileLinkPanel.tsx`）：未开启 HTTPS Serve 时直接支持 `http://<dns>:5210` 与 Tailscale IP 直连，修复非 macOS 平台开启 `tailscale serve` 的逻辑。
+
+---
+
 ## [0.22.4] — 智能工作台与个人应用 (2026-12-29)
 
 - 新增统一工作台、数据连接、记录表单、配置历史及对话工具。写入需人工确认，并复核用户权限和配置、数据版本。

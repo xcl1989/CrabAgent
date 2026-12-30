@@ -3134,6 +3134,7 @@ function clearBrowserCache() {
 // ── App lifecycle ──
 let voiceHud;
 let stopVoice = () => {};
+let stopMeeting = () => Promise.resolve();
 app.whenReady().then(async () => {
   if (isMac) {
     voiceHud = require('./voice-hud').createHud({
@@ -3178,6 +3179,45 @@ app.whenReady().then(async () => {
       },
     });
     installVoiceStartup();
+    stopMeeting = require('./meeting-bridge').installMeetingBridge({
+      ipcMain,
+      getWindow: () => win,
+      origin: BACKEND_URL,
+      powerMonitor: require('electron').powerMonitor,
+      log,
+      beforeStart: () => { stopVoice(); },
+      getAsrStatus: () => {
+        const asr = require('./voice-asr');
+        const m = asr.mode();
+        return { mode: m, ready: m !== 'apple' && asr.available(m) };
+      },
+      getPermissions: async () => {
+        const { systemPreferences } = require('electron');
+        const mic = typeof systemPreferences.getMediaAccessStatus === 'function'
+          ? systemPreferences.getMediaAccessStatus('microphone')
+          : 'unknown';
+        const screen = typeof systemPreferences.getMediaAccessStatus === 'function'
+          ? systemPreferences.getMediaAccessStatus('screen') === 'granted'
+          : false;
+        return { helperAvailable: macosHelperAvailable(), microphone: mic, screenRecording: screen };
+      },
+      openSettings: async (kind) => {
+        const map = {
+          microphone: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+          screenRecording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+        };
+        const target = map[kind];
+        if (!target) return false;
+        await shell.openExternal(target);
+        return true;
+      },
+      launch: ({ mic, sys, audioOut }) => {
+        if (!macosHelperAvailable()) throw Error('未找到 Mac 音频采集组件');
+        const args = ['--meeting', `--mic=${mic ? '1' : '0'}`, `--sys=${sys ? '1' : '0'}`];
+        if (audioOut) args.push(`--audio-out=${audioOut}`);
+        return spawn(MACOS_HELPER_PATH, args, { stdio: ['pipe', 'pipe', 'ignore'] });
+      },
+    });
     const { powerMonitor } = require('electron');
     if (powerMonitor) {
       powerMonitor.on('lock-screen', () => {
@@ -3209,6 +3249,7 @@ app.whenReady().then(async () => {
       }
       require('./voice-asr').cancel();
       stopVoice();
+      void stopMeeting();
     });
   }
   rotateLogIfNeeded();

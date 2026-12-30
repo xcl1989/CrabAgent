@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { memo, useEffect, useId, useState } from "react";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { VisualizationFrame } from "./VisualizationFrame";
 
@@ -8,7 +8,12 @@ let mermaidPromise: Promise<MermaidModule> | null = null;
 let initialized = false;
 
 async function getMermaid() {
-  mermaidPromise ??= import("mermaid");
+  if (!mermaidPromise) {
+    mermaidPromise = import("mermaid").catch((error) => {
+      mermaidPromise = null;
+      throw error;
+    });
+  }
   const module = await mermaidPromise;
   const mermaid = module.default;
   if (!initialized) {
@@ -31,13 +36,24 @@ async function getMermaid() {
   return mermaid;
 }
 
-export function MermaidDiagram({ source, isStreaming = false }: { source: string; isStreaming?: boolean }) {
+export const MermaidDiagram = memo(function MermaidDiagram({
+  source,
+  isStreaming = false,
+}: {
+  source: string;
+  isStreaming?: boolean;
+}) {
   const id = useId().replace(/:/g, "-");
   const [state, setState] = useState<{ svg?: string; error?: string }>({});
 
   useEffect(() => {
     let active = true;
-    if (isStreaming) return () => { active = false; };
+    if (isStreaming) {
+      // Warm up the Mermaid bundle while the fenced block is still streaming so
+      // it can render immediately once the closing fence arrives.
+      void getMermaid().catch(() => {});
+      return () => { active = false; };
+    }
 
     setState({});
     getMermaid()
@@ -57,4 +73,4 @@ export function MermaidDiagram({ source, isStreaming = false }: { source: string
   return <VisualizationFrame title="流程图" source={source}>
     {state.svg ? <div className="mermaid-diagram" dangerouslySetInnerHTML={{ __html: state.svg }} /> : state.error ? <div className="visualization-error"><AlertTriangle size={17} /><span>{state.error}</span></div> : <div className="visualization-loading"><Loader2 size={16} className="animate-spin" />{isStreaming ? "等待图表内容完成…" : "正在生成图表…"}</div>}
   </VisualizationFrame>;
-}
+});

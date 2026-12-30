@@ -15,7 +15,8 @@ from crabagent.core.agent.context import AgentContext
 from crabagent.core.agent.tools.registry import ToolRegistry
 
 # The executor is deliberately single-process: other processes fail closed.
-SAFE_TOOLS: frozenset[str] = frozenset({"read"})
+WEB_TOOLS: frozenset[str] = frozenset({"web_search", "web_scrape"})
+SAFE_TOOLS: frozenset[str] = frozenset({"read"}) | WEB_TOOLS
 MAX_ACTIVE_JOBS = subagent_limit.DEFAULT
 JOB_TIMEOUT_SECONDS = 300
 _jobs: dict[str, asyncio.Task] = {}
@@ -185,6 +186,58 @@ def _context_payload(context, agent_name, task, allowed_tools):
     }, ensure_ascii=False)
 
 
+def validate_allowed_tools(allowed_tools) -> list[str]:
+    """Validate requested background tools and enforce read/web mutual exclusion."""
+    if allowed_tools is None:
+        return []
+    if not isinstance(allowed_tools, list) or any(not isinstance(name, str) for name in allowed_tools):
+        raise ValueError("allowed_tools must be a list of tool names")
+    tool_set = set(allowed_tools)
+    unsupported = sorted(tool_set - SAFE_TOOLS)
+    if unsupported:
+        supported = ", ".join(sorted(SAFE_TOOLS))
+        raise ValueError(
+            f"Unsupported background tool(s): {', '.join(unsupported)} "
+            f"(supported: {supported}; use delegate_task for other tools)"
+        )
+    if "read" in tool_set and (tool_set & WEB_TOOLS):
+        raise ValueError(
+            "Background tasks cannot combine 'read' with web tools (web_search, web_scrape) in the same task"
+        )
+    return list(dict.fromkeys(allowed_tools))
+
+
+def _register_safe_tools(registry: ToolRegistry, allowed_tools: list[str]) -> None:
+    if "read" in allowed_tools:
+        from crabagent.core.agent.background_read import register_safe_read
+
+        register_safe_read(registry)
+    if "web_search" in allowed_tools:
+        from crabagent.core.agent.background_web import register_safe_web_search
+
+        register_safe_web_search(registry)
+    if "web_scrape" in allowed_tools:
+        from crabagent.core.agent.background_web import register_safe_web_scrape
+
+        register_safe_web_scrape(registry)
+
+
+def _builtin_tool_handler(tool_name: str):
+    if tool_name == "read":
+        from crabagent.core.agent.tools.read import read_file
+
+        return read_file
+    if tool_name == "web_search":
+        from crabagent.core.agent.tools.web import web_search
+
+        return web_search
+    if tool_name == "web_scrape":
+        from crabagent.core.agent.tools.web import web_scrape
+
+        return web_scrape
+    return None
+
+
 def _rebuild_context(payload, scope):
     """Rebuild the isolated sub-agent context from a validated payload."""
     from pathlib import Path
@@ -196,19 +249,18 @@ def _rebuild_context(payload, scope):
     locale = payload.get("locale") or "en"
     agent_name = payload.get("agent_name")
     task = payload.get("task")
-    allowed_tools = payload.get("allowed_tools") or []
+    raw_tools = payload.get("allowed_tools") or []
+    try:
+        allowed_tools = validate_allowed_tools(raw_tools)
+    except ValueError:
+        raise ValueError("Invalid forwarded payload") from None
     if (not isinstance(workspace, str) or not workspace or not isinstance(agent_name, str)
             or not agent_name.strip() or not isinstance(task, str) or not task.strip()
-            or not isinstance(allowed_tools, list)
-            or any(not isinstance(name, str) for name in allowed_tools)
-            or set(allowed_tools) - SAFE_TOOLS
             or not isinstance(max_iterations, int) or isinstance(max_iterations, bool)
             or max_iterations <= 0 or not isinstance(locale, str)):
         raise ValueError("Invalid forwarded payload")
     registry = ToolRegistry()
-    if "read" in allowed_tools:
-        from crabagent.core.agent.background_read import register_safe_read
-        register_safe_read(registry)
+    _register_safe_tools(registry, allowed_tools)
     isolated = AgentContext(workspace=Path(workspace), tool_registry=registry,
                             model=model, provider_name=provider_name,
                             max_iterations=max_iterations, locale=locale)
@@ -398,22 +450,16 @@ async def start(context, agent_name, task, allowed_tools=None, *, _group_step=No
         raise ValueError("Agent not found")
     if agent_def.get("runtime") == "acp":
         raise ValueError("External agents cannot run in the background (permission prompts need a user)")
-    if allowed_tools is None:
-        allowed_tools = []
-    if not isinstance(allowed_tools, list) or any(not isinstance(name, str) for name in allowed_tools):
-        raise ValueError("allowed_tools must be a list of tool names")
-    if set(allowed_tools) - SAFE_TOOLS:
-        raise ValueError("Unsupported background tool")
+    allowed_tools = validate_allowed_tools(allowed_tools)
+    for tool_name in allowed_tools:
+        expected_handler = _builtin_tool_handler(tool_name)
+        parent_tool = context.tool_registry.get(tool_name)
+        if (not parent_tool or parent_tool.handler is not expected_handler or parent_tool.requires_permission
+                or context.tool_permissions.get(tool_name, "auto") != "auto"
+                or agent_def.get("tool_permissions", {}).get(tool_name, "auto") != "auto"):
+            raise ValueError(f"Background {tool_name} requires automatic parent and agent permission")
     registry = ToolRegistry()
-    if "read" in allowed_tools:
-        from crabagent.core.agent.background_read import register_safe_read
-        from crabagent.core.agent.tools.read import read_file
-        parent_tool = context.tool_registry.get("read")
-        if (not parent_tool or parent_tool.handler is not read_file or parent_tool.requires_permission
-                or context.tool_permissions.get("read", "auto") != "auto"
-                or agent_def.get("tool_permissions", {}).get("read", "auto") != "auto"):
-            raise ValueError("Background read requires automatic parent and agent permission")
-        register_safe_read(registry)
+    _register_safe_tools(registry, allowed_tools)
     isolated = AgentContext(workspace=context.workspace, tool_registry=registry,
                             model=context.model, provider_name=context.provider_name,
                             max_iterations=context.max_iterations, locale=context.locale)

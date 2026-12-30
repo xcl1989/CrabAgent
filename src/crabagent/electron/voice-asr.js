@@ -210,4 +210,123 @@ function createRefiner(reply, launch = spawn, selected = mode, idleMs = 300000, 
   function end(id) { if (active === id) { active = undefined; if (pending) reset(); } }
   return {start, refine, diagnostic, end, close:reset};
 }
-module.exports = {workerPath, asrLabel, manage, mode, menu, createRefiner, available, attach, firstUse, cancel};
+
+// FIFO queue transcriber for live dual-channel meeting mode.
+// Reuses the same offline Qwen3-ASR MLX worker without dropping concurrent mic/sys utterances.
+function createMeetingQueue({ onResult, launch = spawn, selected = mode, idleMs = 300000, timeoutMs = 15000 } = {}) {
+  let child, current, timer, engine, ready = false, closed = false;
+  const queue = [];
+
+  function clearWatchdog() {
+    if (timer) { clearTimeout(timer); timer = undefined; }
+  }
+
+  function scheduleIdle() {
+    clearWatchdog();
+    if (closed || current || queue.length > 0) return;
+    timer = setTimeout(() => killWorker(), idleMs);
+    timer.unref?.();
+  }
+
+  function killWorker(failureReason) {
+    clearWatchdog();
+    const old = child;
+    child = undefined;
+    ready = false;
+    old?.kill();
+    if (current) {
+      const failed = current;
+      current = undefined;
+      onResult?.({ id: failed.id, meta: failed.meta, text: '', engine: engine || 'apple', reason: failureReason || 'worker_exit' });
+    }
+  }
+
+  function ensureWorker(nextEngine) {
+    if (child && engine === nextEngine) return true;
+    killWorker();
+    engine = nextEngine;
+    ready = false;
+    try {
+      const proc = child = launch(python, ['-I', '-u', worker, nextEngine], { stdio: ['pipe', 'pipe', 'ignore'] });
+      const onExit = () => {
+        if (child !== proc) return;
+        killWorker(ready ? 'worker_exit' : 'startup_error');
+        if (!closed && queue.length > 0) setImmediate(pump);
+      };
+      proc.once('error', onExit);
+      proc.once('close', onExit);
+      proc.stdin.on('error', onExit);
+      createInterface({ input: proc.stdout }).on('line', line => {
+        if (child !== proc) return;
+        let msg;
+        try { msg = JSON.parse(line); } catch { killWorker('protocol'); return; }
+        if (msg?.ready === true) { ready = true; return; }
+        if (!current || msg?.id !== current.id) return;
+        ready = true;
+        clearWatchdog();
+        const done = current;
+        current = undefined;
+        const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+        const reason = text ? undefined : (['invalid_audio', 'inference_error'].includes(msg.reason) ? msg.reason : 'empty');
+        onResult?.({ id: done.id, meta: done.meta, text, engine, reason });
+        pump();
+      });
+      return true;
+    } catch {
+      killWorker('startup_error');
+      return false;
+    }
+  }
+
+  function pump() {
+    if (closed || current) return;
+    if (queue.length === 0) { scheduleIdle(); return; }
+    const nextEngine = selected();
+    const item = queue.shift();
+    if (nextEngine === 'apple') {
+      onResult?.({ id: item.id, meta: item.meta, text: '', engine: 'apple', reason: 'apple' });
+      setImmediate(pump);
+      return;
+    }
+    if (typeof item.pcm !== 'string' || item.pcm.length > 1323000) {
+      onResult?.({ id: item.id, meta: item.meta, text: '', engine: nextEngine, reason: 'invalid_audio' });
+      setImmediate(pump);
+      return;
+    }
+    if (!ensureWorker(nextEngine)) {
+      onResult?.({ id: item.id, meta: item.meta, text: '', engine: nextEngine, reason: 'startup_error' });
+      setImmediate(pump);
+      return;
+    }
+    current = item;
+    clearWatchdog();
+    const waitMs = ready ? timeoutMs : Math.max(timeoutMs, 30000);
+    timer = setTimeout(() => {
+      killWorker(ready ? 'timeout' : 'load_timeout');
+      if (!closed && queue.length > 0) setImmediate(pump);
+    }, waitMs);
+    child.stdin.write(JSON.stringify({ id: item.id, pcm: item.pcm }) + '\n');
+  }
+
+  function enqueue(id, pcm, meta = {}) {
+    if (closed) return;
+    // Cap backlog at 24 utterances to keep memory bounded under sustained load
+    if (queue.length >= 24) queue.shift();
+    queue.push({ id, pcm, meta });
+    pump();
+  }
+
+  function pendingCount() {
+    return queue.length + (current ? 1 : 0);
+  }
+
+  function close() {
+    closed = true;
+    queue.length = 0;
+    killWorker('closed');
+  }
+
+  return { enqueue, pendingCount, close, engine: () => selected() };
+}
+
+module.exports = {workerPath, asrLabel, manage, mode, menu, createRefiner, createMeetingQueue, available, attach, firstUse, cancel};

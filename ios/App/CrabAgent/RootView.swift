@@ -40,7 +40,7 @@ struct RootView: View {
     enum Tab: Hashable { case today, desktop, chat, personal, settings }
 
     private var pendingDesktopApprovals: Int {
-        (model.desktops.activeLink ?? model.desktop).requests.count
+        model.desktops.hasDesktop ? model.desktops.totalPendingApprovals : model.desktop.requests.count
     }
 
     var body: some View {
@@ -167,6 +167,13 @@ struct RootView: View {
             } else if url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "scan" {
                 tab = .chat
                 scanTrigger &+= 1
+            } else if url.scheme?.lowercased() == "crabagent", url.host?.lowercased() == "chat" {
+                let convID = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if !convID.isEmpty, convID != "active" {
+                    continueChat(convID)
+                } else {
+                    tab = .chat
+                }
             } else if DesktopLinkInbox.handle(url: url) {
                 drainDesktopLinkIfReady()
             } else if AssistantInbox.handle(url: url) {
@@ -352,9 +359,12 @@ struct RootView: View {
 
     private func refreshDesktopBadgeIfNeeded() async {
         guard tab != .desktop else { return }
-        let activeLink = model.desktops.activeLink ?? model.desktop
-        guard activeLink.isPaired, activeLink.config != nil else { return }
-        await activeLink.refresh()
+        if model.desktops.hasDesktop {
+            await model.desktops.refreshAll()
+            return
+        }
+        guard model.desktop.isPaired, model.desktop.config != nil else { return }
+        await model.desktop.refresh()
     }
 
     private func openPendingTapIfNeeded() {
@@ -365,6 +375,9 @@ struct RootView: View {
     }
 
     private func handleScene(_ phase: ScenePhase) {
+        if phase == .inactive || phase == .background {
+            LiveActivityCoordinator.shared.flushPendingStartsForBackground()
+        }
         if phase == .active {
             schedule.refresh()
             _Concurrency.Task { await refreshSuggestions() }

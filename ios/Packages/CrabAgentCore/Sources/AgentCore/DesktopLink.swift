@@ -77,7 +77,7 @@ public enum DesktopLinkError: Error, Equatable {
     public var message: String {
         switch self {
         case .notPaired: return "还没有连接桌面。"
-        case .unreachable(let why): return "连不上桌面：\(why)。请确认 Mac 已开机，且手机在同一 Wi-Fi 或已连 Tailscale。"
+        case .unreachable(let why): return "连不上桌面：\(why)。请确认电脑已开机，且手机在同一 Wi-Fi 或已连 Tailscale。"
         case .unauthorized: return "桌面拒绝了这次请求，请重新配对。"
         case .conflict(let detail): return detail.isEmpty ? "该请求已变更或已被其他设备处理，请刷新查看。" : detail
         case .http(let code, let detail): return "桌面返回错误 \(code)\(detail.isEmpty ? "" : "：" + detail)"
@@ -1127,13 +1127,232 @@ public struct DesktopCandidateProbeResult: Equatable, Sendable, Identifiable {
     public let latencyMs: Int?
     public let isActive: Bool
     public let transportLabel: String
+    public let errorReason: String?
 
-    public init(url: URL, reachable: Bool, latencyMs: Int?, isActive: Bool, transportLabel: String) {
+    public init(
+        url: URL,
+        reachable: Bool,
+        latencyMs: Int?,
+        isActive: Bool,
+        transportLabel: String,
+        errorReason: String? = nil
+    ) {
         self.url = url
         self.reachable = reachable
         self.latencyMs = latencyMs
         self.isActive = isActive
         self.transportLabel = transportLabel
+        self.errorReason = errorReason
+    }
+}
+
+/// Normalized periodic usage window (remaining-first) from `/api/providers/quota(s)`.
+public struct DesktopQuotaWindow: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let label: String
+    public let group: String
+    public let remainingPercent: Double
+    public let usedPercent: Double
+    public let remainingValue: Int?
+    public let limitValue: Int?
+    public let unit: String
+    public let resetAt: String?
+    public let resetAfterSeconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, group, unit
+        case remainingPercent = "remaining_percent"
+        case usedPercent = "used_percent"
+        case remainingValue = "remaining_value"
+        case limitValue = "limit_value"
+        case resetAt = "reset_at"
+        case resetAfterSeconds = "reset_after_seconds"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+        remainingPercent = try c.decodeIfPresent(Double.self, forKey: .remainingPercent) ?? 0
+        usedPercent = try c.decodeIfPresent(Double.self, forKey: .usedPercent) ?? max(0, 100 - remainingPercent)
+        remainingValue = try c.decodeIfPresent(Int.self, forKey: .remainingValue)
+        limitValue = try c.decodeIfPresent(Int.self, forKey: .limitValue)
+        unit = try c.decodeIfPresent(String.self, forKey: .unit) ?? ""
+        resetAt = try c.decodeIfPresent(String.self, forKey: .resetAt)
+        resetAfterSeconds = try c.decodeIfPresent(Int.self, forKey: .resetAfterSeconds)
+    }
+
+    public init(
+        id: String,
+        label: String,
+        group: String = "",
+        remainingPercent: Double,
+        usedPercent: Double? = nil,
+        remainingValue: Int? = nil,
+        limitValue: Int? = nil,
+        unit: String = "",
+        resetAt: String? = nil,
+        resetAfterSeconds: Int? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.group = group
+        self.remainingPercent = remainingPercent
+        self.usedPercent = usedPercent ?? max(0, 100 - remainingPercent)
+        self.remainingValue = remainingValue
+        self.limitValue = limitValue
+        self.unit = unit
+        self.resetAt = resetAt
+        self.resetAfterSeconds = resetAfterSeconds
+    }
+
+    /// Unified Chinese reset countdown matching Web `<ProviderQuotaCard />`.
+    public func formattedResetCountdown(now: Date = .now) -> String {
+        var secs: Int?
+        if let raw = resetAt, !raw.isEmpty {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            var dt = iso.date(from: raw)
+            if dt == nil {
+                iso.formatOptions = [.withInternetDateTime]
+                dt = iso.date(from: raw)
+            }
+            if let dt {
+                secs = max(0, Int(dt.timeIntervalSince(now).rounded(.down)))
+            }
+        }
+        if secs == nil, let resetAfterSeconds {
+            secs = max(0, resetAfterSeconds)
+        }
+        guard let secs else { return "" }
+        if secs < 60 { return "即将重置" }
+        let totalMin = secs / 60
+        let days = totalMin / 1440
+        let hours = (totalMin % 1440) / 60
+        let mins = totalMin % 60
+        if days > 0 {
+            return hours > 0 ? "\(days) 天 \(hours) 小时后重置" : "\(days) 天后重置"
+        }
+        if hours > 0 {
+            return mins > 0 ? "\(hours) 小时 \(mins) 分后重置" : "\(hours) 小时后重置"
+        }
+        return "\(totalMin) 分钟后重置"
+    }
+}
+
+/// Monetary balance item (separated from percentage quota).
+public struct DesktopBalanceItem: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(currency)-\(total)" }
+    public let currency: String
+    public let total: String
+    public let toppedUp: String
+    public let granted: String
+
+    enum CodingKeys: String, CodingKey {
+        case currency, total, granted
+        case toppedUp = "topped_up"
+    }
+
+    public var currencySymbol: String {
+        switch currency.uppercased() {
+        case "CNY", "RMB": return "¥"
+        case "USD": return "$"
+        case "EUR": return "€"
+        default: return currency.isEmpty ? "" : "\(currency) "
+        }
+    }
+
+    public var currencyName: String {
+        switch currency.uppercased() {
+        case "CNY", "RMB": return "人民币"
+        case "USD": return "美元"
+        case "EUR": return "欧元"
+        default: return currency.isEmpty ? "账户余额" : currency
+        }
+    }
+}
+
+public struct DesktopQuotaCredits: Codable, Equatable, Sendable {
+    public let unlimited: Bool
+    public let hasCredits: Bool
+    public let balance: String
+
+    enum CodingKeys: String, CodingKey {
+        case unlimited, balance
+        case hasCredits = "has_credits"
+    }
+}
+
+/// Unified quota (`kind == "quota"`) or balance (`kind == "balance"`) card for one desktop provider.
+public struct DesktopProviderQuota: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { providerName }
+    public let kind: String
+    public let providerName: String
+    public let displayName: String
+    public let providerType: String
+    public let status: String
+    public let statusLabel: String
+    public let plan: String
+    public let account: String
+    public let windows: [DesktopQuotaWindow]
+    public let balances: [DesktopBalanceItem]
+    public let credits: DesktopQuotaCredits?
+    public let error: String?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, status, plan, account, windows, balances, credits, error
+        case providerName = "provider_name"
+        case displayName = "display_name"
+        case providerType = "provider_type"
+        case statusLabel = "status_label"
+        case updatedAt = "updated_at"
+    }
+
+    public var isBalance: Bool { kind == "balance" }
+    public var isQuota: Bool { kind != "balance" }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "quota"
+        providerName = try c.decode(String.self, forKey: .providerName)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? providerName
+        providerType = try c.decodeIfPresent(String.self, forKey: .providerType) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "ok"
+        statusLabel = try c.decodeIfPresent(String.self, forKey: .statusLabel) ?? "正常"
+        plan = try c.decodeIfPresent(String.self, forKey: .plan) ?? ""
+        account = try c.decodeIfPresent(String.self, forKey: .account) ?? ""
+        windows = try c.decodeIfPresent([DesktopQuotaWindow].self, forKey: .windows) ?? []
+        balances = try c.decodeIfPresent([DesktopBalanceItem].self, forKey: .balances) ?? []
+        credits = try c.decodeIfPresent(DesktopQuotaCredits.self, forKey: .credits)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+}
+
+public struct DesktopQuotaError: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { providerName }
+    public let providerName: String
+    public let displayName: String
+    public let providerType: String
+    public let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case error
+        case providerName = "provider_name"
+        case displayName = "display_name"
+        case providerType = "provider_type"
+    }
+}
+
+public struct DesktopQuotasResponse: Codable, Equatable, Sendable {
+    public let items: [DesktopProviderQuota]
+    public let errors: [DesktopQuotaError]
+
+    public init(items: [DesktopProviderQuota] = [], errors: [DesktopQuotaError] = []) {
+        self.items = items
+        self.errors = errors
     }
 }
 
@@ -1163,12 +1382,37 @@ public protocol DesktopTransport: Sendable {
 }
 
 public struct URLSessionDesktopTransport: DesktopTransport {
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        cfg.httpShouldSetCookies = false
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 90
+        return URLSession(configuration: cfg)
+    }()
+
     public init() {}
 
+    /// Drops stale keep-alive sockets after Wi-Fi ↔ 5G or Tailscale tunnel transitions.
+    public static func resetConnections() {
+        session.reset {}
+    }
+
     public func send(_ request: URLRequest) async throws -> (Data, Int) {
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        return (data, status)
+        do {
+            let (data, response) = try await Self.session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            return (data, status)
+        } catch let err as URLError
+            where err.code == .networkConnectionLost && (request.httpMethod ?? "GET").uppercased() == "GET"
+        {
+            // Retry once on stale keep-alive drops (-1005) for idempotent GET requests.
+            let (data, response) = try await Self.session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            return (data, status)
+        }
     }
 }
 
@@ -1188,6 +1432,8 @@ public final class DesktopLink {
     public private(set) var sessions: [DesktopSessionSummary] = []
     public private(set) var cachedProviders: [DesktopProviderInfo] = []
     public private(set) var latencyMs: Int?
+    public private(set) var lastProbedAt: Date?
+    public private(set) var lastRefreshedAt: Date?
     public private(set) var isRefreshing = false
 
     /// Called when `probe()` / failover switches the active `serverURL` so
@@ -1324,78 +1570,162 @@ public final class DesktopLink {
         sessions = []
         cachedProviders = []
         latencyMs = nil
+        lastProbedAt = nil
+        lastRefreshedAt = nil
         capabilitiesFetchedAt = nil
         providersFetchedAt = nil
         acpModelsCache = [:]
         reachability = .unreachable("未配对")
     }
 
+    /// Human-readable Chinese diagnostic for underlying transport/network errors
+    /// so UI never hides ATS/TLS/DNS/timeout/local-network failures behind generic text.
+    public nonisolated static func describeTransportError(_ error: any Error) -> String {
+        if let linkErr = error as? DesktopLinkError {
+            switch linkErr {
+            case .unreachable(let why): return why
+            default: return linkErr.message
+            }
+        }
+        if let urlErr = error as? URLError {
+            let code = urlErr.errorCode
+            if let underlying = urlErr.userInfo[NSUnderlyingErrorKey] as? NSError,
+               underlying.domain == NSPOSIXErrorDomain,
+               underlying.code == 65 || underlying.code == 1 {
+                return "本地网络受限或路由不可达（请检查系统设置→本地网络权限）"
+            }
+            switch urlErr.code {
+            case .appTransportSecurityRequiresSecureConnection:
+                return "被 iOS 安全策略拦截（ATS -1022）"
+            case .timedOut:
+                return "连接超时 (-1001)"
+            case .cannotFindHost:
+                return "域名无法解析 (-1003)"
+            case .cannotConnectToHost:
+                return "无法连接端口 (-1004)"
+            case .networkConnectionLost:
+                return "连接中断 (-1005)"
+            case .dnsLookupFailed:
+                return "DNS 查询失败 (-1006)"
+            case .notConnectedToInternet:
+                return "当前无网络 (-1009)"
+            case .secureConnectionFailed, .serverCertificateHasBadDate,
+                 .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid:
+                return "HTTPS 证书校验失败 (\(code))"
+            case .clientCertificateRejected, .clientCertificateRequired:
+                return "HTTPS 客户端证书被拒 (\(code))"
+            default:
+                return "\(urlErr.localizedDescription) (\(code))"
+            }
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == 65 || nsErr.code == 1) {
+            return "本地网络受限或路由不可达（请检查系统设置→本地网络权限）"
+        }
+        return error.localizedDescription
+    }
+
+    private nonisolated static func normalizedBasePath(_ rawPath: String) -> String {
+        var trimmed = rawPath
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        return trimmed
+    }
+
+    private nonisolated static func looksLikeHTML(_ data: Data) -> Bool {
+        guard let head = String(data: data.prefix(96), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() else { return false }
+        return head.hasPrefix("<!doctype html") || head.hasPrefix("<html") || head.hasPrefix("<head")
+    }
+
+    private nonisolated static func probeOne(
+        _ server: URL,
+        transport: any DesktopTransport,
+        timeout: TimeInterval
+    ) async -> (reachable: Bool, latencyMs: Int?, errorReason: String?) {
+        guard var comps = URLComponents(url: server, resolvingAgainstBaseURL: false) else {
+            return (false, nil, "地址格式无效")
+        }
+        comps.path = normalizedBasePath(comps.path) + "/health"
+        guard let url = comps.url else {
+            return (false, nil, "地址格式无效")
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let start = CFAbsoluteTimeGetCurrent()
+        do {
+            let (data, status) = try await transport.send(req)
+            let ms = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
+            if status == 200 {
+                if looksLikeHTML(data) {
+                    return (false, nil, "返回了网页而非服务接口（请检查地址或代理）")
+                }
+                return (true, ms, nil)
+            }
+            if status == 0 {
+                return (false, nil, "无响应")
+            }
+            return (false, nil, "HTTP \(status)")
+        } catch {
+            return (false, nil, describeTransportError(error))
+        }
+    }
+
+    /// Update the active and alternate server addresses for an already-paired Mac
+    /// without discarding its device token or forcing a QR re-scan.
+    public func updateAddresses(primary: URL, alternates: [URL] = []) {
+        guard var cfg = config else { return }
+        var merged = [primary]
+        for u in alternates where !merged.contains(u) { merged.append(u) }
+        cfg.serverURL = primary
+        cfg.serverURLs = merged
+        _ = store.save(cfg)
+        config = cfg
+        lastError = nil
+        onConfigChanged?(cfg)
+    }
+
     /// Probe candidates concurrently; return the first that answers /health along with RTT ms.
-    private func firstReachableWithLatency(_ servers: [URL], timeout: TimeInterval = 4.0) async -> (URL, Int)? {
+    private func firstReachableWithLatency(_ servers: [URL], timeout: TimeInterval = 8.0) async -> (URL, Int)? {
         guard !servers.isEmpty else { return nil }
-        return await withTaskGroup(of: (URL, Bool, Int).self) { group in
+        return await withTaskGroup(of: (URL, Bool, Int?).self) { group in
             for server in servers {
                 group.addTask { [transport] in
-                    var comps = URLComponents(url: server, resolvingAgainstBaseURL: false)
-                    let prefix = (comps?.path.isEmpty ?? true) ? "" : (comps!.path == "/" ? "" : comps!.path)
-                    comps?.path = prefix + "/health"
-                    guard let url = comps?.url else { return (server, false, 0) }
-                    let req = URLRequest(url: url, timeoutInterval: timeout)
-                    let start = CFAbsoluteTimeGetCurrent()
-                    do {
-                        let (_, status) = try await transport.send(req)
-                        let ms = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
-                        return (server, status == 200, ms)
-                    } catch {
-                        return (server, false, 0)
-                    }
+                    let res = await Self.probeOne(server, transport: transport, timeout: timeout)
+                    return (server, res.reachable, res.latencyMs)
                 }
             }
             for await (server, ok, ms) in group where ok {
                 group.cancelAll()
-                return (server, ms)
+                return (server, ms ?? 1)
             }
             return nil
         }
     }
 
-    private func firstReachable(_ servers: [URL], timeout: TimeInterval = 4.0) async -> URL? {
+    private func firstReachable(_ servers: [URL], timeout: TimeInterval = 8.0) async -> URL? {
         await firstReachableWithLatency(servers, timeout: timeout)?.0
     }
 
-    /// Probes every candidate URL concurrently and returns reachability + latency
+    /// Probes every candidate URL concurrently and returns reachability + latency + error reason
     /// in candidate order (for Settings connection diagnostics).
-    public func probeAllCandidates(timeout: TimeInterval = 4.0) async -> [DesktopCandidateProbeResult] {
+    public func probeAllCandidates(timeout: TimeInterval = 8.0) async -> [DesktopCandidateProbeResult] {
         guard let cfg = config else { return [] }
         let candidates = cfg.candidateURLs
         let activeURL = cfg.serverURL
         let raw = await withTaskGroup(of: (Int, DesktopCandidateProbeResult).self) { group in
             for (idx, server) in candidates.enumerated() {
                 group.addTask { [transport] in
-                    var comps = URLComponents(url: server, resolvingAgainstBaseURL: false)
-                    let prefix = (comps?.path.isEmpty ?? true) ? "" : (comps!.path == "/" ? "" : comps!.path)
-                    comps?.path = prefix + "/health"
-                    guard let url = comps?.url else {
-                        return (idx, DesktopCandidateProbeResult(
-                            url: server, reachable: false, latencyMs: nil,
-                            isActive: server == activeURL, transportLabel: Self.transportLabel(for: server)
-                        ))
-                    }
-                    let req = URLRequest(url: url, timeoutInterval: timeout)
-                    let start = CFAbsoluteTimeGetCurrent()
-                    do {
-                        let (_, status) = try await transport.send(req)
-                        let ms = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
-                        return (idx, DesktopCandidateProbeResult(
-                            url: server, reachable: status == 200, latencyMs: status == 200 ? ms : nil,
-                            isActive: server == activeURL, transportLabel: Self.transportLabel(for: server)
-                        ))
-                    } catch {
-                        return (idx, DesktopCandidateProbeResult(
-                            url: server, reachable: false, latencyMs: nil,
-                            isActive: server == activeURL, transportLabel: Self.transportLabel(for: server)
-                        ))
-                    }
+                    let res = await Self.probeOne(server, transport: transport, timeout: timeout)
+                    return (idx, DesktopCandidateProbeResult(
+                        url: server,
+                        reachable: res.reachable,
+                        latencyMs: res.latencyMs,
+                        isActive: server == activeURL,
+                        transportLabel: Self.transportLabel(for: server),
+                        errorReason: res.errorReason
+                    ))
                 }
             }
             var out: [(Int, DesktopCandidateProbeResult)] = []
@@ -1407,48 +1737,92 @@ public final class DesktopLink {
 
     // MARK: Reachability
 
-    /// Cheap liveness check. If the active address is unreachable and alternate
-    /// addresses were saved (e.g. Tailscale + LAN), automatically switches to
-    /// whichever one answers right now and notifies `onConfigChanged`.
-    public func probe() async {
+    /// Cheap liveness check. Probes all saved candidate addresses concurrently
+    /// (with an 8s timeout to accommodate Tailscale DERP / cellular wake-ups)
+    /// and switches automatically to whichever answers first.
+    public func probe(timeout: TimeInterval = 8.0, silent: Bool = false) async {
         guard var cfg = config else { reachability = .checking; latencyMs = nil; return }
-        reachability = .checking
-        let start = CFAbsoluteTimeGetCurrent()
-        do {
-            let (_, status) = try await transport.send(
-                try makeRequest(path: "/health", method: "GET", body: nil, base: cfg.serverURL, auth: false, timeout: 4)
-            )
-            if status == 200 {
-                latencyMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
-                reachability = .reachable
-                return
+        if !silent { reachability = .checking }
+        let candidates = cfg.candidateURLs
+        let primaryURL = cfg.serverURL
+        let outcome = await withTaskGroup(
+            of: (URL, Bool, Int?, String?).self,
+            returning: (winner: (URL, Int)?, primaryError: String?, anyError: String?).self
+        ) { group in
+            for server in candidates {
+                group.addTask { [transport] in
+                    let res = await Self.probeOne(server, transport: transport, timeout: timeout)
+                    return (server, res.reachable, res.latencyMs, res.errorReason)
+                }
             }
-            let alternates = cfg.candidateURLs.filter { $0 != cfg.serverURL }
-            if let (fallback, ms) = await firstReachableWithLatency(alternates, timeout: 4.0) {
-                cfg.serverURL = fallback
-                _ = store.save(cfg)
-                config = cfg
-                onConfigChanged?(cfg)
-                latencyMs = ms
-                reachability = .reachable
-                return
+            var primaryErr: String?
+            var firstErr: String?
+            for await (server, ok, ms, err) in group {
+                if ok {
+                    group.cancelAll()
+                    return ((server, ms ?? 1), nil, nil)
+                }
+                if server == primaryURL { primaryErr = err }
+                if firstErr == nil { firstErr = err }
             }
-            latencyMs = nil
-            reachability = .unreachable("HTTP \(status)")
-        } catch {
-            let alternates = cfg.candidateURLs.filter { $0 != cfg.serverURL }
-            if let (fallback, ms) = await firstReachableWithLatency(alternates, timeout: 4.0) {
-                cfg.serverURL = fallback
-                _ = store.save(cfg)
-                config = cfg
-                onConfigChanged?(cfg)
-                latencyMs = ms
-                reachability = .reachable
-                return
-            }
-            latencyMs = nil
-            reachability = .unreachable(error is DesktopLinkError ? (error as! DesktopLinkError).message : "网络不可达")
+            return (nil, primaryErr, firstErr)
         }
+
+        if let (winner, ms) = outcome.winner {
+            if winner != cfg.serverURL {
+                cfg.serverURL = winner
+                _ = store.save(cfg)
+                config = cfg
+                onConfigChanged?(cfg)
+            }
+            latencyMs = ms
+            lastProbedAt = Date()
+            reachability = .reachable
+            return
+        }
+
+        // Fallback for older desktop pairings where Tailscale HTTPS (`https://<name>.ts.net`)
+        // was saved even though `tailscale serve` was never enabled (common on Windows):
+        // try direct `http://<name>.ts.net:<port>` automatically and persist if reachable.
+        let inferred = Self.inferredDirectTailscaleCandidates(for: cfg)
+        if !inferred.isEmpty, let (directWinner, ms) = await firstReachableWithLatency(inferred, timeout: timeout) {
+            cfg.serverURL = directWinner
+            if !cfg.serverURLs.contains(directWinner) {
+                cfg.serverURLs.insert(directWinner, at: 0)
+            }
+            _ = store.save(cfg)
+            config = cfg
+            onConfigChanged?(cfg)
+            latencyMs = ms
+            lastProbedAt = Date()
+            reachability = .reachable
+            return
+        }
+
+        latencyMs = nil
+        lastProbedAt = Date()
+        reachability = .unreachable(outcome.primaryError ?? outcome.anyError ?? "网络不可达")
+    }
+
+    /// Derives `http://<host>.ts.net:<port>` fallback URLs when a saved candidate
+    /// is portless `https://<host>.ts.net` (which times out if `tailscale serve` is off).
+    public nonisolated static func inferredDirectTailscaleCandidates(for cfg: DesktopLinkConfig) -> [URL] {
+        let existing = Set(cfg.candidateURLs)
+        let preferredPort = cfg.candidateURLs.compactMap(\.port).first(where: { $0 != 443 && $0 != 80 }) ?? 5210
+        var out: [URL] = []
+        for url in cfg.candidateURLs {
+            guard url.scheme?.lowercased() == "https",
+                  url.port == nil,
+                  let host = url.host?.lowercased(),
+                  host.hasSuffix(".ts.net") else { continue }
+            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            comps?.scheme = "http"
+            comps?.port = preferredPort
+            if let derived = comps?.url, !existing.contains(derived), !out.contains(derived) {
+                out.append(derived)
+            }
+        }
+        return out
     }
 
     // MARK: Data
@@ -1522,6 +1896,7 @@ public final class DesktopLink {
                         capabilitiesFetchedAt = Date()
                     }
                     lastError = nil
+                    lastRefreshedAt = Date()
                     reachability = .reachable
                     finished = true
                     break
@@ -1540,7 +1915,11 @@ public final class DesktopLink {
                         }
                     }
                     lastError = error.message
-                    if case .unreachable = error { reachability = .unreachable("Mac 不在线") }
+                    if case .unreachable(let why) = error {
+                        reachability = .unreachable(why)
+                    } else if case .http(let code, _) = error, (502...504).contains(code) {
+                        reachability = .unreachable("网关错误 HTTP \(code)")
+                    }
                     finished = true
                     break
                 } catch {
@@ -1551,8 +1930,9 @@ public final class DesktopLink {
                             continue
                         }
                     }
-                    lastError = error.localizedDescription
-                    reachability = .unreachable("网络不可达")
+                    let reason = Self.describeTransportError(error)
+                    lastError = reason
+                    reachability = .unreachable(reason)
                     finished = true
                     break
                 }
@@ -1567,7 +1947,9 @@ public final class DesktopLink {
         let (data, status) = try await transport.send(
             try makeRequest(path: path, method: "GET", body: nil, base: cfg.serverURL, timeout: 15)
         )
-        if status == 404 { return nil }
+        // Older desktop servers (< 0.21.5) lack `/api/mobile/dashboard` and may either
+        // return 404 or fall through to the SPA HTML catch-all (`200 OK <!doctype html>`).
+        if status == 404 || (status == 200 && Self.looksLikeHTML(data)) { return nil }
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode(DesktopDashboardResponse.self, from: data)
     }
@@ -1957,6 +2339,9 @@ public final class DesktopLink {
         }
         let path = "/api/sessions/\(percentEncode(sessionID))/message-page?" + query.joined(separator: "&")
         let (data, status) = try await sendWithFailover(path: path)
+        if status == 200, Self.looksLikeHTML(data) {
+            throw DesktopLinkError.http(404, "Mac 端版本较旧，未支持分页接口")
+        }
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode(DesktopMessagePage.self, from: data)
     }
@@ -2036,7 +2421,7 @@ public final class DesktopLink {
         let suffix = query.isEmpty ? "" : "?" + query.joined(separator: "&")
         let path = "/api/sessions/\(percentEncode(sessionID))/outline" + suffix
         let (data, status) = try await sendWithFailover(path: path, method: "GET", body: nil, timeout: 15)
-        if status == 404 { return [] }
+        if status == 404 || (status == 200 && Self.looksLikeHTML(data)) { return [] }
         guard status == 200 else { throw mapFailure(status, data) }
         return try decode([DesktopOutlinePoint].self, from: data)
     }
@@ -2068,6 +2453,26 @@ public final class DesktopLink {
         guard status == 200 else { throw mapFailure(status, data) }
         struct Resp: Codable { let success: Bool }
         return try decode(Resp.self, from: data).success
+    }
+
+    /// Batch-fetch normalized quota & balance cards for all enabled desktop providers (`GET /api/providers/quotas`).
+    public func fetchProviderQuotas(includeACP: Bool = true) async throws -> DesktopQuotasResponse {
+        let path = "/api/providers/quotas?include_acp=\(includeACP ? "true" : "false")"
+        let (data, status) = try await sendWithFailover(path: path, method: "GET", body: nil, timeout: 25)
+        guard status == 200 else { throw mapFailure(status, data) }
+        return try decode(DesktopQuotasResponse.self, from: data)
+    }
+
+    /// Fetch normalized quota/balance card for one named desktop provider (`GET /api/providers/quota`).
+    public func fetchProviderQuota(name: String) async throws -> DesktopProviderQuota {
+        let path = "/api/providers/quota?name=" + percentEncode(name)
+        let (data, status) = try await sendWithFailover(path: path, method: "GET", body: nil, timeout: 20)
+        guard status == 200 else { throw mapFailure(status, data) }
+        struct Wrapper: Codable { let normalized: DesktopProviderQuota? }
+        guard let normalized = try decode(Wrapper.self, from: data).normalized else {
+            throw DesktopLinkError.invalidResponse
+        }
+        return normalized
     }
 
     public func listSkills() async throws -> [DesktopSkillSummary] {
@@ -2110,7 +2515,7 @@ public final class DesktopLink {
     ) throws -> URLRequest {
         guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw DesktopLinkError.invalidResponse }
         // The server may be configured with or without a trailing path; the API is always at /api.
-        let prefix = components.path.isEmpty || components.path == "/" ? "" : components.path
+        let prefix = Self.normalizedBasePath(components.path)
         // `path` may carry a query string ("/api/x?status=pending"); keep it out of
         // the path component or URLComponents will percent-encode the "?".
         let parts = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
@@ -2268,7 +2673,13 @@ public final class KeychainDesktopLinkStore: DesktopLinkStore, @unchecked Sendab
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess, let data = item as? Data { return String(data: data, encoding: .utf8) }
+        if status == errSecSuccess, let data = item as? Data {
+            // Migrate existing items from WhenUnlocked to AfterFirstUnlock in-place.
+            let target: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+            let attrs: [String: Any] = [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+            SecItemUpdate(target as CFDictionary, attrs as CFDictionary)
+            return String(data: data, encoding: .utf8)
+        }
         lock.lock(); defer { lock.unlock() }
         return fallbackToken
     }
@@ -2278,7 +2689,7 @@ public final class KeychainDesktopLinkStore: DesktopLinkStore, @unchecked Sendab
         SecItemDelete(base as CFDictionary)
         var add = base
         add[kSecValueData as String] = Data(token.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(add as CFDictionary, nil)
         if status == errSecSuccess { return true }
         // Unsigned simulator build: keep it for this process only.
@@ -2322,7 +2733,57 @@ public final class DefaultsDesktopLinkStore: DesktopLinkStore, @unchecked Sendab
 
 // MARK: - Multiple desktops
 
-/// One paired desktop. The phone may know several (home Mac, work Mac) and
+public enum DesktopPlatform: String, Equatable, Sendable {
+    case mac
+    case windows
+    case linux
+    case unknown
+
+    public var iconName: String {
+        switch self {
+        case .mac: return "laptopcomputer"
+        case .windows: return "pc"
+        case .linux: return "server.rack"
+        case .unknown: return "desktopcomputer"
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .mac: return "Mac"
+        case .windows: return "Windows"
+        case .linux: return "Linux"
+        case .unknown: return "电脑"
+        }
+    }
+}
+
+/// Pending approval or input request tagged with its originating desktop so
+/// multi-desktop views can display and resolve requests across all paired computers.
+public struct AggregatedDesktopRequest: Identifiable, Sendable {
+    public let desktopID: UUID
+    public let desktopName: String
+    public let desktopShortName: String
+    public let platformIcon: String
+    public let request: DesktopRequest
+    public var id: String { "\(desktopID.uuidString)-\(request.requestKey)" }
+
+    public init(
+        desktopID: UUID,
+        desktopName: String,
+        desktopShortName: String,
+        platformIcon: String,
+        request: DesktopRequest
+    ) {
+        self.desktopID = desktopID
+        self.desktopName = desktopName
+        self.desktopShortName = desktopShortName
+        self.platformIcon = platformIcon
+        self.request = request
+    }
+}
+
+/// One paired desktop. The phone may know several (home PC, office Mac) and
 /// the assistant asks which one when it hands work off.
 public struct PairedDesktop: Codable, Equatable, Sendable, Identifiable {
     public let id: UUID
@@ -2333,6 +2794,39 @@ public struct PairedDesktop: Codable, Equatable, Sendable, Identifiable {
         self.id = id
         self.name = name
         self.link = link
+    }
+
+    /// Best-effort OS inference from workspace path and device name so Windows
+    /// and Linux hosts get accurate icons and labels instead of hardcoded "Mac".
+    public var inferredPlatform: DesktopPlatform {
+        let ws = link.defaultWorkspace.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ws.contains("\\") { return .windows }
+        if ws.count >= 2 {
+            let chars = Array(ws)
+            if chars[0].isLetter && chars[1] == ":" { return .windows }
+        }
+        if ws.hasPrefix("/Users/") { return .mac }
+        if ws.hasPrefix("/home/") || ws.hasPrefix("/root/") { return .linux }
+        let lower = name.lowercased()
+        if lower.contains("mac") || lower.contains("mbp") || lower.contains("imac") { return .mac }
+        if lower.contains("win") || lower.contains("pc") { return .windows }
+        if lower.contains("linux") || lower.contains("ubuntu") || lower.contains("debian") { return .linux }
+        return .unknown
+    }
+
+    public var platformIconName: String { inferredPlatform.iconName }
+    public var platformLabel: String { inferredPlatform.label }
+
+    /// Concise display name for switcher chips: strips Tailscale MagicDNS suffixes
+    /// (`host.tailxxxx.ts.net` -> `host`) while keeping custom user names intact.
+    public var shortDisplayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return link.serverURL.host ?? "电脑" }
+        let lower = trimmed.lowercased()
+        if lower.hasSuffix(".ts.net"), let dot = trimmed.firstIndex(of: "."), dot > trimmed.startIndex {
+            return String(trimmed[..<dot])
+        }
+        return trimmed
     }
 }
 
@@ -2345,7 +2839,8 @@ public final class DesktopManager {
     public private(set) var desktops: [PairedDesktop] = []
     public private(set) var activeID: UUID?
     /// Per-desktop link objects, keyed by desktop id. Created lazily.
-    private var links: [UUID: DesktopLink] = [:]
+    @ObservationIgnored private var links: [UUID: DesktopLink] = [:]
+    @ObservationIgnored private var lastInactiveRefreshAt: Date?
     private let transport: any DesktopTransport
     private let store: any DesktopManagerStore
     private let deviceName: String
@@ -2368,7 +2863,8 @@ public final class DesktopManager {
 
     public func link(for desktop: PairedDesktop) -> DesktopLink {
         if let existing = links[desktop.id] { return existing }
-        let created = DesktopLink(transport: transport, store: SingleConfigStore(config: desktop.link), deviceName: deviceName)
+        let backing = ManagedDesktopLinkStore(desktopID: desktop.id, initial: desktop.link, managerStore: store)
+        let created = DesktopLink(transport: transport, store: backing, deviceName: deviceName)
         let desktopID = desktop.id
         created.onConfigChanged = { [weak self] updated in
             self?.updateConfig(desktopID, updated)
@@ -2384,6 +2880,133 @@ public final class DesktopManager {
         return link(for: desktop)
     }
 
+    public var allLinks: [(desktop: PairedDesktop, link: DesktopLink)] {
+        desktops.map { ($0, link(for: $0)) }
+    }
+
+    /// Combined pending approval/input requests across every paired desktop.
+    public var totalPendingApprovals: Int {
+        desktops.reduce(0) { $0 + link(for: $1).requests.count }
+    }
+
+    /// Combined active agents currently running across every paired desktop.
+    public var totalRunningAgents: Int {
+        desktops.reduce(0) { $0 + link(for: $1).runningAgents.count }
+    }
+
+    /// Count of paired desktops currently confirmed reachable.
+    public var onlineDesktopCount: Int {
+        desktops.reduce(0) { count, d in
+            if case .reachable = link(for: d).reachability, link(for: d).config != nil {
+                return count + 1
+            }
+            return count
+        }
+    }
+
+    /// Pending requests across all paired desktops, active desktop first.
+    public var allPendingRequests: [AggregatedDesktopRequest] {
+        let ordered = desktops.sorted { lhs, rhs in
+            if lhs.id == activeID { return true }
+            if rhs.id == activeID { return false }
+            return false
+        }
+        var out: [AggregatedDesktopRequest] = []
+        for d in ordered {
+            let dLink = link(for: d)
+            for req in dLink.requests {
+                out.append(AggregatedDesktopRequest(
+                    desktopID: d.id,
+                    desktopName: d.name,
+                    desktopShortName: d.shortDisplayName,
+                    platformIcon: d.platformIconName,
+                    request: req
+                ))
+            }
+        }
+        return out
+    }
+
+    /// Pending requests belonging to paired desktops other than the currently active one.
+    public var otherDesktopPendingRequests: [AggregatedDesktopRequest] {
+        allPendingRequests.filter { $0.desktopID != activeID }
+    }
+
+    /// Probe every paired desktop concurrently.
+    public func probeAll(timeout: TimeInterval = 6.0) async {
+        let targets = allLinks.filter { $0.link.config != nil }
+        guard !targets.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for (_, dLink) in targets {
+                group.addTask {
+                    await dLink.probe(timeout: timeout, silent: true)
+                }
+            }
+        }
+    }
+
+    /// Probe (when offline/checking) and refresh every paired desktop concurrently
+    /// so badges, multi-device status dots, and cross-desktop approvals stay live.
+    public func refreshAll(force: Bool = false) async {
+        let targets = allLinks.filter { $0.link.config != nil }
+        guard !targets.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for (_, dLink) in targets {
+                group.addTask {
+                    let needsProbe = await MainActor.run {
+                        if case .reachable = dLink.reachability { return false }
+                        return true
+                    }
+                    if needsProbe {
+                        await dLink.probe(timeout: 6.0, silent: true)
+                    }
+                    let isReachable = await MainActor.run {
+                        if case .reachable = dLink.reachability { return true }
+                        return false
+                    }
+                    if isReachable {
+                        await dLink.refresh(force: force)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Concurrently probe & refresh all non-active desktops without blocking the active one.
+    /// Applies a short cooldown (`minInterval`) when `force == false` so rapid
+    /// back-and-forth switching never hammers offline or recently checked hosts.
+    public func refreshInactiveDesktops(force: Bool = false, minInterval: TimeInterval = 15) async {
+        let now = Date()
+        if !force, let last = lastInactiveRefreshAt, now.timeIntervalSince(last) < minInterval {
+            return
+        }
+        let currentActive = activeID
+        let targets = allLinks.filter { $0.desktop.id != currentActive && $0.link.config != nil }
+        guard !targets.isEmpty else { return }
+        lastInactiveRefreshAt = now
+        await withTaskGroup(of: Void.self) { group in
+            for (_, dLink) in targets {
+                group.addTask {
+                    let skipProbe = await MainActor.run {
+                        guard !force, case .reachable = dLink.reachability,
+                              let probedAt = dLink.lastProbedAt else { return false }
+                        return Date().timeIntervalSince(probedAt) < minInterval
+                    }
+                    if !skipProbe {
+                        await dLink.probe(timeout: 6.0, silent: true)
+                    }
+                    let isReachable = await MainActor.run {
+                        if case .reachable = dLink.reachability { return true }
+                        return false
+                    }
+                    if isReachable {
+                        await dLink.refresh(force: force)
+                    }
+                }
+            }
+        }
+    }
+
     public func desktop(matchingHost host: String) -> PairedDesktop? {
         let target = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !target.isEmpty else { return nil }
@@ -2391,6 +3014,7 @@ public final class DesktopManager {
             $0.link.serverURL.host?.lowercased() == target
                 || $0.link.candidateURLs.contains { $0.host?.lowercased() == target }
                 || $0.name.lowercased() == target
+                || $0.shortDisplayName.lowercased() == target
         }
     }
 
@@ -2399,7 +3023,7 @@ public final class DesktopManager {
     /// entry so callers can refer to its id.
     @discardableResult
     public func add(name: String, config: DesktopLinkConfig) -> PairedDesktop {
-        let desktop = PairedDesktop(name: name.isEmpty ? "Mac" : name, link: config)
+        let desktop = PairedDesktop(name: name.isEmpty ? "桌面端" : name, link: config)
         desktops.removeAll { $0.link.serverURL == config.serverURL }
         desktops.append(desktop)
         if activeID == nil { activeID = desktop.id }
@@ -2430,6 +3054,21 @@ public final class DesktopManager {
         guard let index = desktops.firstIndex(where: { $0.id == id }) else { return }
         desktops[index].link = config
         persist()
+    }
+
+    public func updateAddresses(_ id: UUID, primary: URL, alternates: [URL] = []) {
+        guard let index = desktops.firstIndex(where: { $0.id == id }) else { return }
+        var updated = desktops[index].link
+        var merged = [primary]
+        for u in alternates where !merged.contains(u) { merged.append(u) }
+        updated.serverURL = primary
+        updated.serverURLs = merged
+        desktops[index].link = updated
+        if let existingLink = links[id] {
+            existingLink.updateAddresses(primary: primary, alternates: alternates)
+        } else {
+            persist()
+        }
     }
 
     private func persist() {
@@ -2539,6 +3178,14 @@ public final class KeychainDesktopManagerStore: DesktopManagerStore, @unchecked 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecSuccess, let data = item as? Data {
+            // Migrate existing items from WhenUnlocked to AfterFirstUnlock in-place.
+            let target: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account(for: id),
+            ]
+            let attrs: [String: Any] = [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+            SecItemUpdate(target as CFDictionary, attrs as CFDictionary)
             return String(data: data, encoding: .utf8)
         }
         lock.lock(); defer { lock.unlock() }
@@ -2554,7 +3201,7 @@ public final class KeychainDesktopManagerStore: DesktopManagerStore, @unchecked 
         SecItemDelete(base as CFDictionary)
         var add = base
         add[kSecValueData as String] = Data(token.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(add as CFDictionary, nil)
         if status == errSecSuccess { return true }
         lock.lock(); fallbackTokens[id] = token; lock.unlock()
@@ -2603,15 +3250,51 @@ public final class DefaultsDesktopManagerStore: DesktopManagerStore, @unchecked 
     }
 }
 
-/// Presents one fixed config to a `DesktopLink` so each paired desktop gets
-/// its own link object without touching shared storage.
-final class SingleConfigStore: DesktopLinkStore, @unchecked Sendable {
+/// Presents one desktop's config to its `DesktopLink` and recovers the Keychain
+/// token from `DesktopManagerStore` if the app was prewarmed while locked.
+final class ManagedDesktopLinkStore: DesktopLinkStore, @unchecked Sendable {
     private let lock = NSLock()
+    private let desktopID: UUID
+    private let managerStore: any DesktopManagerStore
     private var cfg: DesktopLinkConfig?
-    init(config: DesktopLinkConfig) { cfg = config }
-    func load() -> DesktopLinkConfig? { lock.lock(); defer { lock.unlock() }; return cfg }
-    func save(_ config: DesktopLinkConfig) -> Bool { lock.lock(); cfg = config; lock.unlock(); return true }
-    func clear() -> Bool { lock.lock(); cfg = nil; lock.unlock(); return true }
+
+    init(desktopID: UUID, initial: DesktopLinkConfig, managerStore: any DesktopManagerStore) {
+        self.desktopID = desktopID
+        self.managerStore = managerStore
+        self.cfg = initial
+    }
+
+    func load() -> DesktopLinkConfig? {
+        lock.lock()
+        let current = cfg
+        lock.unlock()
+        if let current, !current.token.isEmpty {
+            return current
+        }
+        if let fresh = managerStore.load().first(where: { $0.id == desktopID }), !fresh.link.token.isEmpty {
+            lock.lock()
+            var merged = current ?? fresh.link
+            merged.token = fresh.link.token
+            cfg = merged
+            lock.unlock()
+            return merged
+        }
+        return current
+    }
+
+    func save(_ config: DesktopLinkConfig) -> Bool {
+        lock.lock()
+        cfg = config
+        lock.unlock()
+        return true
+    }
+
+    func clear() -> Bool {
+        lock.lock()
+        cfg = nil
+        lock.unlock()
+        return true
+    }
 }
 
 

@@ -41,8 +41,7 @@ def _validate(steps):
         tools = step.get("allowed_tools", [])
         if not isinstance(deps, list) or any(not isinstance(x, str) for x in deps):
             raise ValueError("Dependencies must be a list of step IDs")
-        if not isinstance(tools, list) or any(not isinstance(x, str) for x in tools) or set(tools) - background.SAFE_TOOLS:
-            raise ValueError("Unsupported background tools")
+        tools = background.validate_allowed_tools(tools)
         mapping[sid] = {"id": sid, "agent_name": agent, "task": task, "depends_on": list(dict.fromkeys(deps)), "allowed_tools": tools}
     if any(_bytes(step["task"]) > MAX_STEP_INPUT_BYTES for step in mapping.values()):
         raise ValueError("Resource limit exceeded: step input bytes")

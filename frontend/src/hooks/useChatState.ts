@@ -127,7 +127,14 @@ export function useChatState(onEvent?: (event: SSEEvent) => void, workspace?: st
           subAgentContents.current.set(subId, prev_content + `\n← ${name}: ${result.slice(0, 200)}${result.length > 200 ? "..." : ""}\n`);
         } else if (ev.type === "sub_agent_end") {
           const resultText = (ev.data.result as string) || "";
-          if (resultText) subAgentContents.current.set(subId, resultText);
+          const prevContent = subAgentContents.current.get(subId) || "";
+          const toolLines = prevContent
+            .split("\n")
+            .filter((line) => line.startsWith("→ ") || line.startsWith("← "));
+          if (resultText) {
+            const combined = toolLines.length > 0 ? `${resultText}\n${toolLines.join("\n")}` : resultText;
+            subAgentContents.current.set(subId, combined);
+          }
           msgs = sseEventToMessages(ev, msgs);
         } else {
           msgs = sseEventToMessages(ev, msgs);

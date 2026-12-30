@@ -22,7 +22,7 @@ function stableKpiSpec(source: string) {
   return parseKpiSpec(source);
 }
 
-export function ChartBlock({ source, isStreaming = false }: { source: string; isStreaming?: boolean }) {
+export const ChartBlock = memo(function ChartBlock({ source, isStreaming = false }: { source: string; isStreaming?: boolean }) {
   const parse = useCallback(stableChartSpec, []);
   const { candidate, stable } = useStableVisualization(source, parse);
   const spec = stable?.value;
@@ -41,9 +41,9 @@ export function ChartBlock({ source, isStreaming = false }: { source: string; is
     <Suspense fallback={<VisualizationLoading />}><ChartCanvas spec={spec} /></Suspense>
     {!candidate && isStreaming && <span className="sr-only">图表数据已保持为最后一个有效版本</span>}
   </VisualizationFrame>;
-}
+});
 
-export function KpiBlock({ source, isStreaming = false }: { source: string; isStreaming?: boolean }) {
+export const KpiBlock = memo(function KpiBlock({ source, isStreaming = false }: { source: string; isStreaming?: boolean }) {
   const parse = useCallback(stableKpiSpec, []);
   const { candidate, stable } = useStableVisualization(source, parse);
   const spec = stable?.value;
@@ -56,7 +56,7 @@ export function KpiBlock({ source, isStreaming = false }: { source: string; isSt
   }
 
   return <VisualizationFrame title="数据摘要" source={source}><KpiContent spec={spec} /></VisualizationFrame>;
-}
+});
 
 const KpiContent = memo(function KpiContent({ spec }: { spec: CrabKpiSpec }) {
   const Trend = spec.trend === "up" ? TrendingUp : spec.trend === "down" ? TrendingDown : null;

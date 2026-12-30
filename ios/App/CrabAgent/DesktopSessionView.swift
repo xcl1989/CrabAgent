@@ -110,6 +110,26 @@ struct DesktopSessionView: View {
         desktopID.flatMap { model.desktops.link(for: $0) } ?? model.desktops.activeLink ?? model.desktop
     }
 
+    private var targetDesktop: PairedDesktop? {
+        desktopID.flatMap { id in model.desktops.desktops.first { $0.id == id } } ?? model.desktops.active
+    }
+
+    private var desktopShortName: String {
+        targetDesktop?.shortDisplayName ?? link.config?.serverURL.host ?? "桌面端"
+    }
+
+    private var desktopIconName: String {
+        targetDesktop?.platformIconName ?? "desktopcomputer"
+    }
+
+    private var desktopHost: String? {
+        link.config?.serverURL.host
+    }
+
+    private var sessionDisplayTitle: String {
+        session.title.isEmpty ? "桌面会话" : session.title
+    }
+
     private var agents: [DesktopAgentCapability] {
         link.capabilities?.agents ?? [
             DesktopAgentCapability(
@@ -1287,17 +1307,56 @@ struct DesktopSessionView: View {
                     attempt = 0
                     switch event {
                     case .connected(let running):
-                        if running { awaitingResponse = true }
+                        if running {
+                            awaitingResponse = true
+                            LiveActivityCoordinator.shared.startOrUpdateDesktopSession(
+                                desktopName: desktopShortName,
+                                iconName: desktopIconName,
+                                desktopHost: desktopHost,
+                                sessionID: session.sessionID,
+                                title: sessionDisplayTitle,
+                                status: "in_progress",
+                                stepSummary: "桌面端正在运行…"
+                            )
+                        }
                     case .thinkingDelta(let s):
                         awaitingResponse = true
                         coalescer.push(thinking: s)
+                        LiveActivityCoordinator.shared.startOrUpdateDesktopSession(
+                            desktopName: desktopShortName,
+                            iconName: desktopIconName,
+                            desktopHost: desktopHost,
+                            sessionID: session.sessionID,
+                            title: sessionDisplayTitle,
+                            status: "thinking",
+                            stepSummary: "桌面端正在深度思考…"
+                        )
                     case .textDelta(let s):
                         awaitingResponse = true
                         coalescer.push(text: s)
+                        let tail = (streamingText + s).split(separator: "\n").last.map(String.init) ?? "桌面端正在回复…"
+                        LiveActivityCoordinator.shared.startOrUpdateDesktopSession(
+                            desktopName: desktopShortName,
+                            iconName: desktopIconName,
+                            desktopHost: desktopHost,
+                            sessionID: session.sessionID,
+                            title: sessionDisplayTitle,
+                            status: "in_progress",
+                            stepSummary: tail
+                        )
                     case .toolCall(let id, let name, let summary):
                         coalescer.flush()
                         awaitingResponse = true
                         activeTools.append(ActiveTool(id: id, name: name, summary: summary))
+                        LiveActivityCoordinator.shared.startOrUpdateDesktopSession(
+                            desktopName: desktopShortName,
+                            iconName: desktopIconName,
+                            desktopHost: desktopHost,
+                            sessionID: session.sessionID,
+                            title: sessionDisplayTitle,
+                            status: "tool",
+                            stepSummary: summary.isEmpty ? "正在执行 \(name)…" : "\(name)：\(summary)"
+                        )
                     case .toolResult(let id, let name, _, _):
                         coalescer.flush()
                         if let idx = activeTools.firstIndex(where: { !id.isEmpty && $0.id == id }) {
@@ -1309,6 +1368,15 @@ struct DesktopSessionView: View {
                         coalescer.flush()
                         awaitingResponse = true
                         activeSubAgents.append(ActiveSubAgent(id: id.isEmpty ? UUID().uuidString : id, displayName: displayName, task: task))
+                        LiveActivityCoordinator.shared.startOrUpdateDesktopSession(
+                            desktopName: desktopShortName,
+                            iconName: desktopIconName,
+                            desktopHost: desktopHost,
+                            sessionID: session.sessionID,
+                            title: sessionDisplayTitle,
+                            status: "in_progress",
+                            stepSummary: task.isEmpty ? "子 Agent \(displayName) 执行中…" : "\(displayName)：\(task)"
+                        )
                     case .subAgentDone(let id, let name):
                         if let idx = activeSubAgents.firstIndex(where: { !id.isEmpty && $0.id == id }) {
                             activeSubAgents.remove(at: idx)
@@ -1318,14 +1386,41 @@ struct DesktopSessionView: View {
                     case .confirmRequest, .inputRequest:
                         coalescer.flush()
                         await refreshPendingRequests()
+                        let headline = pendingRequests.first?.title ?? "有新的操作等待你确认"
+                        LiveActivityCoordinator.shared.startOrUpdateDesktopSession(
+                            desktopName: desktopShortName,
+                            iconName: desktopIconName,
+                            desktopHost: desktopHost,
+                            sessionID: session.sessionID,
+                            title: sessionDisplayTitle,
+                            status: "waiting_user",
+                            stepSummary: headline,
+                            pendingApprovals: max(1, pendingRequests.count)
+                        )
                     case .requestResolved(let key, _):
                         pendingRequests.removeAll { $0.requestKey == key }
+                        if pendingRequests.isEmpty && isStreaming {
+                            LiveActivityCoordinator.shared.startOrUpdateDesktopSession(
+                                desktopName: desktopShortName,
+                                iconName: desktopIconName,
+                                desktopHost: desktopHost,
+                                sessionID: session.sessionID,
+                                title: sessionDisplayTitle,
+                                status: "in_progress",
+                                stepSummary: "已处理，继续执行…",
+                                pendingApprovals: 0,
+                                createIfMissing: false
+                            )
+                        }
                     case .messageCreated:
                         coalescer.flush()
                         // Reload persisted messages (e.g. user turn or intermediate bubble) without
                         // wiping active thinking/tool state mid-turn.
                         await loadMessages()
                     case .turnDone:
+                        let finalPreview = streamingText
+                            .split(separator: "\n", omittingEmptySubsequences: true)
+                            .first.map(String.init) ?? ""
                         coalescer.reset()
                         awaitingResponse = false
                         optimisticUserMessage = nil
@@ -1336,6 +1431,17 @@ struct DesktopSessionView: View {
                         activeSubAgents = []
                         await loadMessages()
                         await refreshPendingRequests()
+                        let persistedPreview = history.rows.reversed()
+                            .first(where: { $0.isAssistant })?
+                            .displayContent
+                            .split(separator: "\n", omittingEmptySubsequences: true)
+                            .first.map(String.init) ?? finalPreview
+                        LiveActivityCoordinator.shared.endDesktopSession(
+                            desktopHost: desktopHost,
+                            sessionID: session.sessionID,
+                            finalStatus: "done",
+                            summary: persistedPreview.isEmpty ? "桌面端已完成回复" : persistedPreview
+                        )
                     case .error(let msg):
                         coalescer.reset()
                         awaitingResponse = false
@@ -1344,6 +1450,12 @@ struct DesktopSessionView: View {
                         activeTools = []
                         activeSubAgents = []
                         error = msg
+                        LiveActivityCoordinator.shared.endDesktopSession(
+                            desktopHost: desktopHost,
+                            sessionID: session.sessionID,
+                            finalStatus: "failed",
+                            summary: msg
+                        )
                     case .keepalive, .taskUpdated:
                         coalescer.flush()
                     }
@@ -1380,6 +1492,13 @@ struct DesktopSessionView: View {
             streamingThinking = ""
             activeTools = []
             activeSubAgents = []
+            LiveActivityCoordinator.shared.endDesktopSession(
+                desktopHost: desktopHost,
+                sessionID: session.sessionID,
+                finalStatus: "cancelled",
+                summary: "已停止执行",
+                immediate: true
+            )
             await loadMessages()
         } catch let e as DesktopLinkError {
             error = e.message
@@ -1558,6 +1677,15 @@ struct DesktopSessionView: View {
             optimisticUserMessage = composed
             optimisticUserImages = imagesToSend.compactMap(\.thumbnail)
             awaitingResponse = true
+            LiveActivityCoordinator.shared.startOrUpdateDesktopSession(
+                desktopName: desktopShortName,
+                iconName: desktopIconName,
+                desktopHost: desktopHost,
+                sessionID: session.sessionID,
+                title: sessionDisplayTitle,
+                status: "thinking",
+                stepSummary: "已发送给 \(desktopShortName)，等待响应…"
+            )
 
             try await link.sendPrompt(
                 sessionID: session.sessionID,

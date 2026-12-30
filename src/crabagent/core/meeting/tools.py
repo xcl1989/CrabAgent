@@ -36,37 +36,22 @@ def register_meeting_tools(registry):
         meeting_title: str = "",
         context=None,
     ) -> str:
-        import litellm
-
         from crabagent.core.database import async_session_factory
+        from crabagent.core.meeting.service import call_meeting_llm
         from crabagent.core.task.store import add_task as _add_task
 
-        # Resolve user_id
         user_id = 1
-        if context:
-            user_id = int(
-                context.metadata.get("user_id", context.metadata.get("uid", 1))
-            )
-
-        # Resolve model/provider from context
-        model = "gpt-4o"
         provider_name = None
-        llm_params = {}
+        model_name = None
+        session_id = None
+        workspace = ""
         if context:
-            try:
-                from crabagent.core.provider_store import get_default_provider, resolve_litellm_params
+            user_id = int(context.metadata.get("user_id", context.metadata.get("uid", 1)))
+            provider_name = getattr(context, "provider_name", None) or context.metadata.get("provider")
+            model_name = getattr(context, "model", None) or context.metadata.get("model")
+            session_id = context.metadata.get("session_id")
+            workspace = str(getattr(context, "workspace", "") or "")
 
-                provider = await get_default_provider()
-                if provider:
-                    from crabagent.core.provider_store import resolve_model_for_provider
-
-                    model = resolve_model_for_provider(provider, context.metadata.get("model", model))
-                    provider_name = provider.name
-                    llm_params = await resolve_litellm_params(provider)
-            except Exception:
-                pass
-
-        # Build extraction prompt
         today = datetime.datetime.now().strftime("%Y-%m-%d")
         prompt = (
             f"You are an AI assistant that extracts action items from meeting notes.\n\n"
@@ -77,7 +62,8 @@ def register_meeting_tools(registry):
             f"- title (required, short description)\n"
             f"- description (optional, longer context)\n"
             f"- assignee (optional, who is responsible)\n"
-            f"- deadline (optional, date in YYYY-MM-DD format. If relative like 'next Friday', compute from today={today})\n"
+            f"- deadline (optional, date in YYYY-MM-DD format. "
+            f"If relative like 'next Friday', compute from today={today})\n"
             f"- priority (optional: high/medium/low. Default: medium)\n\n"
             f"Also extract a brief meeting summary if possible.\n\n"
             f"Respond with JSON only, using this exact format:\n"
@@ -98,24 +84,21 @@ def register_meeting_tools(registry):
         )
 
         try:
-            response = await litellm.acompletion(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
+            raw = await call_meeting_llm(
+                [{"role": "user", "content": prompt}],
+                provider_name=provider_name,
+                model_name=model_name,
+                session_id=session_id,
                 max_tokens=4000,
                 temperature=0.1,
-                **llm_params,
             )
-            raw = response.choices[0].message.content or "{}"
         except Exception as e:
-            logger.error(f"Meeting LLM call failed: {e}")
+            logger.error("Meeting LLM call failed: %s", e)
             raw = '{"summary": "Failed to process meeting notes.", "action_items": []}'
 
-        # Parse JSON response
         try:
-            # Clean markdown code block if present
             cleaned = raw.strip()
             if cleaned.startswith("```"):
-                # Extract JSON from code block
                 start = cleaned.find("{")
                 end = cleaned.rfind("}")
                 if start >= 0 and end > start:
@@ -127,7 +110,6 @@ def register_meeting_tools(registry):
         summary = data.get("summary", "Meeting processed.")
         action_items = data.get("action_items", [])
 
-        # Create tasks
         created_tasks = []
         async with async_session_factory() as db:
             for item in action_items:
@@ -151,14 +133,15 @@ def register_meeting_tools(registry):
                         deadline=deadline,
                         source="meeting",
                         source_ref=meeting_title or today,
+                        source_session=session_id or "",
+                        workspace=workspace,
                         project="",
                         priority=item.get("priority", "medium"),
                     )
                     created_tasks.append(t)
                 except Exception as e:
-                    logger.error(f"Failed to create task: {e}")
+                    logger.error("Failed to create task: %s", e)
 
-        # Format result
         title_line = f"📋 **{meeting_title or 'Meeting Notes'}**" if meeting_title else "📋 **Meeting Notes**"
         lines = [
             title_line,

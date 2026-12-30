@@ -57,6 +57,16 @@ class Block(_Strict):
         return self
 
 
+class Action(_Strict):
+    id: Slug
+    label: Label
+    kind: Literal["task", "calendar", "report", "push"]
+    table: Slug
+    titleField: Slug
+    fields: list[Slug] = PField(max_length=100)
+    dateField: str = PField(default="", max_length=64)
+
+
 class Page(_Strict):
     id: Slug
     label: Label
@@ -68,6 +78,7 @@ class Spec(_Strict):
     title: Label
     tables: list[Table] = PField(max_length=100)
     pages: list[Page] = PField(max_length=100)
+    actions: list[Action] = PField(default_factory=list, max_length=100)
 
     @model_validator(mode="after")
     def validate_graph(self):
@@ -86,6 +97,24 @@ class Spec(_Strict):
             add(page.id)
             for block in page.blocks:
                 add(block.id)
+        for action in self.actions:
+            add(action.id)
+        tables_by_id = {t.id: t for t in self.tables}
+        record_tables = {b.ref for p in self.pages for b in p.blocks if b.kind == "records"}
+        for action in self.actions:
+            if action.table not in tables_by_id or action.table not in record_tables:
+                raise ValueError(f"action requires a table with a records block: {action.table}")
+            fields = {f.id: f for f in tables_by_id[action.table].fields}
+            if action.titleField not in fields or fields[action.titleField].type != "text":
+                raise ValueError("action titleField must reference a text field in its table")
+            if len(set(action.fields)) != len(action.fields) or any(f not in fields for f in action.fields):
+                raise ValueError("invalid action fields")
+            if action.dateField and (
+                action.kind not in ("task", "calendar")
+                or action.dateField not in fields
+                or fields[action.dateField].type != "date"
+            ):
+                raise ValueError("invalid action dateField")
         tables = {t.id for t in self.tables}
         pages = {p.id for p in self.pages}
         for page in self.pages:
@@ -147,6 +176,8 @@ def check_evolution(old: Spec, new: Spec) -> None:
             result[page.id] = ("page", None, None)
             for block in page.blocks:
                 result[block.id] = ("block", None, None)
+        for action in spec.actions:
+            result[action.id] = ("action", action.table, action.kind)
         return result
 
     before, after = registry(old), registry(new)

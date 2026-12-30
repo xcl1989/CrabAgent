@@ -493,6 +493,7 @@ def create_app() -> FastAPI:
     from crabagent.serve.api.handoff import router as handoff_router
     from crabagent.serve.api.input import router as input_router
     from crabagent.serve.api.mcp_server import router as mcp_server_router
+    from crabagent.serve.api.meetings import router as meetings_router
     from crabagent.serve.api.memory import router as memory_router
     from crabagent.serve.api.message import router as message_router
     from crabagent.serve.api.mobile_proxy import router as mobile_proxy_router
@@ -561,6 +562,7 @@ def create_app() -> FastAPI:
     app.include_router(tailscale_router, prefix="/api")
     app.include_router(chatgpt_router, prefix="/api")
     app.include_router(calendar_router, prefix="/api")
+    app.include_router(meetings_router, prefix="/api")
     app.include_router(execution_router, prefix="/api")
 
     from crabagent.serve.api.link_update import router as update_router
@@ -627,6 +629,10 @@ def _mount_spa(app: FastAPI):
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=404, detail="Not Found")
         file = dist / full_path
         if full_path and file.exists() and file.is_file():
             return FileResponse(str(file))

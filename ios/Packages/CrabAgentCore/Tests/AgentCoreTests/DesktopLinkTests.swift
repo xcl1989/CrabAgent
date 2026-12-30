@@ -927,3 +927,375 @@ private let tasksJSON = """
     #expect(obs.interface == .cellular)
     #expect(obs.hasTunnel == true)
 }
+
+@Test @MainActor func fetchProviderQuotasSeparatesQuotaAndBalance() async throws {
+    let t = StubTransport()
+    let batchJSON = """
+    {
+      "items": [
+        {
+          "kind": "quota",
+          "provider_name": "zhipu-coding",
+          "display_name": "智谱",
+          "provider_type": "zhipu",
+          "status": "ok",
+          "status_label": "正常",
+          "plan": "PRO",
+          "account": "",
+          "windows": [
+            {"id": "5h", "label": "5 小时窗口", "group": "", "remaining_percent": 82.0, "used_percent": 18.0, "reset_after_seconds": 8100},
+            {"id": "mcp", "label": "MCP 月度配额", "group": "", "remaining_percent": 88.0, "used_percent": 12.0, "remaining_value": 88, "limit_value": 100, "unit": "次"}
+          ],
+          "balances": []
+        },
+        {
+          "kind": "balance",
+          "provider_name": "deepseek",
+          "display_name": "DeepSeek",
+          "provider_type": "deepseek",
+          "status": "ok",
+          "status_label": "可用",
+          "plan": "按量计费",
+          "account": "",
+          "windows": [],
+          "balances": [
+            {"currency": "CNY", "total": "42.50", "topped_up": "40.00", "granted": "2.50"}
+          ]
+        }
+      ],
+      "errors": [
+        {"provider_name": "go", "display_name": "OpenCode Go", "provider_type": "opencode-go", "error": "timeout"}
+      ]
+    }
+    """
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, "{}"),
+        ("/api/providers/quotas", 200, batchJSON),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+
+    let resp = try await link.fetchProviderQuotas()
+    #expect(resp.items.count == 2)
+    #expect(resp.errors.count == 1)
+
+    let quota = try #require(resp.items.first { $0.isQuota })
+    #expect(quota.windows.count == 2)
+    #expect(quota.windows[0].remainingPercent == 82.0)
+    #expect(quota.windows[0].formattedResetCountdown() == "2 小时 15 分后重置")
+    #expect(quota.windows[1].remainingValue == 88)
+
+    let balance = try #require(resp.items.first { $0.isBalance })
+    #expect(balance.balances.first?.currencySymbol == "¥")
+    #expect(balance.balances.first?.currencyName == "人民币")
+    #expect(balance.balances.first?.total == "42.50")
+}
+
+@Test @MainActor func refreshAndHistoryGracefullyFallbackWhenOlderServerReturnsSPAHTML() async throws {
+    let t = StubTransport()
+    let spaHTML = "<!doctype html><html><body>CrabAgent SPA</body></html>"
+    t.routes = [
+        ("/api/pairing/redeem", 200, redeemJSON),
+        ("/health", 200, #"{"status":"ok"}"#),
+        // Simulate older backend where unknown /api/* falls through to SPA 200 HTML.
+        ("/api/mobile/dashboard", 200, spaHTML),
+        ("/api/sessions/s1/outline", 200, spaHTML),
+        ("/api/sessions/s1/message-page", 200, spaHTML),
+        ("/api/sessions/s1/messages", 200, #"[{"id":1,"sequence":1,"role":"assistant","content":"hi from legacy"}]"#),
+        ("/api/task-requests", 200, requestsJSON),
+        ("/api/tasks", 200, tasksJSON),
+        ("/api/sessions", 200, "[]"),
+    ]
+    let link = makeLink(t)
+    try await link.pair(code: "abc", servers: [server])
+
+    await link.refresh()
+    #expect(link.reachability == .reachable)
+    #expect(link.lastError == nil)
+    #expect(link.requests.count == 1)
+    #expect(link.tasks.count == 2)
+
+    let outline = try await link.sessionOutline(sessionID: "s1")
+    #expect(outline.isEmpty)
+
+    let history = DesktopMessageHistory()
+    try await history.syncLatest(using: link, sessionID: "s1")
+    #expect(history.legacyFallback == true)
+    #expect(history.rows.map(\.content) == ["hi from legacy"])
+}
+
+@Test @MainActor func probeSurfacesSpecificTransportErrorAndRejectsHTMLHealth() async throws {
+    final class DiagnosticTransport: DesktopTransport, @unchecked Sendable {
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            switch request.url?.host {
+            case "ats.example.com":
+                throw URLError(.appTransportSecurityRequiresSecureConnection)
+            case "tls.example.com":
+                throw URLError(.serverCertificateUntrusted)
+            case "portal.example.com":
+                return (Data("<!doctype html><html><body>Login</body></html>".utf8), 200)
+            default:
+                throw URLError(.timedOut)
+            }
+        }
+    }
+    let atsURL = URL(string: "http://ats.example.com:5210")!
+    let tlsURL = URL(string: "https://tls.example.com")!
+    let portalURL = URL(string: "http://portal.example.com:5210")!
+    let store = MemoryStore()
+    _ = store.save(DesktopLinkConfig(
+        serverURL: atsURL,
+        serverURLs: [atsURL, tlsURL, portalURL],
+        token: "tok",
+        deviceID: 1,
+        deviceName: "iPhone",
+        defaultWorkspace: ""
+    ))
+    let link = DesktopLink(transport: DiagnosticTransport(), store: store)
+
+    await link.probe()
+    guard case .unreachable(let reason) = link.reachability else {
+        Issue.record("expected unreachable")
+        return
+    }
+    #expect(reason.contains("-1022"))
+
+    let results = await link.probeAllCandidates()
+    #expect(results.count == 3)
+    #expect(results[0].errorReason?.contains("-1022") == true)
+    #expect(results[1].errorReason?.contains("-1202") == true)
+    #expect(results[2].reachable == false)
+    #expect(results[2].errorReason?.contains("网页") == true)
+}
+
+@Test @MainActor func desktopManagerUpdateAddressesAndPrewarmTokenRecovery() async throws {
+    final class PrewarmManagerStore: DesktopManagerStore, @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [PairedDesktop]
+        private var active: UUID?
+        var unlocked = false
+
+        init(desktop: PairedDesktop) {
+            self.stored = [desktop]
+            self.active = desktop.id
+        }
+
+        func load() -> [PairedDesktop] {
+            lock.lock(); defer { lock.unlock() }
+            return stored.map { d in
+                var copy = d
+                if !unlocked { copy.link.token = "" }
+                return copy
+            }
+        }
+
+        func save(_ desktops: [PairedDesktop]) {
+            lock.lock(); stored = desktops; lock.unlock()
+        }
+
+        func loadActive() -> UUID? { lock.lock(); defer { lock.unlock() }; return active }
+        func saveActive(_ id: UUID) { lock.lock(); active = id; lock.unlock() }
+    }
+
+    let oldURL = URL(string: "http://192.168.1.9:5210")!
+    let newURL = URL(string: "http://100.88.1.2:5210")!
+    let desktop = PairedDesktop(
+        name: "家里 Mac",
+        link: DesktopLinkConfig(serverURL: oldURL, token: "real-secret-token", deviceID: 9, deviceName: "iPhone", defaultWorkspace: "/tmp")
+    )
+    let mgrStore = PrewarmManagerStore(desktop: desktop)
+    let t = StubTransport()
+    t.routes = [
+        ("/api/task-requests", 200, #"{"requests":[]}"#),
+        ("/api/tasks", 200, "[]"),
+        ("/api/sessions", 200, "[]"),
+    ]
+    // App prewarms while locked -> DesktopManager loads empty token.
+    let manager = DesktopManager(transport: t, store: mgrStore)
+    let link = try #require(manager.activeLink)
+    #expect(link.config?.token == "")
+
+    // Device unlocks -> refresh recovers token from Keychain/DesktopManagerStore automatically!
+    mgrStore.unlocked = true
+    await link.refresh()
+    #expect(link.reachability == .reachable)
+    #expect(link.config?.token == "real-secret-token")
+
+    // Updating addresses persists to manager and updates active link without losing token.
+    manager.updateAddresses(desktop.id, primary: newURL, alternates: [oldURL])
+    #expect(link.config?.serverURL == newURL)
+    #expect(link.config?.candidateURLs == [newURL, oldURL])
+    #expect(link.config?.token == "real-secret-token")
+    #expect(manager.active?.link.serverURL == newURL)
+}
+
+@Test @MainActor func probeInfersDirectTailscaleHTTPPortWhenHTTPSServeIsOff() async throws {
+    let lanURL = URL(string: "http://10.10.1.202:5210")!
+    let tsHTTPS = URL(string: "https://home-pc.tailabc.ts.net")!
+    let tsDirectHTTP = URL(string: "http://home-pc.tailabc.ts.net:5210")!
+
+    final class DirectTailscaleTransport: DesktopTransport, @unchecked Sendable {
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            guard let url = request.url else { throw URLError(.badURL) }
+            if url.scheme == "http", url.host == "home-pc.tailabc.ts.net", url.port == 5210 {
+                return (Data(#"{"status":"ok"}"#.utf8), 200)
+            }
+            throw URLError(.timedOut)
+        }
+    }
+
+    let suite = UserDefaults(suiteName: "test-ts-direct-\(UUID().uuidString)")!
+    let manager = DesktopManager(
+        transport: DirectTailscaleTransport(),
+        store: DefaultsDesktopManagerStore(defaults: suite)
+    )
+    let cfg = DesktopLinkConfig(
+        serverURL: lanURL,
+        serverURLs: [lanURL, tsHTTPS],
+        token: "tok",
+        deviceID: 2,
+        deviceName: "iPhone",
+        defaultWorkspace: "C:\\AI"
+    )
+    let added = manager.add(name: "home-pc.tailabc.ts.net", config: cfg)
+    let link = manager.link(for: added)
+
+    await link.probe()
+    #expect(link.reachability == .reachable)
+    #expect(link.config?.serverURL == tsDirectHTTP)
+    #expect(link.config?.candidateURLs.contains(tsDirectHTTP) == true)
+    #expect(manager.active?.link.serverURL == tsDirectHTTP)
+}
+
+@Test @MainActor func multiDesktopPlatformInferenceAndAggregatedApprovals() async throws {
+    let macURL = URL(string: "https://office-mbp.tail123.ts.net")!
+    let winURL = URL(string: "http://sherryguo.tailc18c52.ts.net:5210")!
+    let linuxURL = URL(string: "http://devbox.tail123.ts.net:5210")!
+
+    let macDesktop = PairedDesktop(
+        name: "office-mbp.tail123.ts.net",
+        link: DesktopLinkConfig(serverURL: macURL, token: "t-mac", deviceID: 1, deviceName: "iPhone", defaultWorkspace: "/Users/me/work")
+    )
+    let winDesktop = PairedDesktop(
+        name: "sherryguo.tailc18c52.ts.net",
+        link: DesktopLinkConfig(serverURL: winURL, token: "t-win", deviceID: 2, deviceName: "iPhone", defaultWorkspace: "C:\\AI")
+    )
+    let linuxDesktop = PairedDesktop(
+        name: "家里的 Linux 服务器",
+        link: DesktopLinkConfig(serverURL: linuxURL, token: "t-linux", deviceID: 3, deviceName: "iPhone", defaultWorkspace: "/home/ubuntu/app")
+    )
+
+    #expect(macDesktop.inferredPlatform == .mac)
+    #expect(macDesktop.platformIconName == "laptopcomputer")
+    #expect(macDesktop.shortDisplayName == "office-mbp")
+
+    #expect(winDesktop.inferredPlatform == .windows)
+    #expect(winDesktop.platformIconName == "pc")
+    #expect(winDesktop.platformLabel == "Windows")
+    #expect(winDesktop.shortDisplayName == "sherryguo")
+
+    #expect(linuxDesktop.inferredPlatform == .linux)
+    #expect(linuxDesktop.platformIconName == "server.rack")
+    #expect(linuxDesktop.shortDisplayName == "家里的 Linux 服务器")
+
+    final class MultiHostTransport: DesktopTransport, @unchecked Sendable {
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                return (Data(#"{"status":"ok"}"#.utf8), 200)
+            }
+            if path.hasSuffix("/api/mobile/dashboard") {
+                if host == "office-mbp.tail123.ts.net" {
+                    let body = """
+                    {"requests":[{"id":1,"request_key":"req_mac","task_id":1,"request_type":"approval","title":"Mac 审批","risk_level":"medium"}],"running":[],"tasks":[],"sessions":[],"errors":[]}
+                    """
+                    return (Data(body.utf8), 200)
+                }
+                if host == "sherryguo.tailc18c52.ts.net" {
+                    let body = """
+                    {"requests":[{"id":2,"request_key":"req_win_1","task_id":2,"request_type":"approval","title":"Win 审批 1","risk_level":"high"},{"id":3,"request_key":"req_win_2","task_id":3,"request_type":"input","title":"Win 提问","risk_level":"low"}],"running":[{"session_id":"s_w","model":"glm-5","status":"running","elapsed":5.0,"workspace":"C:\\\\AI","title":"整理资料"}],"tasks":[],"sessions":[],"errors":[]}
+                    """
+                    return (Data(body.utf8), 200)
+                }
+            }
+            return (Data("{}".utf8), 404)
+        }
+    }
+
+    let suite = UserDefaults(suiteName: "test-multi-agg-\(UUID().uuidString)")!
+    let manager = DesktopManager(
+        transport: MultiHostTransport(),
+        store: DefaultsDesktopManagerStore(defaults: suite)
+    )
+    let addedMac = manager.add(name: macDesktop.name, config: macDesktop.link)
+    let addedWin = manager.add(name: winDesktop.name, config: winDesktop.link)
+    manager.setActive(addedMac.id)
+
+    #expect(manager.desktop(matchingHost: "sherryguo")?.id == addedWin.id)
+
+    await manager.refreshAll()
+    #expect(manager.onlineDesktopCount == 2)
+    #expect(manager.totalPendingApprovals == 3)
+    #expect(manager.totalRunningAgents == 1)
+
+    let allReqs = manager.allPendingRequests
+    #expect(allReqs.count == 3)
+    // Active desktop's request comes first, followed by inactive desktop's requests.
+    #expect(allReqs[0].desktopID == addedMac.id)
+    #expect(allReqs[0].request.requestKey == "req_mac")
+    let otherReqs = manager.otherDesktopPendingRequests
+    #expect(otherReqs.count == 2)
+    #expect(otherReqs.allSatisfy { $0.desktopID == addedWin.id && $0.desktopShortName == "sherryguo" && $0.platformIcon == "pc" })
+}
+
+@Test @MainActor func refreshInactiveDesktopsRespectsCooldownUnlessForced() async throws {
+    final class CountingTransport: DesktopTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var healthHits = 0
+        private(set) var dashHits = 0
+
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                lock.withLock { healthHits += 1 }
+                return (Data(#"{"status":"ok"}"#.utf8), 200)
+            }
+            if path.hasSuffix("/api/mobile/dashboard") {
+                lock.withLock { dashHits += 1 }
+                return (Data(#"{"requests":[],"running":[],"tasks":[],"sessions":[],"errors":[]}"#.utf8), 200)
+            }
+            return (Data("{}".utf8), 404)
+        }
+    }
+
+    let transport = CountingTransport()
+    let suite = UserDefaults(suiteName: "test-cooldown-\(UUID().uuidString)")!
+    let manager = DesktopManager(transport: transport, store: DefaultsDesktopManagerStore(defaults: suite))
+    let a = manager.add(
+        name: "Mac",
+        config: DesktopLinkConfig(serverURL: URL(string: "https://a.ts.net")!, token: "t1", deviceID: 1, deviceName: "iPhone", defaultWorkspace: "/Users/a")
+    )
+    let b = manager.add(
+        name: "Win",
+        config: DesktopLinkConfig(serverURL: URL(string: "http://b.ts.net:5210")!, token: "t2", deviceID: 2, deviceName: "iPhone", defaultWorkspace: "C:\\AI")
+    )
+    manager.setActive(a.id)
+
+    await manager.refreshInactiveDesktops(force: false, minInterval: 60)
+    #expect(transport.healthHits == 1)
+    #expect(transport.dashHits == 1)
+    #expect(manager.link(for: b).lastProbedAt != nil)
+    #expect(manager.link(for: b).lastRefreshedAt != nil)
+
+    // Rapid switch within cooldown skips redundant background probes/refreshes.
+    await manager.refreshInactiveDesktops(force: false, minInterval: 60)
+    #expect(transport.healthHits == 1)
+    #expect(transport.dashHits == 1)
+
+    // Explicit pull-to-refresh (`force: true`) bypasses cooldown.
+    await manager.refreshInactiveDesktops(force: true, minInterval: 60)
+    #expect(transport.healthHits == 2)
+    #expect(transport.dashHits == 2)
+}

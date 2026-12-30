@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.5] — Meeting assistant, personal app actions, unified provider quotas and streaming/background UX (2026-12-30)
+
+### Meeting Assistant
+- Added end-to-end Meeting Assistant (`core/meeting/service.py`, `/api/meetings`, `MeetingPanel.tsx`) with persistent meeting records, live transcript updates, five structured minute templates (general, weekly, review, 1v1, retro), an AI meeting Copilot, Markdown export, transcript import, audio retention, and follow-up persistence to memory.
+- Added macOS dual-channel audio capture (`electron/meeting-bridge.js`, `macos-helper.swift`) recording microphone and system audio simultaneously with acoustic echo suppression (`isEchoDuplicate`), pause/mute controls, and local Qwen3-ASR / Apple dictation integration.
+
+### Workbench Personal Apps — Controlled Actions
+- Added `Spec.actions` (`task`, `calendar`, `report`, `push`) with a strict record → preview → confirm/reject workflow (`/api/workbench/v2/apps/actions/preview|decide|revoke` and action history). Previews expire after 10 minutes or restart and re-verify user, revision, record state, revocation, and targets upon confirmation.
+- Local tasks, calendar events, and private report drafts commit atomically with receipts; shared Bark/ntfy push is restricted to administrators with durable acceptance before delivery. Studio and chat share preview-and-save flows for configuring actions (models propose definitions only and never execute actions).
+
+### Unified Provider Quota & Balance
+- Upgraded `/api/providers/.../quota` with a normalized remaining-first schema separating periodic usage windows (`kind="quota"`, covering ChatGPT, Zhipu Coding Plan, OpenCode Go, and ready ACP agents such as Antigravity) from monetary balances (`kind="balance"`, DeepSeek), paired with `ProviderQuotaCard` countdowns on Web and Usage Stats on iOS.
+
+### Agent Execution, Background Web Research & Streaming UX
+- Enabled `web_search` and SSRF-guarded `web_scrape` (`core/agent/background_web.py`) for unattended background delegations (`delegate_background` and `background_group_start`), validating initial targets and HTTP redirects against loopback/private/link-local/CGNAT addresses while remaining compatible with TUN fake-ip proxies. Enforced mutual exclusion between `read` and web tools in the same task, added schema `enum` constraints, and improved unsupported-tool error messages.
+- Rendered Mermaid diagrams immediately when their fenced code block closes during streaming (`streamingCodeBlock.ts`), preloading the Mermaid engine while open and keeping `<pre>` component identity stable via Context + `memo` to prevent remount flicker on subsequent prose deltas or stream end.
+- Refreshed `AgentRunBoard`, `AgentRunCard`, `SubAgentCard`, and `BackgroundTasks` (`useBackgroundTasks`) into a cohesive run view; unmatched `/api/*` paths now return HTTP 404 instead of falling back to SPA HTML.
+
+### iOS Companion & Connectivity
+- Added a unified iOS Live Activity coordinator (`BackgroundRunManager.swift`, `DesktopTaskLiveActivity.swift`) spanning phone assistant runs, desktop sessions, and desktop tasks with anti-flicker delay and background promotion.
+- Added a horizontal multi-desktop switcher with live online indicators, Mac provider quota/balance cards in `UsageStatsView`, and improved desktop session/settings/pairing flows.
+- Improved Tailscale discovery (`serve/api/tailscale.py`, `MobileLinkPanel.tsx`) to advertise direct `http://<dns>:5210` and Tailscale IP addresses when HTTPS Serve is not configured, and fixed non-macOS `tailscale serve` enablement.
+
+---
+
 ## [0.22.4] — Workbench and personal apps (2026-12-29)
 
 - Added the unified workbench, data connections, record forms, configuration history and chat operations. Personal app writes require confirmation, authorization and revision checks.

@@ -10,6 +10,8 @@ import {
   X,
 } from "lucide-react";
 import "./workbench-v2-records.css";
+import type { V2Doc } from "./WorkbenchV2";
+import { RecordActions } from "./V2Actions";
 
 type Field = {
   id: string;
@@ -19,6 +21,7 @@ type Field = {
 };
 type Row = { id: string; values: Record<string, string>; archived: boolean };
 type Props = {
+  doc?: V2Doc;
   table: { id: string; label: string; fields: Field[] };
   rows: Row[];
   filter: string;
@@ -49,7 +52,7 @@ export function WorkbenchV2Records(props: Props) {
   return <RecordsView key={props.table.id} {...props} />;
 }
 
-function RecordsView({ table, rows, filter, onSelect, onSave }: Props) {
+function RecordsView({ doc, table, rows, filter, onSelect, onSave }: Props) {
   const [search, setSearch] = useState("");
   const [scope, setScope] = useState<"active" | "archived">("active");
   const [selected, setSelected] = useState<string | null>(null);
@@ -304,6 +307,14 @@ function RecordsView({ table, rows, filter, onSelect, onSave }: Props) {
                   );
                 })}
               </div>
+              {doc && (
+                <RecordActions
+                  key={`${doc.id}:${doc.revision}:${doc.dataRevision}:${selectedRow.id}:${selectedRow.archived}`}
+                  doc={doc}
+                  row={selectedRow}
+                  tableId={table.id}
+                />
+              )}
               <div className="wvr2-actions">
                 <button
                   className="wvr2-primary"

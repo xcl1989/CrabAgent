@@ -1776,6 +1776,9 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
                 ) : meetingActive && activeSession ? (
                   <MeetingPanel
                     sessionId={activeSession.session_id}
+                    workspace={workspace}
+                    model={promptModel}
+                    provider={promptProvider}
                     onPrompt={(text) => {
                       setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", content: text }]);
                       setSending(true);
@@ -2192,6 +2195,8 @@ export default function ChatPage({ visible = true, onWorkspaceChange, onActiveSe
       <AgentRunBoard
         selected={viewingSubAgent}
         tasks={agentRunBoardRuns}
+        sessionId={activeSession?.session_id}
+        activeBranch={activeBranch}
         onTaskClick={(t) => setViewingSubAgent(id => id === t.subId ? null : t.subId)}
       />
 

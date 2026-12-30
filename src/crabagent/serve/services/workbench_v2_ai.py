@@ -132,6 +132,7 @@ def _ids(spec: Spec) -> set[str]:
         | {f.id for t in spec.tables for f in t.fields}
         | {p.id for p in spec.pages}
         | {b.id for p in spec.pages for b in p.blocks}
+        | {a.id for a in spec.actions}
     )
 
 
@@ -160,6 +161,80 @@ async def propose(question: str, current: Spec | None, bindings: list[dict]) -> 
     if current is None and question in ("创建副本", "增值服务经营助手", "创建增值服务经营助手"):
         return _validate(_business(metadata), metadata)
     if current is not None:
+        edit = re.fullmatch(r"(?:把|将)(.+?)的(.+?)的(标题|正文|日期)(?:改为|绑定到)(.+)", question)
+        if edit:
+            table_name, label, param, value = edit.groups()
+            tables = [t for t in current.tables if table_name in (t.id, t.label)]
+            if len(tables) != 1:
+                raise ValueError("请指定唯一的记录表")
+            table = tables[0]
+            data = current.model_dump()
+            actions = [a for a in data["actions"] if a["table"] == table.id and label in (a["id"], a["label"])]
+            if len(actions) != 1:
+                raise ValueError("请指定唯一的动作名称")
+            ids = []
+            for name in re.split("[、，,]", value):
+                fields = [f.id for f in table.fields if name.strip() in (f.id, f.label)]
+                if len(fields) != 1:
+                    raise ValueError("绑定字段不存在或名称不唯一")
+                ids.append(fields[0])
+            if param != "正文" and len(ids) != 1:
+                raise ValueError("标题或日期只能绑定一个字段")
+            key = {"标题": "titleField", "正文": "fields", "日期": "dateField"}[param]
+            actions[0][key] = ids if param == "正文" else ids[0]
+            return _validate(Spec.model_validate(data), metadata)
+        matches = []
+        for table in current.tables:
+            for name in {table.id, table.label}:
+                match = re.fullmatch(
+                    r"(?:给|为|从)\s*[「“\"']?"
+                    + re.escape(name)
+                    + r"[」”\"']?\s*(添加|新增|移除|删除)(全部动作|跟进任务|日程|报告草稿|报告|推送)",
+                    question,
+                )
+                if match:
+                    matches.append((table, match.group(1), match.group(2)))
+                    break
+        if len(matches) > 1:
+            raise ValueError("记录表名称重复，请使用表 ID")
+        if len(matches) == 1:
+            table, operation, target = matches[0]
+            aliases = {"跟进任务": "task", "日程": "calendar", "报告": "report", "报告草稿": "report", "推送": "push"}
+            kinds = ("task", "calendar", "report", "push") if target == "全部动作" else (aliases[target],)
+            data = current.model_dump()
+            if operation in ("移除", "删除"):
+                data["actions"] = [a for a in data["actions"] if not (a["table"] == table.id and a["kind"] in kinds)]
+            else:
+                title = next((f for f in table.fields if f.type == "text" and f.required), None) or next(
+                    (f for f in table.fields if f.type == "text"), None
+                )
+                if not title:
+                    raise ValueError("该表需要文本字段作为动作标题")
+                used = _ids(current)
+                labels = {"task": "跟进任务", "calendar": "日程", "report": "报告草稿", "push": "推送"}
+                for kind in kinds:
+                    if any(a["table"] == table.id and a["kind"] == kind for a in data["actions"]):
+                        continue
+                    base = f"action_{kind}_{table.id[:44]}"
+                    ident, n = base, 1
+                    while ident in used:
+                        ident = f"{base[:60]}_{n}"
+                        n += 1
+                    used.add(ident)
+                    data["actions"].append(
+                        {
+                            "id": ident,
+                            "label": labels[kind],
+                            "kind": kind,
+                            "table": table.id,
+                            "titleField": title.id,
+                            "fields": [f.id for f in table.fields if f.id != title.id] if kind != "push" else [],
+                            "dateField": next((f.id for f in table.fields if f.type == "date"), "")
+                            if kind in ("calendar", "task")
+                            else "",
+                        }
+                    )
+            return _validate(Spec.model_validate(data), metadata)
         rename = re.fullmatch(
             r"(?:将应用|应用|把应用|已有应用)?(?:改名|重命名)(?:为|成|叫)\s*[「“\"\']?(.+?)[」”\"\']?", question
         )
@@ -199,7 +274,9 @@ async def propose(question: str, current: Spec | None, bindings: list[dict]) -> 
     response = await workbench_ai.complete(
         '你是应用结构设计器。只输出单个 JSON 对象，严格符合给定 JSON Schema；需求不明确时输出 {"error":"需求不明确"}。'
         "bindings 仅为元数据，live.index 使用原始下标；goal 必须引用同页 count 或 metric live，目标必须由用户明确给出。"
-        "编辑时保留未更改元素的 ID，不得凭空重建；只有明确要求删除时才删除。不要输出数据行。",
+        "actions 仅绑定有 records 组件的表；titleField 引用文本字段，fields 为正文，"
+        "dateField 仅 task/calendar 可绑定日期字段，也可留空由执行时输入。动作执行须逐次确认。"
+        "编辑时保留未更改元素（包括动作）的 ID，不得凭空重建；只有明确要求删除时才删除。不要输出数据行。",
         {
             "question": question,
             "current": current.model_dump() if current else None,
