@@ -134,6 +134,31 @@ def _register_dynamic_model_cost(slug: str, max_input_tokens: int) -> None:
         logger.debug("Failed to register model_cost for %s: %s", slug, e)
 
 
+async def _chatgpt_httpx_kwargs(timeout: float = 30.0) -> dict[str, Any]:
+    """Resolve httpx.AsyncClient kwargs for ChatGPT OAuth/Codex/WHAM requests.
+
+    Honours the configured ``chatgpt`` provider's ``proxy_enabled``/``proxy_url``
+    setting (matching ``resolve_llm_proxy``), falling back to ``llm_proxy`` /
+    global ``proxy`` only before a ``chatgpt`` provider row exists (initial login).
+    Always sets ``trust_env=False`` so a dead OS proxy never breaks direct runs.
+    """
+    from crabagent.core.proxy import build_llm_httpx_kwargs, resolve_category_proxy, resolve_llm_proxy
+
+    proxy = ""
+    try:
+        from crabagent.core.provider_store import list_providers
+
+        providers = await list_providers()
+        chatgpt_provider = next((p for p in providers if p.provider_type == "chatgpt"), None)
+        if chatgpt_provider is not None:
+            proxy = await resolve_llm_proxy(chatgpt_provider)
+        else:
+            proxy = await resolve_category_proxy("llm")
+    except Exception:
+        logger.debug("Failed to resolve ChatGPT proxy; falling back to direct", exc_info=True)
+    return build_llm_httpx_kwargs(proxy, timeout=timeout)
+
+
 async def _fetch_codex_models() -> None:
     """Refresh the /codex/models cache. Never raises; falls back to statics."""
     import time as _time
@@ -149,7 +174,7 @@ async def _fetch_codex_models() -> None:
     try:
         access_token = await get_chatgpt_access_token()
         headers = build_codex_headers(access_token, None)
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=15))) as client:
             resp = await client.get(
                 f"{CHATGPT_API_BASE}/models",
                 params={"client_version": CODEX_CLIENT_VERSION},
@@ -359,7 +384,7 @@ def _extract_account_id(token: str | None) -> str | None:
 
 async def _request_device_code() -> dict[str, Any]:
     """Request a device authorization code from OpenAI."""
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
         resp = await client.post(
             CHATGPT_DEVICE_CODE_URL,
             json={"client_id": CHATGPT_CLIENT_ID},
@@ -370,7 +395,7 @@ async def _request_device_code() -> dict[str, Any]:
 
 async def _poll_device_token(device_auth_id: str, user_code: str) -> dict[str, Any] | None:
     """Poll once for device authorization (returns code data if authorized)."""
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
         resp = await client.post(
             CHATGPT_DEVICE_TOKEN_URL,
             json={"device_auth_id": device_auth_id, "user_code": user_code},
@@ -392,7 +417,7 @@ async def _exchange_code_for_tokens(code_data: dict[str, Any]) -> dict[str, Any]
         f"&client_id={CHATGPT_CLIENT_ID}"
         f"&code_verifier={code_data['code_verifier']}"
     )
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
         resp = await client.post(
             CHATGPT_OAUTH_TOKEN_URL,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
@@ -404,7 +429,7 @@ async def _exchange_code_for_tokens(code_data: dict[str, Any]) -> dict[str, Any]
 
 async def _refresh_tokens(refresh_token: str) -> dict[str, Any]:
     """Refresh expired access token."""
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
         resp = await client.post(
             CHATGPT_OAUTH_TOKEN_URL,
             json={
@@ -634,7 +659,7 @@ async def get_account_info(user: User = Depends(get_current_user)):
     plan_from_header = ""
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
             resp = await client.get(
                 f"{CHATGPT_WHAM_BASE}/usage",
                 headers=wham_headers,
@@ -691,7 +716,7 @@ async def get_account_info(user: User = Depends(get_current_user)):
         }
 
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
                 async with client.stream(
                     "POST",
                     f"{CHATGPT_API_BASE}/responses",
@@ -782,7 +807,7 @@ def _build_wham_headers(access_token: str, account_id: str | None) -> dict[str, 
 async def _fetch_reset_credits(access_token: str, account_id: str | None) -> list[dict[str, Any]]:
     """GET /wham/rate-limit-reset-credits — list banked reset credits."""
     headers = _build_wham_headers(access_token, account_id)
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
         resp = await client.get(f"{CHATGPT_WHAM_BASE}/rate-limit-reset-credits", headers=headers)
         resp.raise_for_status()
         data = resp.json()
@@ -802,7 +827,7 @@ async def _consume_reset_credit(
         "idempotency_key": str(uuid.uuid4()),
         "redeem_request_id": str(uuid.uuid4()),
     }
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
         resp = await client.post(
             f"{CHATGPT_WHAM_BASE}/rate-limit-reset-credits/consume",
             headers=headers,
@@ -816,7 +841,7 @@ async def _consume_reset_credit(
 async def _fetch_rate_limit_status(access_token: str, account_id: str | None) -> dict[str, Any]:
     """GET /wham/rate-limit-status — fetch current rate limit status."""
     headers = _build_wham_headers(access_token, account_id)
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(**(await _chatgpt_httpx_kwargs(timeout=30))) as client:
         resp = await client.get(f"{CHATGPT_WHAM_BASE}/rate-limit-status", headers=headers)
         resp.raise_for_status()
         return resp.json()

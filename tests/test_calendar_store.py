@@ -109,3 +109,16 @@ async def test_delete_event(db):
 async def test_delete_event_returns_false_for_missing(db):
     ok = await cal_store.delete_event(db, 99999, 1)
     assert ok is False
+
+
+@pytest.mark.asyncio
+async def test_rescheduling_rearms_reminder_only_when_start_changes(db):
+    start = datetime.datetime(2027, 1, 4, 10)
+    event = await cal_store.add_event(db, user_id=1, title="Review", start_time=start)
+    await cal_store.update_event(db, event["id"], 1, reminder_sent=True)
+    same = await cal_store.update_event(db, event["id"], 1, start_time=start)
+    assert same["reminder_sent"]
+    moved = await cal_store.update_event(
+        db, event["id"], 1, start_time=start + datetime.timedelta(days=1)
+    )
+    assert not moved["reminder_sent"]

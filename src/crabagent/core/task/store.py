@@ -193,7 +193,9 @@ async def get_task_summary(
 
 
 async def get_task(db: AsyncSession, task_id: int, user_id: int) -> dict | None:
-    result = await db.execute(select(Task).where(Task.id == task_id, Task.user_id == user_id))
+    result = await db.execute(
+        select(Task).where(Task.id == task_id, Task.user_id == user_id).execution_options(populate_existing=True)
+    )
     t = result.scalar_one_or_none()
     return _task_to_dict(t) if t else None
 

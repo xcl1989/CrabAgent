@@ -1,7 +1,6 @@
 import { useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { Download } from "lucide-react";
+import { RichMarkdown } from "./rich-content/RichMarkdown";
 import { TaskInfo } from "./AgentRunBoard.types";
 import { Modal, Button } from "./ui";
 import { useTranslation } from "react-i18next";
@@ -101,9 +100,9 @@ export function ResultCompare({ tasks, onClose, onExport }: Props) {
               )}
               <div className="markdown-body text-sm">
                 {active.content ? (
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                  <RichMarkdown>
                     {active.content}
-                  </ReactMarkdown>
+                  </RichMarkdown>
                 ) : (
                   <span className="text-[var(--text-tertiary)] italic">
                     (no output)

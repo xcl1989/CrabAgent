@@ -378,6 +378,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   };
   return <ThemeContext.Provider value={{ theme, mode, setTheme: setMode, setMode, toggleTheme: () => setMode(theme === "dark" ? "light" : "dark"), colors: active?.colors[theme], themes, activeId, selectTheme, saveTheme, deleteTheme, imageError }}>{children}</ThemeContext.Provider>;
 }
+export function useOptionalTheme(): ThemeContextValue | null {
+  return useContext(ThemeContext);
+}
 export function useTheme(): ThemeContextValue {
   const ctx = useContext(ThemeContext);
   if (!ctx) throw new Error("useTheme must be used inside <ThemeProvider>");

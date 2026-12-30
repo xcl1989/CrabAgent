@@ -13,7 +13,7 @@ Three-tier priority system:
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from crabagent.core.provider_store import ProviderInfo
@@ -48,7 +48,7 @@ async def resolve_llm_proxy(provider: ProviderInfo | None = None) -> str:
     This means ONLY providers that explicitly opt-in will use a proxy.
     """
     if provider:
-        extra = provider.extra or {}
+        extra = getattr(provider, "extra", None) or {}
         if not extra.get("proxy_enabled"):
             # Provider did not opt-in → direct connection
             return ""
@@ -95,3 +95,25 @@ async def get_httpx_kwargs(category: str = "misc") -> dict:
     """Return httpx AsyncClient kwargs with proxy if configured."""
     proxy = await resolve_category_proxy(category)
     return {"proxy": proxy} if proxy else {}
+
+
+def build_llm_httpx_kwargs(proxy: str = "", **extra: Any) -> dict[str, Any]:
+    """Build httpx.AsyncClient kwargs for LLM/provider requests.
+
+    LLM proxies in CrabAgent are strictly opt-in via ``resolve_llm_proxy()``:
+    - When ``proxy`` is non-empty, route exclusively through that proxy.
+    - When ``proxy`` is empty, connect directly with ``trust_env=False`` so a
+      dead or stale OS/environment proxy (e.g. Windows system proxy left behind
+      after Clash exits) cannot break direct providers.
+    """
+    kwargs: dict[str, Any] = {"trust_env": False, **extra}
+    cleaned = (proxy or "").strip()
+    if cleaned:
+        kwargs["proxy"] = cleaned
+    return kwargs
+
+
+async def resolve_llm_httpx_kwargs(provider: ProviderInfo | None = None, **extra: Any) -> dict[str, Any]:
+    """Resolve provider proxy and return isolated httpx.AsyncClient kwargs."""
+    proxy = await resolve_llm_proxy(provider)
+    return build_llm_httpx_kwargs(proxy, **extra)

@@ -8,6 +8,27 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.22.6] — 富文本可视化套件升级、交互式日历重构、任务归属权隔离与 LLM 代理修复 (2026-12-30)
+
+### 富文本与数据可视化
+- 扩展 `RichMarkdown`，新增五类结构化展示能力：可搜索/排序的交互式数据表格（`crab-table` / `DataTableBlock`，支持最高 200 行×30 列、多类型列格式化、数据范围标记及防公式注入的 CSV/TSV 导出）、里程碑/事件时间轴（`crab-timeline` / `TimelineBlock`）、带增删统计与自动折叠的统一 Diff 视图（`diff` / `patch` / `DiffBlock`）、按需加载 KaTeX 的 LaTeX 数学公式（`MathBlock`、`remarkMathInline`，精确区分 `$...$` 行内公式与货币金额），以及支持折叠、全屏与 CSV/TSV 导出的原生 Markdown 表格增强（`MarkdownTableBlock`）。
+- 升级 `crab-chart`（`chartSchema.ts`、`ChartCanvas.tsx`、`ChartBlock.tsx`），新增组合图（`composed`）、雷达图（`radar`）、漏斗图（`funnel`）与矩形树图（`treemap`），并支持横向布局、双 Y 轴、堆叠分组（`stackId`）和参考线（`referenceLines`）；升级 `crab-kpi` 卡片，新增 `sentiment`（语义颜色与涨跌方向解耦）、`period`、`baseline`、`description` 与内嵌迷你趋势折线（`sparkline`）。
+- 升级 `MermaidDiagram` 与 `VisualizationFrame`，支持跟随主题与自定义配色渲染、自动识别图表标题/类型、滚轮缩放与拖拽平移（`MermaidViewport`）、Portal 全屏查看及按主题背景色导出 PNG；统一将 `MarkdownPanel`、`ResultCompare` 和移动端 `MobileTimeline` 切换至 `RichMarkdown`，并在系统提示词中同步补充新块语法说明（`serve/api/prompt.py`）。
+
+### 日历重构与交互升级
+- 重构 `CalendarPage` 并拆分独立排布引擎（`pages/calendar/schedule.ts`、`Grid.tsx`、`calendar.css`），支持时间冲突多列泳道排布、拖拽改期与边缘拉伸调时长（跨夏令时保持本地墙钟时间）、实时当前时间线、键盘快捷键以及一键「发送到对话」联动（`DesktopApp.tsx`）。
+- 修复 `core/calendar/store.py`：当 `update_event` 真正修改 `start_time` 时自动重置 `reminder_sent=False`，确保改期日程的提醒能重新触发。
+
+### LLM 代理与直连可靠性修复
+- 在 `core/__init__.py` 新增 `_patch_litellm_proxy_support()`，通过按事件循环池化的 `httpx.AsyncClient` / `AsyncHTTPHandler`（强制 `trust_env=False`）及 Responses 桥接上下文，解决 LiteLLM 静默丢弃单请求 `proxy` 参数以及受系统/环境残留死代理干扰直连的问题。
+- 在 `core/proxy.py` 新增 `build_llm_httpx_kwargs()`，将模型列表拉取（`provider_store.py`、`serve/api/provider.py`）、额度/余额查询（`serve/api/quota.py`）与 ChatGPT 订阅 OAuth/用量接口（`serve/api/chatgpt_auth.py`）全面统一为显式供应商代理或严格直连。
+
+### 任务归属权与生命周期隔离
+- 在 `TaskLifecycleLinker`、`RunRecorder`、`artifact_service`、`completion.py`、`molt/snapshot.py` 与 `serve/api/prompt.py` 贯彻「单轮最多绑定一个活跃任务执行」约束：普通对话默认不绑定任务，避免查询进度等对话误触待办；仅显式工具动作（`task_add(execute_now=true)`、`task_update(status="in_progress")`）或服务端校验过的交接（handoff）才绑定执行。
+- 为并行任务工具增加串行锁（`_serialize_binding`），重复启动活跃任务返回 HTTP 409；产物登记、自动校验、Molt 快照与结项判定全部按 `owns_active_run` 严格隔离至当前 `run_id`，移除 `recovery.py` 跨兄弟任务兜底摘要逻辑，并确保启动/交接失败时仅精确收口对应 `run_id`（新增 `tests/test_task_ownership.py` 回归测试）。
+
+---
+
 ## [0.22.5] — 实时会议助手、个人应用受控行动、统一额度视图与流式/后台体验升级 (2026-12-30)
 
 ### 实时会议助手

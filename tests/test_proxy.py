@@ -96,6 +96,33 @@ async def test_get_httpx_kwargs_includes_proxy(monkeypatch: pytest.MonkeyPatch):
     assert await proxy.get_httpx_kwargs("web") == {"proxy": "http://x:5"}
 
 
+def test_build_llm_httpx_kwargs_disables_trust_env_for_direct():
+    assert proxy.build_llm_httpx_kwargs("", timeout=10.0) == {"trust_env": False, "timeout": 10.0}
+
+
+def test_build_llm_httpx_kwargs_includes_explicit_proxy_and_disables_trust_env():
+    assert proxy.build_llm_httpx_kwargs(" http://127.0.0.1:7890 ", timeout=15.0) == {
+        "trust_env": False,
+        "timeout": 15.0,
+        "proxy": "http://127.0.0.1:7890",
+    }
+
+
+@pytest.mark.asyncio
+async def test_resolve_llm_httpx_kwargs_direct_and_proxied():
+    direct_provider = SimpleNamespace(extra={"proxy_enabled": False})
+    assert await proxy.resolve_llm_httpx_kwargs(direct_provider, timeout=10.0) == {
+        "trust_env": False,
+        "timeout": 10.0,
+    }
+    proxied_provider = SimpleNamespace(extra={"proxy_enabled": True, "proxy_url": "socks5://127.0.0.1:7890"})
+    assert await proxy.resolve_llm_httpx_kwargs(proxied_provider, timeout=10.0) == {
+        "trust_env": False,
+        "timeout": 10.0,
+        "proxy": "socks5://127.0.0.1:7890",
+    }
+
+
 def _async_lookup(rows: dict[str, str | None]):
     async def inner(key: str):
         return rows.get(key)

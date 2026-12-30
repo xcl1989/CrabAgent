@@ -13,9 +13,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeHighlight from "rehype-highlight";
+import { RichMarkdown } from "../../components/rich-content/RichMarkdown";
 import { listSessions, getMessages, sendPrompt, createSession, Message, Session } from "../../api/sessions";
 import { listWorkspaces, WorkspaceInfo } from "../../api/sessions";
 import { listProviders, getProviderModels, Provider } from "../../api/providers";
@@ -347,9 +345,9 @@ export function MobileTimeline({ active, sessionId, onSessionChange }: Props) {
                   {m.role === "user" ? (
                     m.content
                   ) : (
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]}>
+                    <RichMarkdown>
                       {m.content}
-                    </ReactMarkdown>
+                    </RichMarkdown>
                   )}
                 </div>
                 {/* 用户消息图片 */}
@@ -379,7 +377,7 @@ export function MobileTimeline({ active, sessionId, onSessionChange }: Props) {
                 <div key={item.id} className="self-start max-w-[92%]">
                   <div className="text-[10.5px] text-zinc-500 mb-0.5 font-semibold">CrabAgent</div>
                   <div className="rounded-2xl px-3.5 py-2.5 bg-zinc-900/80 border border-zinc-800 mc-md">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.text}</ReactMarkdown>
+                    <RichMarkdown isStreaming>{item.text}</RichMarkdown>
                   </div>
                 </div>
               ),

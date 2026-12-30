@@ -7,17 +7,17 @@ through this service instead of hand-rolling status updates.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crabagent.core.database import AgentRun, Task, TaskEventLog
 from crabagent.core.task.events import broadcast_task_event
 from crabagent.core.task.status import CLOSED_TASK_STATUSES, TaskStatus
 from crabagent.core.task.store import get_task as _get_task
-from crabagent.core.task.store import update_task as _update_task
 
 
 async def record_task_event(
@@ -73,6 +73,10 @@ async def start_agent_run(
     task = await _get_task(db, task_id, user_id)
     if not task:
         raise LookupError(f"Task {task_id} not found")
+    if workspace and task["workspace"] and workspace != task["workspace"]:
+        raise ValueError("Task belongs to another workspace")
+    if workspace and not task["workspace"] and task["source_session"] != session_id:
+        raise ValueError("Cannot infer workspace from another session")
 
     run = AgentRun(
         user_id=user_id,
@@ -94,15 +98,30 @@ async def start_agent_run(
         "status": TaskStatus.IN_PROGRESS.value,
         "active_run_id": run.id,
         "last_run_id": run.id,
+        "completed_at": None,
+        "result_summary": "",
+        "verification_status": "unverified",
+        "warning_summary": "",
         "updated_at": now,
     }
     if not task.get("started_at"):
         values["started_at"] = now
-    stmt = select(Task).where(Task.id == task_id, Task.user_id == user_id)
-    result = await db.execute(stmt)
-    for row in result.scalars().all():
-        for k, v in values.items():
-            setattr(row, k, v)
+    # Claim in the same transaction as the run insert. A losing contender
+    # must not leave a running orphan behind.
+    claim = await db.execute(
+        update(Task)
+        .where(
+            Task.id == task_id,
+            Task.user_id == user_id,
+            Task.active_run_id.is_(None),
+            Task.status == task["status"],
+            Task.updated_at == datetime.datetime.fromisoformat(task["updated_at"]),
+        )
+        .values(**values)
+    )
+    if claim.rowcount != 1:
+        await db.rollback()
+        raise ValueError("Task is already running or changed; refresh before retrying")
     await db.commit()
     await db.refresh(run)
 
@@ -121,6 +140,16 @@ def _card_summary(text: str) -> str:
     if boundary > 0:
         excerpt = excerpt[:boundary]
     return excerpt.rstrip() + "\n\n… 摘要已截短，请查看对话原文。"
+
+
+async def owns_active_run(db: AsyncSession, task_id: int, user_id: int, run_id: int) -> bool:
+    """Conditional write lock, including SQLite; caller owns the transaction."""
+    result = await db.execute(
+        update(Task)
+        .where(Task.id == task_id, Task.user_id == user_id, Task.active_run_id == run_id)
+        .values(active_run_id=run_id, updated_at=Task.updated_at)
+    )
+    return result.rowcount == 1
 
 
 async def finish_agent_run(
@@ -155,6 +184,27 @@ async def finish_agent_run(
     if not task:
         return None
 
+    # Acquire the task write fence before mutating either the run or checks.
+    # No intermediate commit is allowed before the verdict is persisted.
+    if run.status != "running":
+        return task
+    if not await owns_active_run(db, run.task_id, user_id, run_id):
+        # Retire orphaned runs without changing the new owner or its results.
+        await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id == run_id, AgentRun.user_id == user_id, AgentRun.status == "running")
+            .values(
+                status=RUN_STATUS_INTERRUPTED,
+                finished_at=datetime.datetime.now().timestamp(),
+                interrupted_reason="任务已由其他运行接管",
+            )
+        )
+        await db.commit()
+        return await _get_task(db, run.task_id, user_id)
+    await db.refresh(run)
+    if run.status != "running":
+        return await _get_task(db, run.task_id, user_id)
+    task = await _get_task(db, run.task_id, user_id)
     now = datetime.datetime.now()
     run.status = run_status
     run.finished_at = now.timestamp()
@@ -168,22 +218,33 @@ async def finish_agent_run(
 
     task_values: dict = {"active_run_id": None, "updated_at": now}
 
+    # An explicit stop/wait during this turn takes precedence over prose.
+    if task["status"] not in (TaskStatus.IN_PROGRESS.value, TaskStatus.DONE.value):
+        await db.execute(
+            update(Task)
+            .where(Task.id == run.task_id, Task.user_id == user_id, Task.active_run_id == run_id)
+            .values(active_run_id=None, updated_at=now)
+        )
+        await db.commit()
+        return await _get_task(db, run.task_id, user_id)
+
     if run_status == RUN_STATUS_COMPLETED:
         # Trusted completion: verify artifacts + checks, then judge the
         # final task status (never trust "run ended" as "task done").
         task_row_result = await db.execute(select(Task).where(Task.id == run.task_id))
         task_row = task_row_result.scalar_one_or_none()
         if task_row:
-            from crabagent.core.task.completion import judge_task, refresh_auto_checks
+            from crabagent.core.task.completion import applicable_checks, judge_task, refresh_auto_checks
 
-            await refresh_auto_checks(db, run.task_id, user_id, workspace=task_row.workspace, run_id=run_id)
+            await refresh_auto_checks(
+                db, run.task_id, user_id, workspace=run.workspace or task_row.workspace, run_id=run_id, commit=False
+            )
             task_row.active_run_id = None
             task_row.updated_at = now
-            summary_fresh = bool(result_summary) and not task_row.result_summary
-            if summary_fresh:
-                task_row.result_summary = result_summary
-            await db.commit()
-            verdict = await judge_task(db, run.task_id, user_id)
+            summary_fresh = bool(result_summary.strip()) and result_summary != task_row.result_summary
+            task_row.result_summary = result_summary if result_summary.strip() else ""
+            await db.flush()
+            verdict = await judge_task(db, run.task_id, user_id, run_id=run_id, commit=False)
             logger.info("Task %s completion verdict: %s", run.task_id, verdict)
             final_task = await _get_task(db, run.task_id, user_id)
 
@@ -197,18 +258,20 @@ async def finish_agent_run(
                 and not summary_fresh
                 and final_task["status"] in CLOSED_TASK_STATUSES
             ):
+                await db.commit()
                 return final_task
 
             # Rich card payload: available artifact names + required check counts.
             import os as _os
 
-            from crabagent.core.database import TaskArtifact, TaskCheck
+            from crabagent.core.database import TaskArtifact
 
             artifacts = (
                 (
                     await db.execute(
                         select(TaskArtifact).where(
                             TaskArtifact.task_id == run.task_id,
+                            TaskArtifact.run_id == run_id,
                             TaskArtifact.status == "available",
                         )
                     )
@@ -217,7 +280,7 @@ async def finish_agent_run(
                 .all()
             )
             artifact_files = [a.name or _os.path.basename(a.path) for a in artifacts if a.path]
-            all_checks = (await db.execute(select(TaskCheck).where(TaskCheck.task_id == run.task_id))).scalars().all()
+            all_checks = await applicable_checks(db, run.task_id, run_id)
             required_checks = [c for c in all_checks if c.required]
 
             status_labels = {
@@ -281,8 +344,9 @@ async def finish_agent_run(
     if task_row:
         for k, v in task_values.items():
             setattr(task_row, k, v)
-    await db.commit()
+    await db.flush()
     final_task = await _get_task(db, run.task_id, user_id)
+    await db.commit()
     if final_task:
         # Same duplicate-card guard as the verdict path: skip the broadcast
         # when the run left an already-closed task unchanged.
@@ -305,23 +369,42 @@ async def finish_agent_run(
 
 
 class TaskLifecycleLinker:
-    """Drive linked task lifecycle from a conversation's execution events.
+    """One execution unit, one task. A session is never proof of ownership."""
 
-    The linker watches the session's event bus: on AGENT_START it attaches
-    all open agent-owned tasks created in this session; on TASK_CREATED it
-    attaches the just-created task; on TASK_UPDATED it attaches a completed
-    task that the agent reopens for revision. On terminal events it finalizes
-    the runs so completion judging and result cards fire. Artifact capture is
-    routed to the linked task runs via ``RunRecorder.link_task_run``.
-    """
-
-    def __init__(self, user_id: int, session_id: str) -> None:
+    def __init__(self, user_id: int, session_id: str, *, workspace: str = "") -> None:
+        self.tool_lock = asyncio.Lock()
+        self.workspace = workspace
+        self.task_id: int | None = None
         self._user_id = user_id
         self._session_id = session_id
         self.run_ids: list[int] = []
         self._last_reply: str = ""
         self._reply_from_messages: str = ""
         self._tool_message_pending = False
+
+    async def attach_handoff(self, db: AsyncSession, task_id: int, run_id: int) -> None:
+        """Only trusted server handoffs supply the exact pre-created pair."""
+        match = await db.scalar(
+            select(Task.id)
+            .join(AgentRun, AgentRun.task_id == Task.id)
+            .where(
+                Task.id == task_id,
+                Task.user_id == self._user_id,
+                Task.active_run_id == run_id,
+                Task.source_session == self._session_id,
+                Task.source.in_(("mobile", "link")),
+                Task.workspace == self.workspace,
+                AgentRun.user_id == self._user_id,
+                AgentRun.id == run_id,
+                AgentRun.status == "running",
+                AgentRun.session_id == self._session_id,
+                AgentRun.workspace == self.workspace,
+            )
+        )
+        if match is None or self.run_ids:
+            raise ValueError("Invalid or stale handoff")
+        self.task_id = task_id
+        self.run_ids.append(run_id)
 
     async def _start_linked_run(self, task_id: int, title: str = "") -> None:
         from crabagent.core.database import async_session_factory
@@ -334,6 +417,7 @@ class TaskLifecycleLinker:
                 agent_name="main",
                 session_id=self._session_id,
                 task_summary=title,
+                **({"workspace": self.workspace} if self.workspace else {}),
             )
         self.run_ids.append(task_run_id)
 
@@ -366,9 +450,7 @@ class TaskLifecycleLinker:
                     self._tool_message_pending = False
                     content = msg.get("content")
                     if isinstance(content, str) and content:
-                        self._reply_from_messages = "\n\n".join(
-                            filter(None, (self._reply_from_messages, content))
-                        )
+                        self._reply_from_messages = "\n\n".join(filter(None, (self._reply_from_messages, content)))
                         self._last_reply = self._reply_from_messages
                     elif not self._reply_from_messages:
                         self._last_reply = ""
@@ -377,64 +459,29 @@ class TaskLifecycleLinker:
             self._last_reply = ""
             self._reply_from_messages = ""
             self._tool_message_pending = False
-            self.run_ids.clear()
+            # Never infer ownership from other tasks in this conversation.
+        elif event.type == EventType.TASK_CREATED or (
+            event.type == EventType.TASK_UPDATED and event.data.get("status") == TaskStatus.IN_PROGRESS.value
+        ):
+            task_id = int(event.data.get("task_id") or 0)
+            if (
+                not task_id
+                or self.task_id is not None
+                or self.run_ids
+                or event.data.get("run_id")
+                or event.data.get("execute_now") is False
+            ):
+                return
+            # Reserve before the first await: task tools may emit concurrently.
+            self.task_id = task_id
             try:
-                from crabagent.core.database import Task as TaskRow
-                from crabagent.core.database import async_session_factory
-                from crabagent.core.task.status import OPEN_TASK_STATUSES
-
-                async with async_session_factory() as db:
-                    rows = await db.execute(
-                        select(TaskRow)
-                        .where(
-                            TaskRow.user_id == self._user_id,
-                            TaskRow.source_session == self._session_id,
-                            TaskRow.status.in_(OPEN_TASK_STATUSES),
-                            TaskRow.owner_type == "agent",
-                            (TaskRow.active_run_id.is_(None) | (TaskRow.source == "link")),
-                        )
-                        .order_by(TaskRow.id.desc())
-                    )
-                    open_tasks = []
-                    for task in rows.scalars().all():
-                        # Link creates its tracking run before starting the prompt.
-                        if getattr(task, "active_run_id", None):
-                            self.run_ids.append(task.active_run_id)
-                            if link_run:
-                                link_run(task.active_run_id)
-                        elif getattr(task, "source", None) != "link":
-                            open_tasks.append((task.id, task.title))
-                for task_id, title in open_tasks:
-                    await self._start_linked_run(task_id, title)
-                    if link_run:
-                        link_run(self.run_ids[-1])
+                await self._start_linked_run(task_id, str(event.data.get("title") or ""))
+                if link_run:
+                    link_run(self.run_ids[-1])
             except Exception:
-                logger.warning("task lifecycle link failed (non-fatal)", exc_info=True)
-
-        elif event.type == EventType.TASK_CREATED:
-            # task_add normally runs after AGENT_START, so the initial scan
-            # cannot see it. Link it as soon as the tool emits TASK_CREATED.
-            try:
-                task_id = int(event.data.get("task_id") or 0)
-                if task_id:
-                    await self._start_linked_run(task_id, str(event.data.get("title") or ""))
-                    if link_run:
-                        link_run(self.run_ids[-1])
-            except Exception:
-                logger.warning("new task lifecycle link failed (non-fatal)", exc_info=True)
-
-        elif event.type == EventType.TASK_UPDATED and event.data.get("status") == TaskStatus.IN_PROGRESS.value:
-            # A completed task may be reopened for a revision after AGENT_START.
-            # task_update emits this event; create a fresh run so subsequent
-            # file edits are versioned and the turn ends with a new result card.
-            try:
-                task_id = int(event.data.get("task_id") or 0)
-                if task_id and not event.data.get("run_id"):
-                    await self._start_linked_run(task_id, str(event.data.get("title") or ""))
-                    if link_run:
-                        link_run(self.run_ids[-1])
-            except Exception:
-                logger.warning("reopened task lifecycle link failed (non-fatal)", exc_info=True)
+                if not self.run_ids:
+                    self.task_id = None
+                logger.exception("Task binding failed for %s", task_id)
 
         elif self.run_ids and event.type in (
             EventType.AGENT_END,
@@ -492,7 +539,13 @@ async def cancel_task(
 
     active_run_id = task.get("active_run_id")
     if active_run_id:
-        result = await db.execute(select(AgentRun).where(AgentRun.id == active_run_id))
+        if not await owns_active_run(db, task_id, user_id, active_run_id):
+            return await _get_task(db, task_id, user_id)
+        result = await db.execute(
+            select(AgentRun).where(
+                AgentRun.id == active_run_id, AgentRun.task_id == task_id, AgentRun.user_id == user_id
+            )
+        )
         run = result.scalar_one_or_none()
         if run and run.status == "running":
             now = datetime.datetime.now()
@@ -500,7 +553,21 @@ async def cancel_task(
             run.finished_at = now.timestamp()
             run.interrupted_reason = reason[:500] or "user cancelled"
 
-    updated = await _update_task(db, task_id, user_id, status=TaskStatus.CANCELLED.value)
+    cancelled = await db.execute(
+        update(Task)
+        .where(
+            Task.id == task_id,
+            Task.user_id == user_id,
+            Task.active_run_id == active_run_id,
+            Task.status == task["status"],
+        )
+        .values(status=TaskStatus.CANCELLED.value, active_run_id=None, updated_at=datetime.datetime.now())
+    )
+    if not cancelled.rowcount:
+        await db.rollback()
+        return await _get_task(db, task_id, user_id)
+    await db.commit()
+    updated = await _get_task(db, task_id, user_id)
     if updated:
         await record_task_event(db, user_id, task_id, "cancelled", "任务已取消", detail=reason[:500])
         broadcast_task_event(

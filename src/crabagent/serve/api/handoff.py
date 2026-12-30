@@ -22,7 +22,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from pydantic import BaseModel, ValidationError
 
 from crabagent.core.database import User, get_db
-from crabagent.core.task.status import TaskStatus
 from crabagent.serve.api.pairing import load_link_config, resolve_mobile_workspaces
 from crabagent.serve.api.prompt import PromptRequest, _start_prompt
 from crabagent.serve.deps import get_current_user
@@ -150,6 +149,8 @@ async def _run_handoff(
 
         existing = await conv_svc.get_conversation(db, session_id)
         if existing and existing.user_id == user.id:
+            if str(Path(existing.workspace or ".").expanduser().resolve()) != resolved_workspace:
+                raise HTTPException(status_code=409, detail="交接会话与工作区不匹配")
             conv = existing
     if conv is None:
         conv = await create_conversation(db, user.id, workspace=resolved_workspace, title=display_title)
@@ -193,7 +194,10 @@ async def _run_handoff(
     parts = [message] if message else []
     if attachment_lines:
         parts.append("附件：\n" + "\n".join(attachment_lines))
-    parts.append("（来自已配对的 Link 设备，请给出简洁结果。）" if link_ref else "（这条任务来自手机转交。完成后请给出简洁结果，用户会在手机上查看。）")
+    parts.append(
+        "（来自已配对的 Link 设备，请给出简洁结果。）" if link_ref
+        else "（这条任务来自手机转交。完成后请给出简洁结果，用户会在手机上查看。）"
+    )
     composed = "\n\n".join(parts)
     req = PromptRequest(
         message=composed,
@@ -203,22 +207,16 @@ async def _run_handoff(
         provider=(provider.strip() or None),
         reasoning_effort=(reasoning_effort.strip() or None),
     )
+    req._handoff_run = (task["id"], run_id)
     try:
         await _start_prompt(conv.session_id, req, request, user, db)
-    except HTTPException as exc:
-        # The task row exists but nothing is running; mark it so the phone
-        # does not show a permanently "in progress" item.
-        from sqlalchemy import select
-
-        from crabagent.core.database import Task
-
-        stmt = select(Task).where(Task.id == task["id"], Task.user_id == user.id)
-        row = (await db.execute(stmt)).scalar_one_or_none()
-        if row:
-            row.status = TaskStatus.FAILED.value
-            row.warning_summary = f"桌面未能启动：{exc.detail}"
-            row.active_run_id = None
-            await db.commit()
+    except Exception as exc:
+        # Close exactly the run we created, even on a preflight exception.
+        await db.rollback()
+        await task_service.finish_agent_run(
+            db, run_id, task["user_id"], task_service.RUN_STATUS_FAILED,
+            error=f"桌面未能启动：{getattr(exc, 'detail', type(exc).__name__)}",
+        )
         raise
 
     return HandoffResponse(

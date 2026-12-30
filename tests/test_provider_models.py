@@ -120,5 +120,43 @@ async def test_models_raises_502_when_upstream_fails_and_no_extras(monkeypatch: 
     assert exc.value.status_code == 502
 
 
+@pytest.mark.asyncio
+async def test_models_fetch_disables_trust_env_and_honours_explicit_proxy(monkeypatch: pytest.MonkeyPatch):
+    provider_api._models_cache.clear()
+    captured_kwargs: list[dict] = []
+
+    class _CapturingClient:
+        def __init__(self, **kw):
+            captured_kwargs.append(kw)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *_a, **_k):
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"data": [{"id": "glm-5.4", "owned_by": "z-ai"}]},
+            )
+
+    monkeypatch.setattr(provider_api, "get_provider", lambda _n: _coro(_fake_provider(extra={})))
+    monkeypatch.setattr(provider_api.httpx, "AsyncClient", _CapturingClient)
+
+    # Direct mode (no proxy): must pass trust_env=False so dead OS/env proxy is ignored.
+    monkeypatch.setattr("crabagent.core.proxy.resolve_llm_proxy", lambda _p: _coro(""))
+    await provider_api.get_provider_models("ZAI", user=SimpleNamespace(id=1))
+    assert captured_kwargs[-1]["trust_env"] is False
+    assert "proxy" not in captured_kwargs[-1]
+
+    # Proxied mode: must pass both trust_env=False and explicit proxy URL.
+    provider_api._models_cache.clear()
+    monkeypatch.setattr("crabagent.core.proxy.resolve_llm_proxy", lambda _p: _coro("http://127.0.0.1:17890"))
+    await provider_api.get_provider_models("ZAI", user=SimpleNamespace(id=1))
+    assert captured_kwargs[-1]["trust_env"] is False
+    assert captured_kwargs[-1]["proxy"] == "http://127.0.0.1:17890"
+
+
 async def _coro(value):
     return value

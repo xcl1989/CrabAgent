@@ -89,7 +89,10 @@ async def test_delegation_and_vote(node):
     assert handoff._start_prompt.await_count == 1
     task = await db.get(d.Task, sent["task_id"])
     sid = task.source_session
-    linker = service.TaskLifecycleLinker(1, sid)
+    prompt = handoff._start_prompt.await_args.args[1]
+    assert prompt._handoff_run == (task.id, task.active_run_id)
+    linker = service.TaskLifecycleLinker(1, sid, workspace=task.workspace)
+    await linker.attach_handoff(db, *prompt._handoff_run)
     await linker.handle_event(AgentEvent(type=EventType.AGENT_START, data={}))
     assert linker.run_ids == [task.active_run_id]
     r = await rs.create_request(

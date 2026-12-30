@@ -351,12 +351,10 @@ async def get_provider_models(name: str, user: User = Depends(get_current_user))
     async def _fetch_upstream() -> list[dict]:
         fetched: list[dict] = []
         try:
-            from crabagent.core.proxy import resolve_llm_proxy
+            from crabagent.core.proxy import build_llm_httpx_kwargs, resolve_llm_proxy
 
             proxy = await resolve_llm_proxy(p)
-            client_kwargs: dict = {"timeout": 10.0}
-            if proxy:
-                client_kwargs["proxy"] = proxy
+            client_kwargs = build_llm_httpx_kwargs(proxy, timeout=10.0)
             headers = {"Authorization": f"Bearer {p.api_key}"}
             if p.provider_type == "opencode-go":
                 # OpenCode Go rejects requests missing x-opencode-session

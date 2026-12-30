@@ -155,10 +155,8 @@ async def test_recovery_with_partial_result_marks_partial(db):
 
 
 @pytest.mark.asyncio
-async def test_recovery_borrows_completed_sibling_summary_instead_of_failing(db):
-    """Mobile handoff: outer tracking task (source=mobile) has no own summary,
-    but the agent's child task in the same source_session finished. Recovery
-    must not mislabel the outer task as failed (it did before 2026-12-14)."""
+async def test_recovery_does_not_borrow_unrelated_mobile_session_output(db):
+    """A same-session result cannot prove that the interrupted handoff delivered."""
     outer = await task_store.add_task(
         db, user_id=1, title="帮我生成宣传视频", source="mobile", source_session="sess-handoff"
     )
@@ -174,12 +172,12 @@ async def test_recovery_borrows_completed_sibling_summary_instead_of_failing(db)
 
     summary = await recover_interrupted_state(db)
 
-    assert summary["partial_tasks"] == 1
-    assert summary["failed_tasks"] == 0
+    assert summary["partial_tasks"] == 0
+    assert summary["failed_tasks"] == 1
     outer_after = await task_store.get_task(db, outer["id"], 1)
-    assert outer_after["status"] == "partial"
-    assert "制作 NEON RUSH 宣传片" in (outer_after["result_summary"] or "")
-    assert "宣传片已导出" in (outer_after["result_summary"] or "")
+    assert outer_after["status"] == "failed"
+    assert not outer_after["result_summary"]
+    assert "宣传片已导出" in (await task_store.get_task(db, child["id"], 1))["result_summary"]
 
 
 @pytest.mark.asyncio

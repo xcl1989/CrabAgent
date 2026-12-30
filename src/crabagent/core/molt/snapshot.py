@@ -3,10 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import time as _time
 
 logger = logging.getLogger(__name__)
-
-import time as _time
 
 _next_seq: int = 0
 
@@ -87,16 +86,19 @@ async def take_snapshot(context, filepaths: list[str], description: str = "") ->
         shutil.rmtree(str(md), ignore_errors=True)
         return None
 
-    # Trusted work system: bind the recovery point to the session's active
-    # run so "undo this run" works without hand-picking molt ids.
+    # Never guess the owner from the latest running row in the conversation.
     try:
         from crabagent.core.database import async_session_factory
-        from crabagent.core.task.run_recovery import link_active_run_molt
+        from crabagent.core.task.run_recovery import link_molt_to_run
+        from crabagent.core.task.service import owns_active_run
 
-        session_id = str((getattr(context, "metadata", None) or {}).get("session_id") or "")
-        if session_id:
+        meta = getattr(context, "metadata", None) or {}
+        binding = meta.get("_task_binding")
+        if binding and binding.task_id and len(binding.run_ids) == 1 and meta.get("user_id"):
+            run_id = binding.run_ids[0]
             async with async_session_factory() as db:
-                await link_active_run_molt(db, session_id, mid)
+                if await owns_active_run(db, binding.task_id, int(meta["user_id"]), run_id):
+                    await link_molt_to_run(db, run_id, mid)
     except Exception:
         logger.debug("Molt-run link skipped (non-fatal)", exc_info=True)
 

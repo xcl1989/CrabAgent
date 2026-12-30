@@ -33,6 +33,8 @@ class RunRecorder:
 
     def link_task_run(self, run_id: int) -> None:
         """Attach a trusted-work run so its tool outputs become artifacts."""
+        if self._linked_task_run_ids and run_id not in self._linked_task_run_ids:
+            raise ValueError("A turn can own only one task run")
         self._linked_task_run_ids.add(run_id)
 
     def unlink_task_run(self, run_id: int) -> None:
@@ -55,8 +57,10 @@ class RunRecorder:
         elif t == EventType.TOOL_RESULT and self._main_run_id:
             entry = self._on_tool_result(d, self._main_tool_buf)
             await self._capture_artifact(d, entry, self._main_run_id)
-            for run_id in tuple(self._linked_task_run_ids):
-                await self._capture_artifact(d, entry, run_id)
+            if entry:
+                owner = entry.get("task_run_id", next(iter(self._linked_task_run_ids), None))
+                if owner in self._linked_task_run_ids:
+                    await self._capture_artifact(d, entry, owner)
         elif t == EventType.AGENT_END:
             await self._on_agent_end(d)
         elif t == EventType.AGENT_ERROR:
@@ -104,6 +108,8 @@ class RunRecorder:
         buf.append(
             {
                 "name": data.get("name", ""),
+                "call_id": data.get("id"),
+                "task_run_id": next(iter(self._linked_task_run_ids), None),
                 "args": data.get("arguments") or data.get("args"),
                 "started_at": _time.time(),
                 "result_summary": None,
@@ -115,11 +121,16 @@ class RunRecorder:
         name = data.get("name", "")
         result = data.get("result", "")
         finished_at = _time.time()
-        for tool in reversed(buf):
-            if tool["name"] == name and tool["result_summary"] is None:
-                tool["result_summary"] = str(result)[:500]
-                tool["elapsed"] = round(finished_at - tool["started_at"], 3)
-                return tool
+        call_id = data.get("id")
+        candidates = [tool for tool in buf if tool["name"] == name and tool["result_summary"] is None]
+        if call_id and any("call_id" in t for t in candidates):
+            candidates = [t for t in candidates if t.get("call_id") == call_id]
+        # Legacy producers without call IDs are safe only when unambiguous.
+        if len(candidates) == 1:
+            tool = candidates[0]
+            tool["result_summary"] = str(result)[:500]
+            tool["elapsed"] = round(finished_at - tool["started_at"], 3)
+            return tool
         return None
 
     async def _capture_artifact(self, data: dict, entry: dict | None, run_id: int | None) -> None:

@@ -3,9 +3,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Save, FileText, Code2, Eye, Columns2, AlertTriangle } from "lucide-react";
 import { cn } from "../lib/cn";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeHighlight from "rehype-highlight";
+import { RichMarkdown } from "./rich-content/RichMarkdown";
 import { readFile, saveFile } from "../api/files";
 import { useExternalFileVersion } from "../hooks/useExternalFileVersion";
 
@@ -236,12 +234,9 @@ export function MarkdownPanel({ filePath, absolute = false, className, onClose, 
             )}
           >
             <div className="markdown-body max-w-[800px] mx-auto">
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                rehypePlugins={[rehypeHighlight]}
-              >
+              <RichMarkdown>
                 {source || `*${t("markdownPanel.empty")}*`}
-              </ReactMarkdown>
+              </RichMarkdown>
             </div>
           </div>
         )}

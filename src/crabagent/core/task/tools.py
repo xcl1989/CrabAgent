@@ -1,5 +1,22 @@
 from __future__ import annotations
 
+from functools import wraps
+
+
+def _serialize_binding(handler):
+    """Parallel task tools must check and assign this turn's owner in order."""
+
+    @wraps(handler)
+    async def call(*args, **kwargs):
+        context = kwargs.get("context")
+        binding = context.metadata.get("_task_binding") if context else None
+        if binding is None:
+            return await handler(*args, **kwargs)
+        async with binding.tool_lock:
+            return await handler(*args, **kwargs)
+
+    return call
+
 
 def register_task_tools(registry):
     @registry.register(
@@ -10,11 +27,16 @@ def register_task_tools(registry):
             "wait for the user, runs in the background or across sessions, or the user "
             "explicitly asks to track it. Do not use this for short steps in the current "
             "execution (use todo_add) or for simple Q&A / one-off queries. "
-            "Supports assignee, deadline, project association, and priority."
+            "Set execute_now=false for registration only, including future work. For an existing "
+            "deliverable use task_update(status=in_progress) before execution, never for a progress query."
         ),
         parameters={
             "type": "object",
             "properties": {
+                "execute_now": {
+                    "type": "boolean",
+                    "description": "Bind this turn to the deliverable. False for tracking only.",
+                },
                 "title": {"type": "string", "description": "Task title"},
                 "description": {
                     "type": "string",
@@ -41,6 +63,7 @@ def register_task_tools(registry):
             "required": ["title"],
         },
     )
+    @_serialize_binding
     async def task_add(
         title: str,
         description: str = "",
@@ -49,6 +72,7 @@ def register_task_tools(registry):
         project: str = "",
         priority: str = "medium",
         context=None,
+        execute_now: bool = True,
     ) -> str:
         import datetime
 
@@ -72,6 +96,16 @@ def register_task_tools(registry):
             source_session = str(context.metadata.get("session_id") or "")
 
         async with async_session_factory() as db:
+            binding = context.metadata.get("_task_binding") if context else None
+            if execute_now and binding and binding.task_id is not None:
+                return f"当前交付已绑定任务 #{binding.task_id}，请复用该任务；其他事项仅可登记（execute_now=false）。"
+            goal_id = context.metadata.get("goal_id") if context else None
+            if goal_id is not None:
+                from crabagent.core.goals.service import get_current_goal
+
+                goal = await get_current_goal(db, source_session)
+                if not goal or goal.user_id != user_id or goal.id != goal_id:
+                    goal_id = None
             t = await _add(
                 db,
                 user_id=user_id,
@@ -81,6 +115,8 @@ def register_task_tools(registry):
                 deadline=deadline_dt,
                 source="agent",
                 source_session=source_session,
+                workspace=str(getattr(context, "workspace", "") or ""),
+                goal_id=goal_id,
                 project=project,
                 priority=priority,
                 owner_type="agent",
@@ -98,12 +134,15 @@ def register_task_tools(registry):
                 "deadline": deadline or "",
                 "project": project,
                 "session_id": source_session,
+                "execute_now": execute_now,
             }
             broadcast_task_event("task_created", payload)
             if context is not None and getattr(context, "event_bus", None) is not None:
                 await context.event_bus.emit(AgentEvent(type=EventType.TASK_CREATED, data=payload))
         except Exception:
             pass
+        if execute_now and binding and (binding.task_id != t["id"] or not binding.run_ids):
+            return f"任务 #{t['id']} 已登记，但未取得执行权，请刷新任务状态后再继续。"
         parts = [f"✅ Task created: **{title}** (id={t['id']})"]
         if assignee:
             parts.append(f"👤 {assignee}")
@@ -184,6 +223,7 @@ def register_task_tools(registry):
             "required": ["id"],
         },
     )
+    @_serialize_binding
     async def task_done(id: int, context=None) -> str:
         from crabagent.core.database import async_session_factory
         from crabagent.core.task.store import update_task as _update
@@ -193,6 +233,17 @@ def register_task_tools(registry):
             user_id = int(context.metadata.get("user_id", context.metadata.get("uid", 1)))
 
         async with async_session_factory() as db:
+            binding = context.metadata.get("_task_binding") if context else None
+            if binding is not None:
+                from crabagent.core.task.store import get_task
+
+                target = await get_task(db, id, user_id)
+                if binding.task_id == id and target and target["active_run_id"] not in binding.run_ids:
+                    return "执行已失效，不能覆盖当前任务。"
+                if target and target["active_run_id"]:
+                    if target["active_run_id"] not in binding.run_ids:
+                        return "任务正在其他运行中，不能代为完成。"
+                    return f"✅ Completion request recorded for **{target['title']}** (id={id}). 等待本次运行验收。"
             t = await _update(db, id, user_id, status="done")
         if t:
             if t.get("active_run_id"):
@@ -261,6 +312,7 @@ def register_task_tools(registry):
             "required": ["id"],
         },
     )
+    @_serialize_binding
     async def task_update(
         id: int,
         title: str = "",
@@ -303,10 +355,37 @@ def register_task_tools(registry):
             kwargs["project"] = project
 
         async with async_session_factory() as db:
+            binding = context.metadata.get("_task_binding") if context else None
+            if status and context:
+                if binding is not None:
+                    from crabagent.core.task.store import get_task
+
+                    existing = await get_task(db, id, user_id)
+                    if binding.task_id == id and existing and existing["active_run_id"] not in binding.run_ids:
+                        return "执行已失效，不能覆盖当前任务。"
+                    if existing and existing["active_run_id"] and existing["active_run_id"] not in binding.run_ids:
+                        return "任务正在其他运行中，不能替换其状态。"
+                    if existing and existing["active_run_id"] and status == "done":
+                        kwargs.pop("status")
+                        if not kwargs:
+                            return "✅ 已记录完成请求，等待本次运行验收。"
+                    if (
+                        status == "in_progress"
+                        and existing
+                        and (
+                            binding.task_id not in (None, id)
+                            or (existing["workspace"] and existing["workspace"] != binding.workspace)
+                            or (
+                                not existing["workspace"]
+                                and existing["source_session"] != context.metadata.get("session_id")
+                            )
+                        )
+                    ):
+                        return "无法接续：请检查当前工作区、执行中的任务和目标任务。"
             t = await _update(db, id, user_id, **kwargs)
         if t:
             if kwargs.get("status"):
-                if t.get("active_run_id") and kwargs["status"] in ("done", "partial", "failed"):
+                if t.get("active_run_id") and kwargs["status"] == "done":
                     # Mid-run terminal status: defer card/judgment to run end
                     # (the completion service verifies and broadcasts then).
                     changed = ", ".join(kwargs.keys())
@@ -332,6 +411,8 @@ def register_task_tools(registry):
                         await context.event_bus.emit(AgentEvent(type=EventType.TASK_UPDATED, data=payload))
                 except Exception:
                     pass
+            if status == "in_progress" and binding and (binding.task_id != id or not binding.run_ids):
+                return f"任务 #{id} 状态已更新，但未取得执行权，请刷新后再继续。"
             changed = ", ".join(kwargs.keys())
             return f"✅ Task **{t['title']}** (id={id}) updated: {changed}."
         return f"❌ Task {id} not found."

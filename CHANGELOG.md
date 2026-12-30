@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.6] — Rich visualization suite, interactive calendar, strict task ownership and LLM proxy fixes (2026-12-30)
+
+### Rich Content & Data Visualization
+- Expanded `RichMarkdown` with five new structured renderers: interactive searchable/sortable data tables (`crab-table` / `DataTableBlock`, up to 200 rows × 30 columns with typed formatting, scope badges, and formula-safe CSV/TSV export), chronological timelines (`crab-timeline` / `TimelineBlock`), collapsible syntax-colored unified diffs (`diff` / `patch` / `DiffBlock`), lazy-loaded KaTeX LaTeX math (`MathBlock` & `remarkMathInline`, distinguishing inline `$...$` formulas from currency), and enhanced native Markdown tables (`MarkdownTableBlock`) with collapse, fullscreen modal, and CSV/TSV export.
+- Upgraded `crab-chart` (`chartSchema.ts`, `ChartCanvas.tsx`, `ChartBlock.tsx`) with `composed`, `radar`, `funnel`, and `treemap` chart types alongside horizontal layouts, dual Y-axes, stacked series (`stackId`), and reference lines; extended `crab-kpi` cards with `sentiment` (decoupling color from trend direction), `period`, `baseline`, `description`, and inline `sparkline` charts.
+- Upgraded `MermaidDiagram` and `VisualizationFrame` with theme-aware palettes, automatic diagram title/type detection, interactive wheel-zoom and drag-pan (`MermaidViewport`), Portal fullscreen expansion, and theme-matched PNG export. Unified `MarkdownPanel`, `ResultCompare`, and `MobileTimeline` on `RichMarkdown`, and documented the new block schemas in the system prompt (`serve/api/prompt.py`).
+
+### Calendar Overhaul
+- Rebuilt `CalendarPage` with a dedicated scheduling engine (`pages/calendar/schedule.ts`, `Grid.tsx`, `calendar.css`) supporting multi-lane conflict layout, drag-and-drop rescheduling and edge resizing (preserving wall-clock times across DST boundaries), live current-time indicators, keyboard shortcuts, and direct "Ask in chat" handoff (`DesktopApp.tsx`).
+- Fixed `core/calendar/store.py` so updating an event's `start_time` automatically re-arms `reminder_sent` when the start time actually changes.
+
+### LLM Proxy & Direct-Connection Reliability
+- Patched LiteLLM (`core/__init__.py`: `_patch_litellm_proxy_support`) with per-event-loop pooled `httpx.AsyncClient` / `AsyncHTTPHandler` instances using `trust_env=False` and context-bridged Responses API clients, fixing silent drops of per-request `proxy` settings and preventing stale OS/environment proxies from breaking direct connections.
+- Added `build_llm_httpx_kwargs` (`core/proxy.py`) and routed model discovery (`provider_store.py`, `serve/api/provider.py`), quota/balance checks (`serve/api/quota.py`), and ChatGPT subscription OAuth/usage calls (`serve/api/chatgpt_auth.py`) through explicit per-provider proxy or strict direct connections.
+
+### Task Ownership & Lifecycle Isolation
+- Enforced single-task ownership per turn across `TaskLifecycleLinker`, `RunRecorder`, `artifact_service`, `completion.py`, `molt/snapshot.py`, and `serve/api/prompt.py`: ordinary chats start unbound so progress queries never mutate pending tasks; only explicit tool actions (`task_add(execute_now=true)`, `task_update(status="in_progress")`) or validated server-side handoffs attach a run.
+- Serialized concurrent task tool calls (`_serialize_binding`), rejected duplicate active starts with HTTP 409, scoped artifacts, auto-checks, Molt snapshots, and verdicts strictly to `owns_active_run`, removed cross-sibling summary fallbacks in `recovery.py`, and ensured startup/handoff failures close only their own `run_id` (`tests/test_task_ownership.py`).
+
+---
+
 ## [0.22.5] — Meeting assistant, personal app actions, unified provider quotas and streaming/background UX (2026-12-30)
 
 ### Meeting Assistant

@@ -26,31 +26,6 @@ from crabagent.core.task.status import TaskStatus
 logger = logging.getLogger(__name__)
 
 
-async def _completed_sibling_summary(db: AsyncSession, task: Task) -> str:
-    """Return a result summary from a completed sibling task, if any.
-
-    A sibling is another task with the same ``source_session`` that already
-    reached a terminal success state (done/partial) with a non-empty
-    ``result_summary``. Only used to avoid mislabelling an outer tracking
-    task as failed when the real work was delivered by its sibling.
-    """
-    session = (task.source_session or "").strip()
-    if not session:
-        return ""
-    rows = await db.execute(
-        select(Task.id, Task.status, Task.result_summary, Task.title).where(
-            Task.source_session == session,
-            Task.id != task.id,
-            Task.status.in_([TaskStatus.DONE.value, TaskStatus.PARTIAL.value]),
-        )
-    )
-    for _sibling_id, _status, summary, title in rows.all():
-        text = (summary or "").strip()
-        if text:
-            return f"[恢复] 同一会话的关联任务「{title or _sibling_id}」已完成，成果见该任务。\n\n{text}"[:1000]
-    return ""
-
-
 async def recover_interrupted_state(db: AsyncSession) -> dict:
     """Run one recovery pass. Idempotent; safe to call at every startup."""
     now = datetime.datetime.now()
@@ -71,7 +46,6 @@ async def recover_interrupted_state(db: AsyncSession) -> dict:
     # 2. Tasks that reference a zombie run, or linger in_progress with no
     #    active execution at all.
     stmt = select(Task).where(
-        Task.status == TaskStatus.IN_PROGRESS.value,
         Task.active_run_id.isnot(None),
     )
     lingering_result = await db.execute(stmt)
@@ -85,28 +59,21 @@ async def recover_interrupted_state(db: AsyncSession) -> dict:
     for task_id in affected_task_ids:
         result = await db.execute(select(Task).where(Task.id == task_id))
         task = result.scalar_one_or_none()
-        if not task or task.status != TaskStatus.IN_PROGRESS.value:
+        if not task or task.active_run_id is None:
             continue
         task.active_run_id = None
+        if task.status != TaskStatus.IN_PROGRESS.value:
+            continue
         task.updated_at = now
         if task.result_summary:
             task.status = TaskStatus.PARTIAL.value
             partial_count += 1
             continue
-        # Mobile handoffs create an outer tracking task (source="mobile") that
-        # the agent never updates directly — it works through its own child
-        # task (source="agent") in the same source_session. When the process
-        # restarts, the outer task has no result_summary of its own, so a
-        # naive "no summary → failed" rule would mislabel a delivery that
-        # actually succeeded. Borrow the sibling's outcome instead.
-        sibling_summary = await _completed_sibling_summary(db, task)
-        if sibling_summary:
-            task.status = TaskStatus.PARTIAL.value
-            task.result_summary = sibling_summary
-            partial_count += 1
-        else:
-            task.status = TaskStatus.FAILED.value
-            failed_count += 1
+        # Sharing a conversation is not a parent/child relationship. Mobile
+        # handoffs now receive their own output through the pre-bound run.
+        task.status = TaskStatus.FAILED.value
+        task.warning_summary = "执行被中断，未找到属于本任务的交付摘要，请核实后再重试。"
+        failed_count += 1
 
     await db.commit()
 

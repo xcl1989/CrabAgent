@@ -111,6 +111,47 @@ async def test_opencode_go_request_headers(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.asyncio
+async def test_quota_queries_honour_provider_proxy_and_disable_trust_env(monkeypatch: pytest.MonkeyPatch):
+    captured: list[dict] = []
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *_a, **_k):
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"is_available": True, "balance_infos": []},
+            )
+
+    ds_provider = SimpleNamespace(
+        name="ds",
+        display_name="DeepSeek",
+        provider_type="deepseek",
+        api_key="k",
+        base_url="https://api.deepseek.com/v1",
+        extra={"proxy_enabled": True, "proxy_url": "http://127.0.0.1:17890"},
+    )
+    monkeypatch.setattr(quota_api, "get_provider", lambda _n: _async_val(ds_provider))
+    monkeypatch.setattr(quota_api.httpx, "AsyncClient", _FakeClient)
+
+    await quota_api.get_provider_quota(name="ds", user=SimpleNamespace(id=1))
+    assert captured[-1]["trust_env"] is False
+    assert captured[-1]["proxy"] == "http://127.0.0.1:17890"
+
+    ds_provider.extra = {"proxy_enabled": False}
+    await quota_api.get_provider_quota(name="ds", user=SimpleNamespace(id=1))
+    assert captured[-1]["trust_env"] is False
+    assert "proxy" not in captured[-1]
+
+
+@pytest.mark.asyncio
 async def test_normalized_quota_and_balance_separation(monkeypatch: pytest.MonkeyPatch):
     # 1. DeepSeek returns kind == "balance" (monetary, no percentage windows)
     ds_provider = SimpleNamespace(

@@ -9,8 +9,14 @@ import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { CodeBlock } from "../ui";
 import { ChartBlock, KpiBlock } from "./ChartBlock";
+import { DataTableBlock } from "./DataTableBlock";
+import { DiffBlock } from "./DiffBlock";
+import { MarkdownTableBlock } from "./MarkdownTableBlock";
+import { MathNode } from "./MathBlock";
 import { MermaidDiagram } from "./MermaidDiagram";
+import { remarkMathInline } from "./remarkMathInline";
 import { isCodeBlockStreaming, type MarkdownNodePosition } from "./streamingCodeBlock";
+import { TimelineBlock } from "./TimelineBlock";
 import { citationUrl, type WebCitations } from "./webCitations";
 import { WebCitationLink } from "./WebCitationLink";
 
@@ -80,11 +86,11 @@ function MarkdownImage({ node: _node, ...props }: any) {
 }
 
 function MarkdownTable({ node: _node, children, ...props }: any) {
-  return (
-    <div className="overflow-x-auto my-2 max-w-full">
-      <table {...props}>{children}</table>
-    </div>
-  );
+  return <MarkdownTableBlock {...props}>{children}</MarkdownTableBlock>;
+}
+
+function MarkdownMath({ node: _node, expr, display }: any) {
+  return <MathNode expr={expr} display={display} />;
 }
 
 function extractText(node: any): string {
@@ -108,17 +114,24 @@ function MarkdownPre({ node, children }: { node?: { position?: MarkdownNodePosit
   if (language === "mermaid") return <MermaidDiagram source={source} isStreaming={blockStreaming} />;
   if (language === "crab-chart") return <ChartBlock source={source} isStreaming={blockStreaming} />;
   if (language === "crab-kpi") return <KpiBlock source={source} isStreaming={blockStreaming} />;
+  if (language === "crab-table") return <DataTableBlock source={source} isStreaming={blockStreaming} />;
+  if (language === "crab-timeline") return <TimelineBlock source={source} isStreaming={blockStreaming} />;
+  if (language === "diff" || language === "patch") return <DiffBlock code={source} />;
+  if ((language === "math" || language === "latex" || language === "tex") && !blockStreaming) {
+    return <MathNode expr={source} display="true" />;
+  }
   return <CodeBlock language={language} code={source}>{code}</CodeBlock>;
 }
 
-const components = {
+const components: Record<string, any> = {
   a: MarkdownLink,
   img: MarkdownImage,
   table: MarkdownTable,
   pre: MarkdownPre,
+  "crab-math": MarkdownMath,
 };
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS: any[] = [remarkGfm, remarkMathInline];
 const REHYPE_PLUGINS = [rehypeHighlight];
 const STREAMING_REHYPE_PLUGINS: never[] = [];
 

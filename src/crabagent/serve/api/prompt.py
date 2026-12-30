@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import crabagent.core.agent.tools.collaboration  # noqa: F401
@@ -215,6 +215,8 @@ class VoiceTarget(BaseModel):
 
 
 class PromptRequest(BaseModel):
+    # Never accept run ownership from an HTTP request body.
+    _handoff_run: tuple[int, int] | None = PrivateAttr(default=None)
     voice_target: VoiceTarget | None = None
     voice_clip: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9-]{1,64}$")
     message: str
@@ -287,6 +289,8 @@ async def _start_prompt_locked(session_id, req, request, user, db, *, automatic=
     conv = await get_owned_conversation(db, session_id, user)
 
     if session_id in _tasks and not _tasks[session_id].done():
+        if getattr(req, "_handoff_run", None):
+            raise HTTPException(409, "Handoff session already busy")
         if req.voice_target:
             raise HTTPException(status_code=409, detail="会话正忙，窗口语音未发送")
         context = _contexts.get(session_id)
@@ -551,16 +555,31 @@ ordinary links in ordinary Markdown.
 ## Rich response visualizations
 When a visualization would improve the answer, use a fenced Markdown code block only.
 - Use ```mermaid for flowcharts, sequence diagrams, state diagrams, ER diagrams,
-  and architecture relationships. Follow the Mermaid reliability rules below exactly.
+  class diagrams, gantt charts, mindmaps, and architecture relationships.
+  Follow the Mermaid reliability rules below exactly.
 - Use ```crab-chart for data charts with JSON: version must be 1; type is bar, line,
-  area, pie, or scatter; include x.field, data, and series. Example:
+  area, pie, scatter, composed, radar, funnel, or treemap; include x.field
+  (optional for pie/funnel/treemap), data, and series. Optional fields:
+  layout ("horizontal" for horizontal bars), stacked (true), donut (true for pie),
+  y.unit / y.rightLabel / y.rightUnit, series[].unit / decimals / type ("bar"|"line"|"area")
+  / yAxis ("left"|"right"), and referenceLines ([{value, label}]). Example:
   {"version":1,"type":"bar","title":"Monthly revenue",
   "x":{"field":"month","label":"Month"},
-  "series":[{"field":"revenue","name":"Revenue"}],
+  "series":[{"field":"revenue","name":"Revenue","unit":"万元"}],
   "data":[{"month":"Jan","revenue":120}]}.
-  All values must be JSON primitives.
-- Use ```crab-kpi for a single metric with JSON: version must be 1; title and value
-  are required; trend may be up, down, or neutral.
+  All values must be finite JSON primitives (or null for missing values).
+- Use ```crab-kpi for a single metric or a compact multi-metric strip (via items array) with JSON:
+  version must be 1; each metric requires title and value; optional unit, change, trend (up/down/neutral),
+  sentiment (positive/negative/neutral — decouples color from direction, e.g. lower latency is positive),
+  period, baseline, description, and sparkline (numeric array).
+- Use ```crab-table for structured sortable/searchable data tables (up to 200 rows, 30 cols) with JSON:
+  version must be 1; title; columns ([{field, label, type, unit, decimals}]) where type is
+  text|number|percent|currency|badge|progress|date; data;
+  optional scope ({kind:"full"|"subset"|"sample", returnedRows, totalRows, note}).
+- Use ```crab-timeline for chronological milestones, incident timelines, or plans with JSON:
+  version must be 1; title; items ([{time, title, status, tag, description}])
+  where status is done|active|pending|warning|error.
+- Use standard LaTeX math ($...$ inline, $$...$$ block) when presenting formulas.
 Use the object series format for new charts, for example:
 "series":[{"field":"revenue","name":"Revenue"}] and "x":{"field":"month"}.
 Do not use the legacy string-array series format.
@@ -766,16 +785,22 @@ It uses the most recently attached image automatically; do not use image_generat
     run_recorder = RunRecorder(user_id=user.id, session_id=session_id, model=resolved_model)
     context.event_bus.subscribe(run_recorder.on_event)
 
-    # ── Trusted work system: drive linked task lifecycle from this session ──
-    # Tasks created in this conversation (source_session) are automatically
-    # advanced by the conversation's execution: open tasks start with the
-    # agent run and are judged (done/partial/failed) when it ends, so
-    # task_updated events (with result cards) reach the chat and panels.
+    # Ordinary chat starts unbound. Only explicit tool events or a validated
+    # server-side handoff can attach an execution to this turn.
     from crabagent.core.task.service import TaskLifecycleLinker
 
-    task_linker = TaskLifecycleLinker(user_id=user.id, session_id=session_id)
+    task_linker = TaskLifecycleLinker(user_id=user.id, session_id=session_id, workspace=str(workspace))
+    if getattr(req, "_handoff_run", None):
+        try:
+            await task_linker.attach_handoff(db, *req._handoff_run)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        run_recorder.link_task_run(req._handoff_run[1])
+    context.metadata["_task_binding"] = task_linker
 
     async def _task_lifecycle_handler(event: AgentEvent):
+        if event.type == EventType.AGENT_END and context.metadata.get("_run_error"):
+            event = AgentEvent(type=EventType.AGENT_ERROR, data={"error": "执行异常中断"})
         await task_linker.handle_event(
             event,
             link_run=run_recorder.link_task_run,
@@ -1557,20 +1582,9 @@ It uses the most recently attached image automatically; do not use image_generat
                     "status": "completed",
                     "updated_at": time.time(),
                 }
-            else:
-                # The run ended without a terminal agent event (e.g. the model
-                # provider was not configured and the agent failed before the
-                # first iteration). TaskLifecycleLinker only advances tasks on
-                # AGENT_END, so without this the linked task stays "in progress"
-                # forever — on the phone that reads as an endless spinner.
-                if context.metadata.get("_run_error") or context.metadata.get("_agent_error"):
-                    try:
-                        from crabagent.core.task.service import fail_open_tasks_for_session
-
-                        async with async_session_factory() as fail_db:
-                            await fail_open_tasks_for_session(fail_db, user.id, session_id)
-                    except Exception:
-                        logger.exception("Failed to mark linked tasks failed for session %s", session_id)
+            elif task_linker.run_ids and (context.metadata.get("_run_error") or context.metadata.get("_agent_error")):
+                # Startup failure: never sweep unrelated tasks in this session.
+                await _task_lifecycle_handler(AgentEvent(type=EventType.AGENT_ERROR, data={"error": "Agent 未能启动"}))
 
             try:
                 async with async_session_factory() as update_db:

@@ -430,12 +430,10 @@ async def fetch_models(provider_name: str) -> list[str]:
     try:
         import httpx
 
-        from crabagent.core.proxy import resolve_llm_proxy
+        from crabagent.core.proxy import build_llm_httpx_kwargs, resolve_llm_proxy
 
         proxy = await resolve_llm_proxy(p)
-        client_kwargs = {"timeout": 15.0}
-        if proxy:
-            client_kwargs["proxy"] = proxy
+        client_kwargs = build_llm_httpx_kwargs(proxy, timeout=15.0)
         headers = {"Authorization": f"Bearer {p.api_key}"}
         if p.provider_type == "opencode-go":
             headers.update(opencode_extra_headers())

@@ -1,4 +1,8 @@
+import asyncio
+import contextvars
 import logging
+import weakref
+from typing import Any
 
 import litellm
 
@@ -6,6 +10,16 @@ logger = logging.getLogger(__name__)
 
 
 _CHATGPT_MINIMAL_INSTRUCTIONS = "You are CrabAgent, an AI assistant."
+_BRIDGE_CLIENT: contextvars.ContextVar[Any] = contextvars.ContextVar("_crabagent_responses_bridge_client", default=None)
+_BRIDGE_PROXY: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_crabagent_responses_bridge_proxy", default=None
+)
+_OPENAI_HTTP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]]" = (
+    weakref.WeakKeyDictionary()
+)
+_LITELLM_HTTP_HANDLERS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _patch_litellm_chatgpt_responses_cache() -> None:
@@ -80,6 +94,163 @@ def _patch_litellm_chatgpt_responses_cache() -> None:
     ChatGPTResponsesAPIConfig.transform_responses_api_request = _wrapped_transform  # type: ignore[method-assign]
 
 
+def _get_pooled_openai_httpx_client(proxy: str):
+    """Return a per-event-loop pooled httpx.AsyncClient with trust_env=False."""
+    import httpx
+
+    loop = asyncio.get_running_loop()
+    pool = _OPENAI_HTTP_CLIENTS.setdefault(loop, {})
+    client = pool.get(proxy)
+    if client is not None and not client.is_closed:
+        return client
+    kwargs: dict[str, Any] = {"trust_env": False, "follow_redirects": True}
+    if proxy:
+        kwargs["proxy"] = proxy
+    client = httpx.AsyncClient(**kwargs)
+    pool[proxy] = client
+    return client
+
+
+def _get_pooled_litellm_http_handler(proxy: str):
+    """Return a per-event-loop pooled LiteLLM AsyncHTTPHandler with trust_env=False."""
+    import httpx
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    loop = asyncio.get_running_loop()
+    pool = _LITELLM_HTTP_HANDLERS.setdefault(loop, {})
+    handler = pool.get(proxy)
+    if handler is not None and not handler.client.is_closed:
+        return handler
+    # Passing an explicit AsyncHTTPTransport makes LiteLLM's AsyncHTTPHandler.create_client()
+    # construct httpx.AsyncClient(..., trust_env=False), honoring both explicit proxies and
+    # strict direct connections regardless of OS/environment proxy settings.
+    transport = httpx.AsyncHTTPTransport(proxy=proxy or None)
+    handler = AsyncHTTPHandler(transport=transport)
+    pool[proxy] = handler
+    return handler
+
+
+def _build_litellm_request_client(
+    *,
+    model: str,
+    custom_llm_provider: str | None,
+    api_base: str | None,
+    api_key: str | None,
+    proxy: str,
+):
+    """Build the appropriate per-request async HTTP client for LiteLLM."""
+    resolved_provider = custom_llm_provider or ""
+    if not resolved_provider and model:
+        try:
+            _, resolved_provider, _, _ = litellm.get_llm_provider(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                api_base=api_base,
+            )
+        except Exception:
+            resolved_provider = ""
+
+    if resolved_provider == "openai":
+        from openai import AsyncOpenAI
+
+        http_client = _get_pooled_openai_httpx_client(proxy)
+        oai_kwargs: dict[str, Any] = {"http_client": http_client}
+        if api_key is not None:
+            oai_kwargs["api_key"] = api_key
+        if api_base:
+            oai_kwargs["base_url"] = api_base
+        return AsyncOpenAI(**oai_kwargs)
+
+    return _get_pooled_litellm_http_handler(proxy)
+
+
+def _patch_litellm_proxy_support() -> None:
+    """Make per-request ``proxy`` and direct (``trust_env=False``) work in LiteLLM.
+
+    Two LiteLLM gaps broke CrabAgent's opt-in LLM proxy design:
+    1. ``litellm.acompletion(..., proxy=...)`` silently drops ``proxy`` (with
+       ``litellm.drop_params = True``) and falls back to clients created with
+       ``trust_env=True``. That meant enabling a per-provider proxy never took
+       effect for chat completions, while disabling it still broke whenever the
+       OS/environment had a stale or dead proxy (e.g. Windows system proxy left
+       pointing at a stopped Clash port).
+    2. ``ResponsesToCompletionBridgeHandler.acompletion`` omits ``client`` when
+       calling ``transform_request`` (unlike sync ``.completion``), dropping any
+       custom ``AsyncHTTPHandler`` passed for ChatGPT or Responses-mode models.
+    """
+    try:
+        from litellm.completion_extras.litellm_responses_transformation.handler import (
+            ResponsesToCompletionBridgeHandler,
+        )
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            LiteLLMResponsesTransformationHandler,
+        )
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    except Exception:
+        ResponsesToCompletionBridgeHandler = None
+        LiteLLMResponsesTransformationHandler = None
+        AsyncHTTPHandler = None
+
+    if ResponsesToCompletionBridgeHandler is not None and LiteLLMResponsesTransformationHandler is not None:
+        orig_bridge_acompletion = ResponsesToCompletionBridgeHandler.acompletion
+        if not getattr(orig_bridge_acompletion, "_crabagent_proxy_patched", False):
+
+            async def _wrapped_bridge_acompletion(self, *args, **kwargs):
+                client = kwargs.get("client")
+                if client is None or (AsyncHTTPHandler is not None and not isinstance(client, AsyncHTTPHandler)):
+                    bridge_proxy = _BRIDGE_PROXY.get()
+                    if bridge_proxy is not None:
+                        client = _get_pooled_litellm_http_handler(bridge_proxy)
+                token = _BRIDGE_CLIENT.set(client)
+                try:
+                    return await orig_bridge_acompletion(self, *args, **kwargs)
+                finally:
+                    _BRIDGE_CLIENT.reset(token)
+
+            _wrapped_bridge_acompletion._crabagent_proxy_patched = True  # type: ignore[attr-defined]
+            ResponsesToCompletionBridgeHandler.acompletion = _wrapped_bridge_acompletion  # type: ignore[method-assign]
+
+        orig_transform_request = LiteLLMResponsesTransformationHandler.transform_request
+        if not getattr(orig_transform_request, "_crabagent_proxy_patched", False):
+
+            def _wrapped_transform_request(self, *args, **kwargs):
+                if kwargs.get("client") is None:
+                    forwarded = _BRIDGE_CLIENT.get()
+                    if forwarded is not None:
+                        kwargs["client"] = forwarded
+                return orig_transform_request(self, *args, **kwargs)
+
+            _wrapped_transform_request._crabagent_proxy_patched = True  # type: ignore[attr-defined]
+            LiteLLMResponsesTransformationHandler.transform_request = _wrapped_transform_request  # type: ignore[method-assign]
+
+    orig_acompletion = litellm.acompletion
+    if getattr(orig_acompletion, "_crabagent_proxy_patched", False):
+        return
+
+    async def _wrapped_acompletion(*args, **kwargs):
+        raw_proxy = kwargs.pop("proxy", None)
+        proxy = raw_proxy.strip() if isinstance(raw_proxy, str) else ""
+        if kwargs.get("client") is None:
+            model = kwargs.get("model")
+            if not isinstance(model, str):
+                model = args[0] if args and isinstance(args[0], str) else ""
+            kwargs["client"] = _build_litellm_request_client(
+                model=model,
+                custom_llm_provider=kwargs.get("custom_llm_provider"),
+                api_base=kwargs.get("api_base") or kwargs.get("base_url"),
+                api_key=kwargs.get("api_key"),
+                proxy=proxy,
+            )
+        token = _BRIDGE_PROXY.set(proxy)
+        try:
+            return await orig_acompletion(*args, **kwargs)
+        finally:
+            _BRIDGE_PROXY.reset(token)
+
+    _wrapped_acompletion._crabagent_proxy_patched = True  # type: ignore[attr-defined]
+    litellm.acompletion = _wrapped_acompletion  # type: ignore[assignment]
+
+
 def configure_litellm() -> None:
     """Centralised litellm initialisation for all entry points (CLI + Serve)."""
     from crabagent.core.config import settings
@@ -91,6 +262,7 @@ def configure_litellm() -> None:
     litellm.drop_params = True
     litellm.suppress_debug_info = True
     _patch_litellm_chatgpt_responses_cache()
+    _patch_litellm_proxy_support()
 
     # Register ChatGPT subscription models in litellm's model_cost dict.
     # These models have no per-token cost (they use subscription quota), but litellm

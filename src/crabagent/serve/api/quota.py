@@ -165,37 +165,43 @@ def _provider_meta(provider: Any, fallback_name: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
-async def _query_opencode_go_quota(api_key: str) -> dict:
+async def _query_opencode_go_quota(api_key: str, *, proxy: str = "") -> dict:
+    from crabagent.core.proxy import build_llm_httpx_kwargs
+
     headers = {**opencode_extra_headers(), "Authorization": f"Bearer {api_key}"}
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with httpx.AsyncClient(**build_llm_httpx_kwargs(proxy, timeout=15)) as client:
         resp = await client.get("https://opencode.ai/zen/go/v1/usage", headers=headers)
         resp.raise_for_status()
         return resp.json()
 
 
-async def _query_deepseek_balance(api_key: str) -> dict:
+async def _query_deepseek_balance(api_key: str, *, proxy: str = "") -> dict:
     """Query DeepSeek balance via GET /user/balance.
 
     Note: base_url in catalog is https://api.deepseek.com/v1,
     but the balance endpoint lives at the root domain.
     """
+    from crabagent.core.proxy import build_llm_httpx_kwargs
+
     url = "https://api.deepseek.com/user/balance"
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with httpx.AsyncClient(**build_llm_httpx_kwargs(proxy, timeout=15)) as client:
         resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
         resp.raise_for_status()
         return resp.json()
 
 
-async def _query_zhipu_quota(base_url: str, api_key: str) -> dict:
+async def _query_zhipu_quota(base_url: str, api_key: str, *, proxy: str = "") -> dict:
     """Query Zhipu GLM Coding Plan quota via monitor API.
 
     Auth is the raw API key directly (no Bearer prefix).
     Domain extracted from base_url (strip /v4 path).
     """
+    from crabagent.core.proxy import build_llm_httpx_kwargs
+
     parsed = urlparse(base_url)
     domain = f"{parsed.scheme}://{parsed.netloc}"
     url = f"{domain}/api/monitor/usage/quota/limit"
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with httpx.AsyncClient(**build_llm_httpx_kwargs(proxy, timeout=15)) as client:
         resp = await client.get(url, headers={"Authorization": api_key})
         resp.raise_for_status()
         return resp.json()
@@ -207,8 +213,15 @@ async def _query_zhipu_quota(base_url: str, api_key: str) -> dict:
 
 
 async def _build_opencode_go_result(provider: Any, fallback_name: str) -> dict[str, Any]:
+    from crabagent.core.proxy import resolve_llm_proxy
+
     try:
-        raw = await _query_opencode_go_quota(provider.api_key)
+        proxy = await resolve_llm_proxy(provider)
+        raw = await (
+            _query_opencode_go_quota(provider.api_key, proxy=proxy)
+            if proxy
+            else _query_opencode_go_quota(provider.api_key)
+        )
         usage = raw.get("usage")
         if not isinstance(usage, dict):
             raise ValueError("Missing usage data")
@@ -257,8 +270,15 @@ async def _build_opencode_go_result(provider: Any, fallback_name: str) -> dict[s
 
 
 async def _build_deepseek_result(provider: Any, fallback_name: str) -> dict[str, Any]:
+    from crabagent.core.proxy import resolve_llm_proxy
+
     try:
-        raw = await _query_deepseek_balance(provider.api_key)
+        proxy = await resolve_llm_proxy(provider)
+        raw = await (
+            _query_deepseek_balance(provider.api_key, proxy=proxy)
+            if proxy
+            else _query_deepseek_balance(provider.api_key)
+        )
     except Exception as e:
         logger.warning("DeepSeek balance query failed: %s", e)
         raise HTTPException(status_code=502, detail=f"DeepSeek balance query failed: {e}") from e
@@ -308,8 +328,15 @@ async def _build_zhipu_result(provider: Any, fallback_name: str) -> dict[str, An
                 "organization and standard API keys are not supported by this endpoint"
             ),
         )
+    from crabagent.core.proxy import resolve_llm_proxy
+
     try:
-        raw = await _query_zhipu_quota(provider.base_url, provider.api_key)
+        proxy = await resolve_llm_proxy(provider)
+        raw = await (
+            _query_zhipu_quota(provider.base_url, provider.api_key, proxy=proxy)
+            if proxy
+            else _query_zhipu_quota(provider.base_url, provider.api_key)
+        )
     except Exception as e:
         logger.warning("Zhipu quota query failed: %s", e)
         raise HTTPException(status_code=502, detail=f"Zhipu quota query failed: {e}") from e

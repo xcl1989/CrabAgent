@@ -75,12 +75,15 @@ async def refresh_auto_checks(
     user_id: int,
     workspace: str = "",
     run_id: int | None = None,
+    *,
+    commit: bool = True,
 ) -> list[dict]:
     """Re-verify file artifacts and replace the auto-generated checks."""
     # Drop previous auto checks (manual acceptance criteria stay untouched).
     await db.execute(
         delete(TaskCheck).where(
             TaskCheck.task_id == task_id,
+            TaskCheck.run_id == run_id if run_id is not None else True,
             TaskCheck.title.like(f"{AUTO_CHECK_TITLE_PREFIX}%"),
         )
     )
@@ -89,6 +92,7 @@ async def refresh_auto_checks(
         select(TaskArtifact).where(
             TaskArtifact.task_id == task_id,
             TaskArtifact.user_id == user_id,
+            TaskArtifact.run_id == run_id if run_id is not None else True,
             TaskArtifact.status != "superseded",
         )
     )
@@ -121,11 +125,24 @@ async def refresh_auto_checks(
                 "evidence": outcome["evidence"],
             }
         )
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     return checks
 
 
-async def judge_task(db: AsyncSession, task_id: int, user_id: int) -> dict:
+async def applicable_checks(db: AsyncSession, task_id: int, run_id: int | None) -> list[TaskCheck]:
+    """Keep task-wide acceptance criteria, not evidence from a previous run."""
+    stmt = select(TaskCheck).where(TaskCheck.task_id == task_id)
+    if run_id is not None:
+        stmt = stmt.where(TaskCheck.run_id.is_(None) | (TaskCheck.run_id == run_id))
+    return list((await db.scalars(stmt)).all())
+
+
+async def judge_task(
+    db: AsyncSession, task_id: int, user_id: int, *, run_id: int | None = None, commit: bool = True
+) -> dict:
     """Collect facts and decide the task's final status. Pure DB judgment."""
     task = (await db.execute(select(Task).where(Task.id == task_id, Task.user_id == user_id))).scalar_one_or_none()
     if not task:
@@ -136,6 +153,7 @@ async def judge_task(db: AsyncSession, task_id: int, user_id: int) -> dict:
             await db.execute(
                 select(TaskArtifact).where(
                     TaskArtifact.task_id == task_id,
+                    TaskArtifact.run_id == run_id if run_id is not None else True,
                     TaskArtifact.status != "superseded",
                 )
             )
@@ -146,7 +164,7 @@ async def judge_task(db: AsyncSession, task_id: int, user_id: int) -> dict:
     available_artifacts = [a for a in artifacts if a.status == "available"]
     file_artifacts = [a for a in available_artifacts if a.path]
 
-    checks = (await db.execute(select(TaskCheck).where(TaskCheck.task_id == task_id))).scalars().all()
+    checks = await applicable_checks(db, task_id, run_id)
     required = [c for c in checks if c.required]
     required_passed = all(c.status == "passed" for c in required) if required else None
 
@@ -196,7 +214,10 @@ async def judge_task(db: AsyncSession, task_id: int, user_id: int) -> dict:
         # Fresh verdict = fresh unread result: re-arm the "新成果" notification
         # on re-completion (harmless no-op on first completion).
         task.result_viewed_at = None
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
 
     return {
         "status": final_status,

@@ -238,3 +238,149 @@ def test_configure_litellm_preserves_chatgpt_session_header_and_prompt_cache_key
             "role": "developer",
             "content": [{"type": "input_text", "text": "Long cacheable system prompt"}],
         }
+
+
+def test_configure_litellm_enforces_proxy_and_direct_isolation_for_openai_compat(monkeypatch):
+    import asyncio
+    from unittest.mock import patch
+
+    import httpx
+    import litellm
+    from openai import AsyncOpenAI
+
+    from crabagent.core import configure_litellm
+
+    configure_litellm()
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+    seen_clients: list[AsyncOpenAI] = []
+
+    async def fake_openai_acompletion(self, *args, **kwargs):
+        client = kwargs.get("client")
+        assert isinstance(client, AsyncOpenAI)
+        seen_clients.append(client)
+        raise RuntimeError("STOP_OPENAI")
+
+    provider = ProviderInfo(
+        name="deepseek",
+        display_name="DeepSeek",
+        provider_type="deepseek",
+        api_key="sk-test",
+        base_url="https://api.deepseek.com/v1",
+        is_default=False,
+        enabled=True,
+        extra={},
+    )
+
+    async def _run():
+        with patch("litellm.llms.openai.openai.OpenAIChatCompletion.acompletion", fake_openai_acompletion):
+            # 1. Explicit proxy: must route via explicit proxy, ignoring poisoned env proxy.
+            proxied_params = build_litellm_params(provider, proxy="http://127.0.0.1:17890")
+            try:
+                await litellm.acompletion(
+                    model="openai/deepseek-chat",
+                    messages=[{"role": "user", "content": "hi"}],
+                    **proxied_params,
+                )
+            except Exception as exc:
+                assert "STOP_OPENAI" in str(exc)
+
+            # 2. Direct (no proxy): must ignore poisoned env proxy via trust_env=False + no proxy mount.
+            direct_params = build_litellm_params(provider, proxy="")
+            try:
+                await litellm.acompletion(
+                    model="openai/deepseek-chat",
+                    messages=[{"role": "user", "content": "hi"}],
+                    **direct_params,
+                )
+            except Exception as exc:
+                assert "STOP_OPENAI" in str(exc)
+
+    asyncio.run(_run())
+    assert len(seen_clients) == 2
+
+    proxied_http = seen_clients[0]._client
+    assert isinstance(proxied_http, httpx.AsyncClient)
+    assert proxied_http._trust_env is False
+    # httpx.AsyncClient(proxy=...) installs an AsyncHTTPTransport in _mounts["all://"].
+    mount_transports = list(proxied_http._mounts.values())
+    assert len(mount_transports) == 1
+    proxied_pool = getattr(mount_transports[0], "_pool", None)
+    assert proxied_pool is not None
+    proxy_url = getattr(proxied_pool, "_proxy_url", None)
+    assert proxy_url is not None
+    assert (proxy_url.scheme, proxy_url.host, proxy_url.port) == (b"http", b"127.0.0.1", 17890)
+
+    direct_http = seen_clients[1]._client
+    assert isinstance(direct_http, httpx.AsyncClient)
+    assert direct_http._trust_env is False
+    assert direct_http._mounts == {}
+    direct_pool = getattr(direct_http._transport, "_pool", None)
+    assert getattr(direct_pool, "_proxy_url", None) is None
+
+
+def test_configure_litellm_forwards_proxy_client_through_chatgpt_responses_bridge(monkeypatch):
+    import asyncio
+    from unittest.mock import patch
+
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    from crabagent.core import configure_litellm
+
+    configure_litellm()
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+    seen_handlers: list[AsyncHTTPHandler] = []
+
+    async def fake_post(self, url, **kwargs):
+        seen_handlers.append(self)
+        raise RuntimeError("STOP_CHATGPT_PROXY")
+
+    fake_jwt = (
+        "eyJhbGciOiJub25lIn0."
+        "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjXzEyMyJ9fQ."
+    )
+    provider = ProviderInfo(
+        name="gptplus",
+        display_name="ChatGPT",
+        provider_type="chatgpt",
+        api_key="oauth-managed",
+        base_url="",
+        is_default=False,
+        enabled=True,
+        extra={},
+    )
+
+    async def _run():
+        with (
+            patch.object(AsyncHTTPHandler, "post", fake_post),
+            patch("litellm.llms.chatgpt.authenticator.Authenticator.get_access_token", return_value=fake_jwt),
+            patch("litellm.llms.chatgpt.authenticator.Authenticator.get_account_id", return_value="acc_123"),
+        ):
+            for proxy_url in ("http://127.0.0.1:17890", ""):
+                params = build_litellm_params(provider, proxy=proxy_url, session_id="s-proxy-test")
+                try:
+                    await litellm.acompletion(
+                        model="chatgpt/gpt-6.3-astra",
+                        messages=[{"role": "user", "content": "hi"}],
+                        stream=True,
+                        **params,
+                    )
+                except Exception as exc:
+                    assert "STOP_CHATGPT_PROXY" in str(exc)
+
+    asyncio.run(_run())
+    assert len(seen_handlers) == 2
+
+    proxied_client = seen_handlers[0].client
+    assert proxied_client._trust_env is False
+    cg_proxy_url = getattr(proxied_client._transport._pool, "_proxy_url", None)
+    assert cg_proxy_url is not None
+    assert (cg_proxy_url.scheme, cg_proxy_url.host, cg_proxy_url.port) == (b"http", b"127.0.0.1", 17890)
+
+    direct_client = seen_handlers[1].client
+    assert direct_client._trust_env is False
+    assert getattr(direct_client._transport._pool, "_proxy_url", None) is None

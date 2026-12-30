@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crabagent.core.database import CalendarEvent
@@ -112,6 +112,12 @@ async def update_event(
     updates = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
     if not updates:
         return await get_event(db, event_id, user_id)
+    # Re-arm sent reminders only when the start actually changes.
+    if "start_time" in updates and "reminder_sent" not in updates:
+        updates["reminder_sent"] = case(
+            (CalendarEvent.start_time != updates["start_time"], False),
+            else_=CalendarEvent.reminder_sent,
+        )
     updates["updated_at"] = datetime.datetime.now()
     from sqlalchemy import update as sa_update
 

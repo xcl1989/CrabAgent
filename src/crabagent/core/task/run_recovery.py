@@ -85,7 +85,9 @@ async def list_run_changes(db: AsyncSession, task_id: int, run_id: int, user_id:
     from crabagent.core.molt.store import get_current_content, get_snapshot_content, list_molt_files
 
     run = (
-        await db.execute(select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id))
+        await db.execute(
+            select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id, AgentRun.task_id == task_id)
+        )
     ).scalar_one_or_none()
     if not run:
         raise LookupError(f"Run {run_id} not found")
@@ -136,7 +138,9 @@ async def rollback_run(
     from crabagent.core.molt.store import get_current_content, get_snapshot_content, list_molt_files
 
     run = (
-        await db.execute(select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id))
+        await db.execute(
+            select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id, AgentRun.task_id == task_id)
+        )
     ).scalar_one_or_none()
     if not run:
         raise LookupError(f"Run {run_id} not found")
@@ -148,9 +152,7 @@ async def rollback_run(
 
     # Evidence of later modifications: molts of LATER runs touching the same files.
     later_run_ids = set(
-        (await db.execute(select(AgentRun.id).where(AgentRun.task_id == task_id, AgentRun.id > run_id)))
-        .scalars()
-        .all()
+        (await db.execute(select(AgentRun.id).where(AgentRun.task_id == task_id, AgentRun.id > run_id))).scalars().all()
     )
     later_files: set[str] = set()
     for later_run_id in later_run_ids:

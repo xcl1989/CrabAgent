@@ -408,7 +408,10 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
           {page === "agents" && <div className="absolute inset-0"><AgentsPage initialAgent={agentToOpen} /></div>}
           {page === "memory" && <div className="absolute inset-0"><MemoryPage /></div>}
           {page === "usage" && <div className="absolute inset-0"><UsagePage /></div>}
-          {page === "calendar" && <div className="absolute inset-0"><CalendarPage /></div>}
+          {page === "calendar" && <div className="absolute inset-0"><CalendarPage onAsk={(text) => {
+            handleNavigate("chat");
+            window.dispatchEvent(new CustomEvent("workbench-draft", { detail: text }));
+          }} /></div>}
           {page === "collaboration" && <div className="absolute inset-0"><CollaborationPage sessionId={activeSessionId} onBindingChange={(enabled) => {
             setCollaborationEnabled(enabled);
             window.dispatchEvent(new CustomEvent("project-collaboration-binding", { detail: { sessionId: activeSessionId, enabled } }));

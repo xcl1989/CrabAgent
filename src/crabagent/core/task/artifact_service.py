@@ -105,6 +105,7 @@ async def register_artifact(
     action: str = "created",
     external_id: str = "",
     metadata: dict | None = None,
+    commit: bool = True,
 ) -> dict:
     """Register (or version-bump) an artifact for a task.
 
@@ -162,7 +163,10 @@ async def register_artifact(
             metadata_=metadata,
         )
     db.add(row)
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     await db.refresh(row)
     return _artifact_to_dict(row)
 
@@ -189,7 +193,11 @@ async def register_artifact_from_tool(
     action, artifact_type = TOOL_ARTIFACT_MAP[tool_name]
     async with async_session_factory() as db:
         run = (await db.execute(select(AgentRun).where(AgentRun.id == run_id))).scalar_one_or_none()
-        if not run or not run.task_id:
+        if not run or not run.task_id or run.status != "running":
+            return None
+        from crabagent.core.task.service import owns_active_run
+
+        if not await owns_active_run(db, run.task_id, run.user_id, run_id):
             return None
         registered = None
         for path, name in paths:
@@ -203,7 +211,9 @@ async def register_artifact_from_tool(
                 path=path,
                 action=action,
                 metadata={"tool": tool_name},
+                commit=False,
             )
+        await db.commit()
         return registered
 
 
