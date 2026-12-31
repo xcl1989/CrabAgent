@@ -8,6 +8,24 @@ English version: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
+## [0.22.8] — iOS 伴侣端全面升级（富图表/实时个人应用/会议/Molt 回滚/端侧模型）、DOM 优先协作浏览器与会议助手修复 (2026-12-31)
+
+### iOS 伴侣端全面升级
+- **富文本与原生图表渲染**：新增 `RichVisualization.swift`、`RichVisualizationViews.swift`、`MarkdownBlockParser.swift` 与 `MarkdownMessageView.swift`，使用 Swift Charts 原生渲染 `crab-chart`（9 类图表）与 `crab-kpi`（含迷你趋势线），支持可搜索排序与复制 CSV 的 `crab-table`、`crab-timeline`、`WKWebView` 安全渲染 `mermaid`（含源码降级）以及鉴权拉取桌面 `/api/...` Markdown 图片。
+- **个人应用 V2 与实时数据看板**：在「桌面」Tab 新增「应用」分段（`DesktopLink+PersonalApps.swift`、`DesktopPersonalAppsView.swift`），完整对接 `/api/workbench/v2/apps`、`/api/workbench` 与 `/api/workbench/{id}/refresh` 实时快照，原生渲染带单位的 2 列 KPI 指标卡、可手势滑动查看任意月份的 Swift Charts 单调平滑趋势图（防重叠智能抽稀 X 轴）、排行/分布条形图下钻、目标进度条、数据表预览、快捷记录录入与受控行动预览/确认/历史。
+- **会议助手跨端协同与 Molt 回滚**：手机语音速记（`VoiceNoteSheet.swift`）支持一键同步到桌面 `/api/meetings` 并选模板自动生成纪要；「桌面」Tab 新增「会议」分段（`DesktopLink+Meetings.swift`、`DesktopMeetingsView.swift`），支持纪要查阅、Copilot 追问及行动项/决策转存；新增会话级与任务运行级 Molt Unified Diff 预览及带 409 冲突检测的安全回滚（`DesktopLink+Molt.swift`、`DesktopMoltSheet.swift`）。
+- **Apple 端侧模型、跨端续做卡片、拍一拍整理与 iPad 分栏**：接入 iOS 26+ `FoundationModels`（`OnDeviceFoundationTransport.swift`、`FallbackTextTransport`）支持离线兜底/优先端侧策略；在「今天」页新增跨端「接着做 · 桌面动态」卡片（`TodayResumeCard.swift`）；新增「拍一拍整理」（名片/会议白板/发票票据 Vision OCR + 结构化整理，`PhotoCaptureStructure.swift`、`SnapOrganizeSheet.swift`）；`RootView.swift` 适配 iPad `NavigationSplitView`；拆分 `DesktopLink` 与 `DesktopSessionView` 超大文件；`scripts/sync_version.py` 同步维护 `ios/App/project.yml` 版本号并刷新 `contracts/provider/catalog.json` 预设模型。
+
+### 协作浏览器加速与桌面端稳定性
+- 新增 `core/computer/browser_feedback.py`，升级 `core/agent/tools/computer.py`、`core/agent/loop.py` 与 `electron/main.js`：`computer_observe` 支持 `mode`（`auto`/`dom`/`visual`）与区域裁切 `region`，常规表单优先走 DOM 快照与增量 delta 压缩，支持 `label` 唯一标签解析、重复点击防死循环守护、主进程有界静默等待以及简单 DOM 步骤自动降低思考开销。
+- 改进 Electron 后端端口检测逻辑：移除在 macOS 异常挂载卷上可能永久阻塞的 `lsof` 进程枚举，改为直接 HTTP 探活并在就绪检查前先展示窗口，避免误连无关服务；补充 `tests/test_computer_tools.py` 与 `electron/test/computer-type.test.js` 回归测试。
+
+### 会议助手解析容错与 macOS 录音修复
+- 在 `core/meeting/service.py`、`serve/api/meetings.py` 与 `frontend/src/components/MeetingPanel.tsx` 新增纪要 JSON 容错修复（`repair_minutes_dict` / `_repair_json_text`），自动修复尾逗号、截断或代码块包裹的非规范纪要输出，并新增摘要双击编辑与行动项优先级/勾选交互（补充 `tests/test_meetings.py`、`MeetingPanel.test.tsx`，已同步构建 `src/crabagent/static`）。
+- 修复 `electron/helper/macos-helper.swift`（同步重编 `macos-helper`）在 Apple Silicon / 多通道聚合音频设备上启用 VPIO 导致 9 声道下混全零静音及压低通话音量的问题，改为由 `meeting-bridge.js` 做回声去重，并对 >2 通道音频显式指定 `channelMap = [0]`。
+
+---
+
 ## [0.22.7] — 修复旧版 LiteLLM 下 ChatGPT 订阅等非 OpenAI 供应商的 AsyncHTTPHandler 兼容报错 (2026-12-30)
 
 ### 问题修复

@@ -61,14 +61,15 @@ PROTOCOL: dict[str, str] = {
 
 PRESET_MODELS: dict[str, list[str]] = {
     "deepseek": ["deepseek-chat", "deepseek-reasoner"],
-    "zhipu": ["glm-4.5", "glm-4.5-flash", "glm-4v-plus"],
+    "zhipu": ["glm-5.4", "glm-5.3", "glm-4.5-flash"],
     "opencode-go": ["deepseek-v4.1-flash", "kimi-k2.5", "glm-5"],
     "anthropic": ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
-    "openai": ["gpt-4o", "gpt-4.1", "o4-mini"],
+    "openai": ["gpt-5.4", "gpt-5.4-mini", "o4-mini"],
     "bailian": ["qwen-max", "qwen-plus", "qwen-vl-max"],
-    "kimi": ["moonshot-v1-auto", "kimi-k2-0711-preview"],
+    "kimi": ["kimi-k2.6", "kimi-k2.5", "moonshot-v1-auto"],
     "volcengine": ["doubao-1-5-pro-32k", "deepseek-r1"],
     "minimax": ["MiniMax-M1", "MiniMax-Text-01"],
+    "stepfun": ["step-5-preview", "step-3.7-flash"],
 }
 
 SUPPORTS_VISION: dict[str, bool] = {

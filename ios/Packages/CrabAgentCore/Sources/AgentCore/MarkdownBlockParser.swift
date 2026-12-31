@@ -15,6 +15,7 @@ public enum MarkdownBlockParser: Sendable {
         case blockquote(String)
         case codeBlock(language: String?, code: String, closed: Bool)
         case table(headers: [String], rows: [[String]])
+        case image(alt: String, url: String)
         case thematicBreak
 
         public static func == (lhs: Block, rhs: Block) -> Bool {
@@ -29,6 +30,7 @@ public enum MarkdownBlockParser: Sendable {
             case (.codeBlock(let l1, let c1, let cl1), .codeBlock(let l2, let c2, let cl2)):
                 return l1 == l2 && c1 == c2 && cl1 == cl2
             case (.table(let h1, let r1), .table(let h2, let r2)): return h1 == h2 && r1 == r2
+            case (.image(let a1, let u1), .image(let a2, let u2)): return a1 == a2 && u1 == u2
             case (.thematicBreak, .thematicBreak): return true
             default: return false
             }
@@ -80,6 +82,13 @@ public enum MarkdownBlockParser: Sendable {
             // 3. ATX Heading (# .. ######)
             if let (level, text) = parseHeading(trimmed) {
                 blocks.append(.heading(level: level, text: text))
+                i += 1
+                continue
+            }
+
+            // 3b. Standalone Markdown image ![alt](url)
+            if let (alt, url) = parseStandaloneImage(trimmed) {
+                blocks.append(.image(alt: alt, url: url))
                 i += 1
                 continue
             }
@@ -166,6 +175,7 @@ public enum MarkdownBlockParser: Sendable {
                     || parseFenceOpen(nextTrimmed) != nil
                     || isThematicBreak(nextTrimmed)
                     || parseHeading(nextTrimmed) != nil
+                    || parseStandaloneImage(nextTrimmed) != nil
                     || nextTrimmed.hasPrefix(">")
                     || parseBullet(nextTrimmed) != nil
                     || parseOrdered(nextTrimmed) != nil {
@@ -213,6 +223,33 @@ public enum MarkdownBlockParser: Sendable {
         let title = rest.trimmingCharacters(in: .whitespaces)
         guard !title.isEmpty else { return nil }
         return (hashes, title)
+    }
+
+    /// Parse a standalone Markdown image line: `![alt](url)` or `![alt](<url> "title")`.
+    /// Rejects dangerous schemes like `javascript:`.
+    private static func parseStandaloneImage(_ trimmed: String) -> (String, String)? {
+        guard trimmed.hasPrefix("!["), trimmed.hasSuffix(")") else { return nil }
+        guard let closeBracket = trimmed.range(of: "](") else { return nil }
+        let altStart = trimmed.index(trimmed.startIndex, offsetBy: 2)
+        let alt = String(trimmed[altStart..<closeBracket.lowerBound])
+        var target = String(trimmed[closeBracket.upperBound..<trimmed.index(before: trimmed.endIndex)])
+            .trimmingCharacters(in: .whitespaces)
+        guard !target.isEmpty else { return nil }
+        if target.hasPrefix("<"), let closeAngle = target.firstIndex(of: ">") {
+            target = String(target[target.index(after: target.startIndex)..<closeAngle])
+        } else if let spaceIdx = target.firstIndex(where: { $0.isWhitespace }) {
+            // Strip optional Markdown image title: `url "caption"`
+            target = String(target[..<spaceIdx])
+        }
+        guard !target.isEmpty else { return nil }
+        let lower = target.lowercased()
+        let allowed = lower.hasPrefix("https://")
+            || lower.hasPrefix("http://")
+            || lower.hasPrefix("data:image/")
+            || lower.hasPrefix("/api/")
+            || lower.hasPrefix("api/")
+        guard allowed else { return nil }
+        return (alt, target)
     }
 
     private static func parseBullet(_ trimmed: String) -> String? {

@@ -46,20 +46,173 @@ def safe_meeting_audio_path(meeting_id: str, candidate: str) -> Path | None:
         return None
 
 
-def _extract_json_block(raw: str) -> dict[str, Any]:
+def _strip_json_fences(raw: str) -> str:
     cleaned = (raw or "").strip()
     if cleaned.startswith("```"):
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start >= 0 and end > start:
-            cleaned = cleaned[start : end + 1]
-    elif not cleaned.startswith("{"):
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start >= 0 and end > start:
-            cleaned = cleaned[start : end + 1]
-    data = json.loads(cleaned)
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    start = cleaned.find("{")
+    if start < 0:
+        return cleaned
+    end = cleaned.rfind("}")
+    if end > start:
+        return cleaned[start : end + 1]
+    return cleaned[start:]
+
+
+def _repair_json_text(text: str) -> str:
+    """Repair common LLM JSON glitches: unescaped inner quotes, raw newlines, trailing commas, truncation."""
+    n = len(text)
+    out: list[str] = []
+    stack: list[str] = []  # tracks '{' and '['
+    in_str = False
+    i = 0
+
+    def _next_non_ws(pos: int) -> tuple[int, str]:
+        while pos < n and text[pos] in " \t\r\n":
+            pos += 1
+        return (pos, text[pos]) if pos < n else (n, "")
+
+    while i < n:
+        ch = text[i]
+        if not in_str:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+            elif ch in "{[":
+                stack.append(ch)
+                out.append(ch)
+            elif ch in "}]":
+                if stack and ((ch == "}" and stack[-1] == "{") or (ch == "]" and stack[-1] == "[")):
+                    stack.pop()
+                out.append(ch)
+            else:
+                out.append(ch)
+            i += 1
+            continue
+
+        # Inside a JSON string
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = text[i + 1]
+                if nxt in '"\\/bfnrtu':
+                    out.append(ch)
+                    out.append(nxt)
+                    i += 2
+                    continue
+                # Invalid escape sequence -> escape the backslash
+                out.append("\\\\")
+                i += 1
+                continue
+            out.append("\\\\")
+            i += 1
+            continue
+
+        if ch == "\n":
+            out.append("\\n")
+            i += 1
+            continue
+        if ch == "\r":
+            out.append("\\r")
+            i += 1
+            continue
+        if ch == "\t":
+            out.append("\\t")
+            i += 1
+            continue
+
+        if ch == '"':
+            j, nxt = _next_non_ws(i + 1)
+            is_closing = False
+            if nxt in ("", "}", "]"):
+                is_closing = True
+            elif nxt == ":":
+                # Closing a key inside an object
+                is_closing = bool(stack and stack[-1] == "{")
+            elif nxt == ",":
+                # Closing a value only if what follows ',' starts a valid next JSON token
+                _, after_comma = _next_non_ws(j + 1)
+                if stack and stack[-1] == "{":
+                    is_closing = after_comma in ('"', "}", "")
+                elif stack and stack[-1] == "[":
+                    is_closing = after_comma in ('"', "{", "[", "]", "-", "t", "f", "n", "") or after_comma.isdigit()
+                else:
+                    is_closing = True
+
+            if is_closing:
+                in_str = False
+                out.append('"')
+            else:
+                out.append('\\"')
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    if in_str:
+        out.append('"')
+
+    repaired = "".join(out)
+    # Remove trailing commas before closing brackets/braces or end of truncated input
+    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+    repaired = re.sub(r",\s*$", "", repaired)
+
+    # Close any unclosed brackets/braces from max_tokens truncation
+    while stack:
+        top = stack.pop()
+        repaired += "}" if top == "{" else "]"
+    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+    return repaired
+
+
+def _extract_json_block(raw: str) -> dict[str, Any]:
+    cleaned = _strip_json_fences(raw)
+    if not cleaned:
+        return {}
+    try:
+        data = json.loads(cleaned)
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        pass
+
+    repaired = _repair_json_text(cleaned)
+    data = json.loads(repaired)
     return data if isinstance(data, dict) else {}
+
+
+def _looks_like_minutes_json(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    if s.startswith("```"):
+        s = _strip_json_fences(s)
+    return s.startswith("{") and '"summary"' in s and any(
+        k in s for k in ('"decisions"', '"action_items"', '"open_questions"', '"highlights"')
+    )
+
+
+def repair_minutes_dict(minutes: dict[str, Any] | None) -> dict[str, Any]:
+    """Auto-recover minutes whose `summary` accidentally holds a raw/broken JSON blob."""
+    if not isinstance(minutes, dict):
+        return {}
+    summary = minutes.get("summary")
+    if (
+        isinstance(summary, str)
+        and _looks_like_minutes_json(summary)
+        and not minutes.get("decisions")
+        and not minutes.get("action_items")
+    ):
+        try:
+            recovered = _extract_json_block(summary)
+            if recovered and isinstance(recovered.get("summary"), str):
+                normalized = normalize_minutes(recovered, existing=minutes)
+                if minutes.get("updated_at"):
+                    normalized["updated_at"] = minutes["updated_at"]
+                return normalized
+        except Exception:
+            pass
+    return minutes
 
 
 async def call_meeting_llm(
@@ -206,6 +359,7 @@ async def analyze_meeting(
         else "当前为【完整纪要生成】模式：请对整场会议做系统化提炼。"
     )
 
+    existing_minutes = repair_minutes_dict(existing_minutes) if existing_minutes else None
     existing_block = ""
     if mode == "incremental" and existing_minutes:
         existing_block = f"\n\n## 已有纪要草稿\n{json.dumps(existing_minutes, ensure_ascii=False)}"
@@ -225,7 +379,8 @@ async def analyze_meeting(
         f"{existing_block}"
         f"{manual_block}\n\n"
         f"## 完整会议记录（时间轴）\n{transcript_text}\n\n"
-        "请严格输出合法 JSON（不要包含任何额外解释文字），格式如下：\n"
+        "请严格输出合法 JSON（不要包含任何额外解释文字；"
+        '字符串正文内如需引号请使用中文引号「」或“”，切勿使用未转义的英文双引号 "），格式如下：\n'
         "{\n"
         '  "summary": "2-4 句高信息密度的会议核心摘要",\n'
         '  "decisions": ["已明确拍板的决策 1", "..."],\n'

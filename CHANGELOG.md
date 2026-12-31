@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.22.8] — Major iOS companion upgrade (rich charts, live personal apps, meetings, Molt rollback, FoundationModels), DOM-first collaboration browser & meeting fixes (2026-12-31)
+
+### iOS Companion Upgrade
+- **Rich Visualizations**: Added native Swift Charts renderers (`RichVisualization.swift`, `RichVisualizationViews.swift`, `MarkdownBlockParser.swift`, `MarkdownMessageView.swift`) for `crab-chart` (9 chart types) and `crab-kpi` (with sparklines), searchable/sortable `crab-table` with CSV copy, `crab-timeline`, sandboxed `WKWebView` `mermaid` diagrams with source fallback, and Bearer-authenticated desktop workspace Markdown images.
+- **Personal Apps V2 & Live Workbench Dashboards**: Added the "Apps" segment in the Desktop tab (`DesktopLink+PersonalApps.swift`, `DesktopPersonalAppsView.swift`), fetching `/api/workbench/v2/apps`, `/api/workbench`, and `/api/workbench/{id}/refresh` snapshots to render 2-column KPI tiles with units, monotone interactive Swift Charts trend graphs with smart X-axis thinning and touch scrubbing, ranked bar lists with record drill-down, goal progress bars, data table previews, quick row editing, and controlled action preview/decide/history.
+- **Meeting Assistant Sync & Molt Rollback**: Connected phone voice notes (`VoiceNoteSheet.swift`) to `/api/meetings` with template selection and auto-analysis, added the "Meetings" segment (`DesktopLink+Meetings.swift`, `DesktopMeetingsView.swift`) with Copilot Q&A and action-item/decision persistence, and added session/task-run Molt unified diff viewing and 409-conflict-aware rollback (`DesktopLink+Molt.swift`, `DesktopMoltSheet.swift`).
+- **On-Device FoundationModels, Today Resume Card, Snap Organize & iPad Split Layout**: Integrated iOS 26+ `FoundationModels` (`OnDeviceFoundationTransport.swift`, `FallbackTextTransport`) with configurable fallback policies, added the cross-device "Resume from Desktop" card (`TodayResumeCard.swift`), added Vision OCR + structured "Snap Organize" templates for business cards, whiteboards, and receipts (`PhotoCaptureStructure.swift`, `SnapOrganizeSheet.swift`), enabled adaptive iPad `NavigationSplitView` in `RootView.swift`, split oversized files (`DesktopLink` and `DesktopSessionView`), updated `scripts/sync_version.py` to keep `ios/App/project.yml` in sync, and refreshed `contracts/provider/catalog.json`.
+
+### Collaboration Browser & Desktop Stability
+- Added `core/computer/browser_feedback.py` and upgraded `core/agent/tools/computer.py`, `core/agent/loop.py`, and `electron/main.js` with DOM-first `computer_observe` (`mode="auto"|"dom"|"visual"` and cropped `region` capture), incremental snapshot deltas, unique `label` element resolution, repeat-click loop guards, main-process bounded quiet waits, lower reasoning effort on routine DOM steps, and safer backend port probing (removing `lsof` port enumeration that could stall on hung macOS volumes). Added `tests/test_computer_tools.py` and `electron/test/computer-type.test.js` coverage.
+
+### Meeting Assistant Fixes
+- Added resilient JSON repair (`repair_minutes_dict` / `_repair_json_text`) in `core/meeting/service.py`, `serve/api/meetings.py`, and `frontend/src/components/MeetingPanel.tsx` so truncated or trailing-comma LLM minute outputs still parse into structured summaries, action items (with priority badges and checkboxes), and decisions, plus double-click summary editing (`tests/test_meetings.py`, `MeetingPanel.test.tsx`).
+- Fixed silent microphone capture on Apple Silicon / multi-channel aggregate audio devices in `electron/helper/macos-helper.swift` by removing `setVoiceProcessingEnabled(true)` (keeping echo deduplication in `meeting-bridge.js`) and explicitly mapping >2-channel inputs via `channelMap = [0]`.
+
+---
+
 ## [0.22.7] — LiteLLM AsyncHTTPHandler compatibility fix for ChatGPT & non-OpenAI providers (2026-12-30)
 
 ### Bug Fixes

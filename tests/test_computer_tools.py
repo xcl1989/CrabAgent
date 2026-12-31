@@ -248,6 +248,7 @@ async def test_independent_fields_are_refreshed_between_actions(monkeypatch):
                 {"type": "type_text", "index": 2, "text": "b"},
             ],
             ctx,
+            observe_after=False,
         )
     )
     assert [a["status"] for a in result["actions"]] == ["executed", "executed"]
@@ -279,6 +280,7 @@ async def test_batch_stops_when_field_changes(monkeypatch):
                 {"type": "type_text", "index": 2, "text": "b"},
             ],
             ctx,
+            observe_after=False,
         )
     )
     assert [a["status"] for a in result["actions"]] == ["executed", "not_executed"]
@@ -317,7 +319,9 @@ async def test_type_text_chains_with_keypress_after_reobserve(monkeypatch):
     def bridge(command, payload=None, **kwargs):
         calls.append((command, payload))
         if command == "observe":
-            return {**batch_snapshot(), "observation_id": "fresh-obs"}
+            snapshot = batch_snapshot()
+            snapshot["elements"][0]["focused"] = True
+            return {**snapshot, "observation_id": "fresh-obs"}
         if command == "press_key":
             return {"pressed": payload["key"]}
         return {"typed": payload["index"]}
@@ -333,6 +337,7 @@ async def test_type_text_chains_with_keypress_after_reobserve(monkeypatch):
                 {"type": "keypress", "key": "Enter"},
             ],
             ctx,
+            observe_after=False,
         )
     )
     assert [a["status"] for a in result["actions"]] == ["executed", "executed"]
@@ -341,7 +346,8 @@ async def test_type_text_chains_with_keypress_after_reobserve(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_observe_after_returns_fresh_screenshot_and_keeps_observation_live(monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"observe_after": True}])
+async def test_observe_after_returns_fresh_screenshot_and_keeps_observation_live(monkeypatch, options):
     calls = []
 
     def bridge(command, payload=None, **kwargs):
@@ -360,11 +366,14 @@ async def test_observe_after_returns_fresh_screenshot_and_keeps_observation_live
 
     monkeypatch.setattr(computer, "_bridge_request", bridge)
     ctx = context()
-    blocks = await computer.computer_act(
+    ctx.metadata["_computer_batch_snapshot"] = batch_snapshot()
+    handler = computer.registry.get("computer_act").handler
+    assert handler is computer.computer_act
+    blocks = await handler(
         "obs",
         [{"type": "click_element", "index": 1}],
         ctx,
-        observe_after=True,
+        **options,
     )
     assert isinstance(blocks, list)
     assert blocks[1]["type"] == "image_url"
@@ -427,3 +436,203 @@ def test_session_allows_up_to_60_observations():
     session.observations = 60
     with pytest.raises(RuntimeError, match="BUDGET_EXCEEDED"):
         session.check(observe=True)
+
+
+@pytest.mark.asyncio
+async def test_unverified_input_never_chains_enter(monkeypatch):
+    calls = []
+
+    def bridge(command, payload=None, **kwargs):
+        calls.append(command)
+        return {"status": "failed", "verified": False}
+
+    monkeypatch.setattr(computer, "_bridge_request", bridge)
+    ctx = context()
+    ctx.metadata["_computer_batch_snapshot"] = batch_snapshot()
+    actions = [{"type": "type_text", "index": 1, "text": "name"}, {"type": "keypress", "key": "Enter"}]
+    result = json.loads(await computer.computer_act("obs", actions, ctx))
+    assert [a["status"] for a in result["actions"]] == ["failed", "not_executed"]
+    assert calls == ["type"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["same", "moved", "denied", "changed_dialog"])
+async def test_form_final_button_requires_fresh_target_and_approval(monkeypatch, mode):
+    calls = []
+
+    def form():
+        snapshot = batch_snapshot()
+        snapshot["visible_dialogs"] = 1
+        snapshot["elements"][1].update(
+            tag="button", type="submit", text="Save", fingerprint="BUTTON|Save", in_viewport=True
+        )
+        return snapshot
+
+    def bridge(command, payload=None, **kwargs):
+        calls.append(command)
+        if command == "observe":
+            fresh = form()
+            if mode == "moved":
+                fresh["elements"][1]["bounds"]["x"] += 5
+            if mode == "changed_dialog":
+                fresh["visible_dialogs"] = 2
+            return dict(fresh, observation_id="fresh")
+        if command == "click":
+            return {"confirmation_required": True, "pending_action_id": "ticket"}
+        return {}
+
+    async def approve(*args):
+        return mode != "denied"
+
+    ctx = context(approve)
+    ctx.metadata["_computer_batch_snapshot"] = form()
+    monkeypatch.setattr(computer, "_bridge_request", bridge)
+    actions = [{"type": "type_text", "index": 1, "text": "name"}, {"type": "click_element", "index": 2}]
+    result = json.loads(await computer.computer_act("obs", actions, ctx, observe_after=False))
+    assert calls[:2] == ["type", "observe"]
+    expected = {"same": ["click", "commit_click"], "denied": ["click"]}.get(mode, [])
+    assert calls[2:] == expected
+    assert result["actions"][1]["status"] == {"same": "executed", "denied": "blocked"}.get(mode, "not_executed")
+
+
+@pytest.mark.asyncio
+async def test_effect_reports_dialog_close_and_requests_quiet(monkeypatch):
+    def bridge(command, payload=None, **kwargs):
+        if command == "computer_observe":
+            assert payload["settle"]
+            return dict(
+                batch_snapshot(),
+                observation_id="post",
+                visible_dialogs=0,
+                dom_settled=True,
+                data_url="data:image/jpeg;base64,AA",
+            )
+        return {"clicked": 1}
+
+    ctx = context()
+    ctx.metadata["_computer_batch_snapshot"] = dict(batch_snapshot(), visible_dialogs=1)
+    monkeypatch.setattr(computer, "_bridge_request", bridge)
+    blocks = await computer.computer_act("obs", [{"type": "click_element", "index": 1}], ctx)
+    effect = json.loads(blocks[0]["text"].split("[Post-action observation]")[0])["page_effect"]
+    assert effect["changes"] == ["dialog_closed"]
+    assert effect["dom_settled"] is True
+
+
+@pytest.mark.asyncio
+async def test_lost_focus_stops_enter(monkeypatch):
+    calls = []
+
+    def bridge(command, payload=None, **kwargs):
+        calls.append(command)
+        snapshot = batch_snapshot()
+        snapshot["elements"][1]["focused"] = True
+        return dict(snapshot, observation_id="other")
+
+    ctx = context()
+    ctx.metadata["_computer_batch_snapshot"] = batch_snapshot()
+    monkeypatch.setattr(computer, "_bridge_request", bridge)
+    actions = [{"type": "type_text", "index": 1, "text": "name"}, {"type": "keypress", "key": "Enter"}]
+    await computer.computer_act("obs", actions, ctx, observe_after=False)
+    assert calls == ["type", "observe"]
+
+
+def labeled_page():
+    return dict(
+        batch_snapshot(),
+        observation_mode="dom",
+        visible_dialogs=1,
+        dom_settled=True,
+        text="Name",
+        elements=[
+            dict(index=1, tag="input", accessible="名称", in_viewport=True, in_dialog=True, fingerprint="private"),
+            dict(index=2, tag="button", text="OK", in_viewport=True, in_dialog=True, fingerprint="ok"),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_dom_delta_and_click_breaker(monkeypatch):
+    ctx = context()
+    calls = []
+
+    def bridge(command, payload=None, **kwargs):
+        calls.append(command)
+        if command == "computer_observe":
+            return dict(labeled_page(), observation_id=str(len(calls)))
+        assert payload["index"] == 2
+        return {"clicked": 2}
+
+    monkeypatch.setattr(computer, "_bridge_request", bridge)
+    blocks = await computer.computer_observe(ctx)
+    assert len(blocks) == 1 and "private" not in blocks[0]["text"]
+    assert ctx.metadata["_browser_routine"]
+    actions = [{"type": "click_element", "label": "ok"}]
+    for i in ("1", "3"):
+        blocks = await computer.computer_act(i, actions, ctx)
+        summary, snapshot = blocks[0]["text"].split("[Post-action observation]")
+        assert json.loads(snapshot)["delta_from"] == i and json.loads(snapshot)["elements"] == []
+        assert json.loads(summary)["stats"]["execution_pct"] == 100
+        assert "_browser_routine" not in ctx.metadata
+    result = json.loads(await computer.computer_act("5", actions, ctx))
+    assert result["status"] == "blocked" and result["stats"]["repeat_blocks"] == 1
+    assert calls.count("click") == 2
+    ctx.metadata["_computer_batch_snapshot"]["text"] = "updated"
+    await computer.computer_act("5", actions, ctx)
+    assert calls.count("click") == 3
+
+
+def test_semantic_label_dialog_sensitivity_and_ambiguity():
+    from crabagent.core.computer.browser_feedback import resolve_label
+
+    page = labeled_page()
+    action = {"type": "type_text", "label": "名称"}
+    page["elements"].append(dict(page["elements"][0], index=3, in_dialog=False))
+    assert resolve_label(page, action)["index"] == 1
+    page["elements"][-1]["in_dialog"] = True
+    with pytest.raises(ValueError, match="LABEL_NOT_UNIQUE"):
+        resolve_label(page, action)
+    for item in page["elements"]:
+        item["sensitive"] = True
+    with pytest.raises(ValueError, match="LABEL_NOT_UNIQUE"):
+        resolve_label(page, action)
+
+
+@pytest.mark.asyncio
+async def test_region_forces_visual(monkeypatch):
+    area = dict(x=12, y=9, width=100, height=30)
+
+    def bridge(command, payload, **kwargs):
+        assert payload["mode"] == "visual" and payload["region"] == area
+        return dict(batch_snapshot(), observation_id="new", data_url="data:image/jpeg;base64,AA")
+
+    monkeypatch.setattr(computer, "_bridge_request", bridge)
+    assert len(await computer.computer_observe(context(), region=area)) == 2
+    with pytest.raises(ValueError):
+        await computer.computer_observe(context(), region=dict(area, x=-1))
+
+
+def test_browser_routine_scope_and_internal_frame_pruning(monkeypatch):
+    from crabagent.core.agent import loop
+
+    monkeypatch.setattr("crabagent.core.agent.token_limits.is_vision_context", lambda _: True)
+    image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA"}}
+    messages = [{"role": "user", "content": [image]}]
+    for i in range(5):
+        messages.append(
+            {
+                "role": "user",
+                "internal": True,
+                "content": [{"type": "text", "text": "frame", "visual_call_id": str(i)}, image],
+            }
+        )
+    ctx = SimpleNamespace(model="gpt-4o", metadata={"_browser_routine": True}, system_prompt="sys", messages=messages)
+    assert not loop._routine_browser_step(ctx)
+    built = loop._build_messages(ctx)
+    assert (
+        sum(b.get("type") == "image_url" for msg in built if isinstance(msg["content"], list) for b in msg["content"])
+        == 4
+    )
+    messages.append({"role": "tool", "name": "computer_act"})
+    assert loop._routine_browser_step(ctx)
+    messages.append({"role": "user", "content": "unrelated"})
+    assert not loop._routine_browser_step(ctx)

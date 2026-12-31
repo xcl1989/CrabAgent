@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""同步版本号：从 pyproject.toml 读取版本，同步 Python 与 Electron。"""
+"""同步版本号：从 pyproject.toml 读取版本，同步 Python、Electron 与 iOS project.yml。"""
+
+from __future__ import annotations
 
 import json
+import re
 import runpy
 import sys
 from pathlib import Path
@@ -63,9 +66,38 @@ def update_package_lock(path: Path, version: str) -> bool:
     return True
 
 
+_IOS_VERSION_RE = re.compile(r'^(\s*MARKETING_VERSION:\s*")([^"]+)("\s*)$', re.MULTILINE)
+
+
+def read_ios_project_version(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    m = _IOS_VERSION_RE.search(path.read_text(encoding="utf-8"))
+    return m.group(2) if m else None
+
+
+def update_ios_project_yml(path: Path, version: str) -> bool:
+    if not path.exists():
+        print(f"SKIP: {path} not found")
+        return False
+    text = path.read_text(encoding="utf-8")
+    m = _IOS_VERSION_RE.search(text)
+    if not m:
+        print(f"SKIP: MARKETING_VERSION not found in {path.relative_to(PROJECT_ROOT)}")
+        return False
+    old = m.group(2)
+    if old == version:
+        return False
+    updated = _IOS_VERSION_RE.sub(rf"\g<1>{version}\g<3>", text, count=1)
+    path.write_text(updated, encoding="utf-8")
+    print(f"UPDATED: {path.relative_to(PROJECT_ROOT)}  {old} → {version}")
+    return True
+
+
 def main():
     version = read_pyproject_version()
     target = PROJECT_ROOT / "src/crabagent/VERSION"
+    ios_project = PROJECT_ROOT / "ios/App/project.yml"
     packages = [PROJECT_ROOT / "electron", target.parent / "electron"]
     if "--check" in sys.argv:
         for path in [target, *(folder / name for folder in packages for name in ("package.json", "package-lock.json"))]:
@@ -79,6 +111,11 @@ def main():
             if any(item != version for item in versions):
                 sys.exit(f"ERROR: {path} has {versions}, expected {version}")
             print(f"OK: {path.relative_to(PROJECT_ROOT)} = {version}")
+        if ios_project.exists():
+            ios_ver = read_ios_project_version(ios_project)
+            if ios_ver != version:
+                sys.exit(f"ERROR: {ios_project} has {ios_ver}, expected {version}")
+            print(f"OK: {ios_project.relative_to(PROJECT_ROOT)} = {version}")
         return
     changed = not target.exists() or target.read_text().strip() != version
     if changed:
@@ -96,6 +133,8 @@ def main():
     ]:
         if update_package_lock(lock, version):
             changed = True
+    if update_ios_project_yml(ios_project, version):
+        changed = True
     if not changed:
         print(f"All version files already at v{version}, nothing to update.")
 

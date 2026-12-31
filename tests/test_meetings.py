@@ -12,9 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from crabagent.core import database as db_mod
 from crabagent.core.database import Base, User, get_db
 from crabagent.core.meeting.service import (
+    _extract_json_block,
     export_meeting_markdown,
     normalize_minutes,
     parse_imported_transcript,
+    repair_minutes_dict,
     safe_meeting_audio_path,
 )
 from crabagent.serve.app import create_app
@@ -224,3 +226,47 @@ async def test_meeting_full_lifecycle_audio_analyze_tasks_export_memory(meeting_
     r_del = await client.delete(f"/api/meetings/{mid}")
     assert r_del.status_code == 200
     assert (await client.get(f"/api/meetings/{mid}/audio?token={token}")).status_code == 404
+
+
+def test_extract_and_repair_json_with_unescaped_inner_quotes():
+    broken_llm_output = (
+        '{\n'
+        '  "summary": "明确调整方向为完整交代"四六合一"及退税、报销的动因与推行困难。",\n'
+        '  "decisions": [\n'
+        '    "本次以调整现有内容为主，补充素材截图",\n'
+        '  ],\n'
+        '  "action_items": [\n'
+        '    {\n'
+        '      "title": "完整补充"四六合一"、退税、报销等业务的背景描述",\n'
+        '      "description": "讲全场景价值",\n'
+        '      "assignee": "我",\n'
+        '      "deadline": "",\n'
+        '      "priority": "high"\n'
+        '    }\n'
+        '  ],\n'
+        '  "open_questions": ["完成时间节点待确认"],\n'
+        '  "highlights": ["强调"四六合一"场景价值"]\n'
+        '}'
+    )
+    parsed = _extract_json_block(broken_llm_output)
+    assert '完整交代"四六合一"及退税' in parsed["summary"]
+    assert len(parsed["decisions"]) == 1
+    assert len(parsed["action_items"]) == 1
+    assert '完整补充"四六合一"' in parsed["action_items"][0]["title"]
+    assert len(parsed["highlights"]) == 1
+
+    # Also auto-recover legacy DB rows where raw JSON fell back into `summary`
+    legacy_corrupted = {
+        "summary": broken_llm_output,
+        "decisions": [],
+        "action_items": [],
+        "open_questions": [],
+        "highlights": [],
+    }
+    repaired = repair_minutes_dict(legacy_corrupted)
+    assert not repaired["summary"].startswith("{")
+    assert len(repaired["decisions"]) == 1
+    assert len(repaired["action_items"]) == 1
+    assert repaired["action_items"][0]["priority"] == "high"
+    assert len(repaired["highlights"]) == 1
+

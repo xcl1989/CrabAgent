@@ -617,6 +617,8 @@ async def _run_agent(
                     from crabagent.serve.api.chatgpt_auth import _codex_model_cache
 
                     levels = _codex_model_cache.get("efforts", {}).get(model.split("/", 1)[-1])
+                    if effort == "medium" and levels and "low" in levels and _routine_browser_step(context):
+                        effort = "low"
                     if effort != "" and levels is not None and effort not in levels:
                         effort = "medium" if "medium" in levels else (levels[0] if levels else None)
                 if effort:
@@ -1366,6 +1368,23 @@ async def _grace_call(context: AgentContext, llm: dict, model: str):
 _MAX_RECENT_TOOL_IMAGES = 3
 
 
+def _routine_browser_step(context):
+    """Only tune the next simple DOM turn. Never downgrade visual, risky or ambiguous work."""
+    if not getattr(context, "metadata", {}).get("_browser_routine") or not context.messages:
+        return False
+    last = context.messages[-1]
+    return last.get("role") == "tool" and last.get("name") in {"computer_observe", "computer_act"}
+
+
+def _tool_frame(message):
+    if message.get("role") == "tool":
+        return True
+    # Visual tool results are transported as internal user envelopes, not uploads.
+    return bool(message.get("internal") and message.get("role") == "user" and any(
+        isinstance(block, dict) and block.get("visual_call_id") for block in message.get("content") or []
+    ))
+
+
 def _build_messages(context: AgentContext, text_only: bool = False, *, memory_blocks=None) -> list[dict]:
     from crabagent.core.agent.token_limits import is_vision_context
 
@@ -1381,8 +1400,8 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
         tool_image_indices = [
             idx
             for idx, m in enumerate(context.messages)
-            if m.get("role") == "tool"
-            and isinstance(m.get("content"), list)
+            if isinstance(m.get("content"), list)
+            and _tool_frame(m)
             and any(
                 isinstance(b, dict) and b.get("type") == "image_url" and has_usable_image_url(b)
                 for b in m["content"]
@@ -1393,6 +1412,15 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
     messages = []
     if context.system_prompt:
         messages.append({"role": "system", "content": context.system_prompt})
+
+    if _routine_browser_step(context):
+        hint = ("For the current simple browser step, use the latest DOM directly. Batch independent fields; "
+                "avoid redundant observation and lengthy narration. Never infer success from dispatch alone. "
+                "For ambiguity use a visual observation; retain all confirmation requirements.")
+        if messages:
+            messages[0]["content"] += "\n" + hint
+        else:
+            messages.append({"role": "system", "content": hint})
 
     for msg_idx, msg in enumerate(context.messages):
         content = msg.get("content")
@@ -1405,7 +1433,7 @@ def _build_messages(context: AgentContext, text_only: bool = False, *, memory_bl
             msg = dict(msg, content=content)
         if isinstance(content, list):
             if vision:
-                prune_tool_img = msg.get("role") == "tool" and msg_idx not in keep_tool_image_indices
+                prune_tool_img = _tool_frame(msg) and msg_idx not in keep_tool_image_indices
                 clean_blocks = []
                 for block in content:
                     if not isinstance(block, dict):

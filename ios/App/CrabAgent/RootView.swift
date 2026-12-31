@@ -11,6 +11,7 @@ struct RootView: View {
     @Environment(SuggestionCenter.self) private var suggestions
     @Environment(BriefingStore.self) private var briefings
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var tab: Tab = .today
     @State private var bootstrapped = false
     @State private var showingConversations = false
@@ -37,51 +38,140 @@ struct RootView: View {
     @State private var pendingDesktopNav: DesktopLinkInbox.Pending?
     @State private var pendingDesktopPair: DesktopLinkInbox.Pair?
 
-    enum Tab: Hashable { case today, desktop, chat, personal, settings }
+    enum Tab: Hashable, CaseIterable, Identifiable {
+        case today, desktop, chat, personal, settings
+        var id: Self { self }
+
+        var title: String {
+            switch self {
+            case .today: return "今天"
+            case .desktop: return "桌面"
+            case .chat: return "助手"
+            case .personal: return "我的"
+            case .settings: return "设置"
+            }
+        }
+
+        var systemImage: String {
+            switch self {
+            case .today: return "sun.max"
+            case .desktop: return "desktopcomputer"
+            case .chat: return "bubble.left.and.bubble.right"
+            case .personal: return "person.crop.circle"
+            case .settings: return "gearshape"
+            }
+        }
+    }
 
     private var pendingDesktopApprovals: Int {
         model.desktops.hasDesktop ? model.desktops.totalPendingApprovals : model.desktop.requests.count
     }
 
-    var body: some View {
-        TabView(selection: $tab) {
-            TodayView(
-                onChat: startChat,
-                onContinue: continueChat,
-                onMemories: { tab = .personal; personalPath = [.memories(search: nil, includeSensitive: false)] },
-                onNotes: { noteID in tab = .personal; personalPath = [.notes(noteID)] },
-                onSettings: { tab = .settings; settingsPath = [.schedule] },
-                onOpenProviders: { tab = .settings; settingsPath = [.providers] },
-                onOpenDesktop: { tab = .desktop },
-                onOpenSuggestion: { openBriefing(id: $0) },
-                onOpenEvent: { openBriefing(for: $0) },
-                onTellAssistant: { tab = .personal; profileAddingRequested += 1 },
-                onSearch: { showingSearch = true },
-                onConsumePrefill: { todayReminder = nil },
-                onConsumeOpenTodo: { openTodoID = nil },
-                prefillReminder: todayReminder,
-                openVoiceRequest: voiceTrigger,
-                openTodoID: openTodoID
-            )
-            .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
-            DesktopView(pendingNavigation: $pendingDesktopNav, pendingPair: $pendingDesktopPair)
-                .tabItem { Label("桌面", systemImage: "desktopcomputer") }.tag(Tab.desktop)
-                .badge(pendingDesktopApprovals)
-            ChatView(
-                tab: $tab,
-                ready: ready,
-                autoSend: $autoSend,
-                openScanRequest: scanTrigger,
-                onConversations: { showingConversations = true },
-                onOpenProviders: { tab = .settings; settingsPath = [.providers] }
-            )
-                .sheet(isPresented: $showingConversations) { ConversationListView() }
-                .tabItem { Label("助手", systemImage: "bubble.left.and.bubble.right") }.tag(Tab.chat)
-            personalView
-                .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(Tab.personal)
-            SettingsView(path: $settingsPath)
-                .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
+    private var todayContent: some View {
+        TodayView(
+            onChat: startChat,
+            onContinue: continueChat,
+            onMemories: { tab = .personal; personalPath = [.memories(search: nil, includeSensitive: false)] },
+            onNotes: { noteID in tab = .personal; personalPath = [.notes(noteID)] },
+            onSettings: { tab = .settings; settingsPath = [.schedule] },
+            onOpenProviders: { tab = .settings; settingsPath = [.providers] },
+            onOpenDesktop: { tab = .desktop },
+            onOpenDesktopTarget: { target in
+                tab = .desktop
+                pendingDesktopNav = target
+            },
+            onOpenSuggestion: { openBriefing(id: $0) },
+            onOpenEvent: { openBriefing(for: $0) },
+            onTellAssistant: { tab = .personal; profileAddingRequested += 1 },
+            onSearch: { showingSearch = true },
+            onConsumePrefill: { todayReminder = nil },
+            onConsumeOpenTodo: { openTodoID = nil },
+            prefillReminder: todayReminder,
+            openVoiceRequest: voiceTrigger,
+            openTodoID: openTodoID
+        )
+    }
+
+    private var desktopContent: some View {
+        DesktopView(pendingNavigation: $pendingDesktopNav, pendingPair: $pendingDesktopPair)
+    }
+
+    private var chatContent: some View {
+        ChatView(
+            tab: $tab,
+            ready: ready,
+            autoSend: $autoSend,
+            openScanRequest: scanTrigger,
+            onConversations: { showingConversations = true },
+            onOpenProviders: { tab = .settings; settingsPath = [.providers] }
+        )
+        .sheet(isPresented: $showingConversations) { ConversationListView() }
+    }
+
+    private var settingsContent: some View {
+        SettingsView(path: $settingsPath)
+    }
+
+    @ViewBuilder
+    private var mainNavigation: some View {
+        if horizontalSizeClass == .regular {
+            NavigationSplitView {
+                List(selection: Binding<Tab?>(get: { tab }, set: { if let next = $0 { tab = next } })) {
+                    Section {
+                        ForEach(Tab.allCases) { item in
+                            HStack {
+                                Label(item.title, systemImage: item.systemImage)
+                                Spacer()
+                                if item == .desktop && pendingDesktopApprovals > 0 {
+                                    Text("\(pendingDesktopApprovals)")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange, in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .tag(item)
+                        }
+                    }
+                    Section {
+                        Button {
+                            showingSearch = true
+                        } label: {
+                            Label("全局搜索", systemImage: "magnifyingglass")
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                .navigationTitle("CrabAgent")
+            } detail: {
+                switch tab {
+                case .today: todayContent
+                case .desktop: desktopContent
+                case .chat: chatContent
+                case .personal: personalView
+                case .settings: settingsContent
+                }
+            }
+        } else {
+            TabView(selection: $tab) {
+                todayContent
+                    .tabItem { Label("今天", systemImage: "sun.max") }.tag(Tab.today)
+                desktopContent
+                    .tabItem { Label("桌面", systemImage: "desktopcomputer") }.tag(Tab.desktop)
+                    .badge(pendingDesktopApprovals)
+                chatContent
+                    .tabItem { Label("助手", systemImage: "bubble.left.and.bubble.right") }.tag(Tab.chat)
+                personalView
+                    .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(Tab.personal)
+                settingsContent
+                    .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
+            }
         }
+    }
+
+    var body: some View {
+        mainNavigation
         .tint(.teal)
         .modifier(ShareInboxObservers(
             ready: ready, isRunning: model.isRunning, isActive: scenePhase == .active,

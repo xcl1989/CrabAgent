@@ -38,6 +38,16 @@ struct SettingsView: View {
                                 .lineLimit(1)
                         }
                     }
+                    NavigationLink(destination: OnDeviceModelSettingsView()) {
+                        HStack {
+                            Label("端侧整理引擎", systemImage: "cpu")
+                            Spacer()
+                            Text(model.onDeviceModelPolicy.displayName)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                     NavigationLink(destination: DesktopSettingsView()) {
                         HStack {
                             Label("桌面端联动", systemImage: "desktopcomputer")

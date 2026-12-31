@@ -175,6 +175,43 @@ describe("MeetingPanel", () => {
     await act(async () => { taskBtn.click(); });
     expect(meetingsApi.createMeetingTasks).toHaveBeenCalledWith(baseMeeting.id, ["ai-1"]);
     expect(container.textContent).toContain("已建 #42");
+    expect(container.textContent).toContain("高优先级");
+
+    await act(async () => root.unmount());
+  });
+
+  it("recovers broken JSON dumped in summary and renders highlights cleanly", async () => {
+    const corruptedSummary =
+      '{\n' +
+      '  "summary": "明确调整方向，完整交代"四六合一"及退税动因。",\n' +
+      '  "decisions": ["以调整现有内容为主"],\n' +
+      '  "action_items": [{"title": "补充"四六合一"背景", "description": "讲全场景", "priority": "high"}],\n' +
+      '  "open_questions": ["确认截止时间"],\n' +
+      '  "highlights": ["强调"四六合一"价值"]\n' +
+      '}';
+    const corruptedMeeting: meetingsApi.MeetingDetail = {
+      ...baseMeeting,
+      has_minutes: true,
+      minutes: { summary: corruptedSummary, decisions: [], action_items: [], open_questions: [], highlights: [] },
+    };
+    vi.mocked(meetingsApi.listMeetings).mockResolvedValue({ meetings: [corruptedMeeting], templates: ["general"] });
+    vi.mocked(meetingsApi.getMeeting).mockResolvedValue(corruptedMeeting);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<MeetingPanel sessionId="sess-1" workspace="/tmp/ws" />);
+    });
+
+    expect(container.textContent).toContain('明确调整方向，完整交代"四六合一"及退税动因。');
+    expect(container.textContent).not.toContain('"decisions":');
+    expect(container.textContent).toContain("以调整现有内容为主");
+    expect(container.textContent).toContain('补充"四六合一"背景');
+    expect(container.textContent).toContain("关键讨论要点");
+    expect(container.textContent).toContain('强调"四六合一"价值');
+    expect(container.textContent).toContain("确认截止时间");
+    expect(container.textContent).toContain("高优先级");
 
     await act(async () => root.unmount());
   });

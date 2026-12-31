@@ -26,6 +26,7 @@ from crabagent.core.meeting.service import (
     export_meeting_markdown,
     meetings_audio_root,
     parse_imported_transcript,
+    repair_minutes_dict,
     safe_filename_slug,
     safe_meeting_audio_path,
 )
@@ -50,7 +51,7 @@ def _json_loads(raw: str | None, fallback: Any) -> Any:
 def _meeting_to_dict(m: Meeting, *, include_body: bool = True) -> dict[str, Any]:
     participants = _json_loads(m.participants_json, [])
     notes = _json_loads(m.notes_json, [])
-    minutes = _json_loads(m.minutes_json, {})
+    minutes = repair_minutes_dict(_json_loads(m.minutes_json, {}))
     audio_file = safe_meeting_audio_path(m.id, m.audio_path) if m.audio_path else None
     has_audio = bool(audio_file and audio_file.is_file())
     audio_size = audio_file.stat().st_size if has_audio and audio_file else 0
@@ -357,7 +358,7 @@ async def create_tasks_from_meeting(
     db: AsyncSession = Depends(get_db),
 ):
     meeting = await _get_owned_meeting(db, meeting_id, user)
-    minutes = _json_loads(meeting.minutes_json, {})
+    minutes = repair_minutes_dict(_json_loads(meeting.minutes_json, {}))
     items = minutes.get("action_items", []) if isinstance(minutes, dict) else []
     if not isinstance(items, list) or not items:
         raise HTTPException(status_code=400, detail="当前纪要中没有可创建的行动项。")
@@ -422,7 +423,7 @@ async def save_decisions_to_memory(
     db: AsyncSession = Depends(get_db),
 ):
     meeting = await _get_owned_meeting(db, meeting_id, user)
-    minutes = _json_loads(meeting.minutes_json, {})
+    minutes = repair_minutes_dict(_json_loads(meeting.minutes_json, {}))
     decisions = (
         req.decisions
         if req.decisions is not None
@@ -464,7 +465,7 @@ async def export_meeting(
 ):
     meeting = await _get_owned_meeting(db, meeting_id, user)
     notes = _json_loads(meeting.notes_json, [])
-    minutes = _json_loads(meeting.minutes_json, {})
+    minutes = repair_minutes_dict(_json_loads(meeting.minutes_json, {}))
     participants = _json_loads(meeting.participants_json, [])
     started_str = (meeting.started_at or utcnow()).strftime("%Y-%m-%d %H:%M")
     date_prefix = (meeting.started_at or utcnow()).strftime("%Y-%m-%d")

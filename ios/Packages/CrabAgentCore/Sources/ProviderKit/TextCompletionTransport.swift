@@ -81,3 +81,28 @@ public struct HTTPTextTransport: TextCompletionTransport, @unchecked Sendable {
         return content
     }
 }
+
+/// Composes two `TextCompletionTransport` instances: tries `primary` first,
+/// and seamlessly falls back to `fallback` when `primary` throws or returns
+/// empty text (used to pair Apple on-device FoundationModels with cloud LLMs).
+public struct FallbackTextTransport: TextCompletionTransport, Sendable {
+    public let primary: any TextCompletionTransport
+    public let fallback: any TextCompletionTransport
+
+    public init(primary: any TextCompletionTransport, fallback: any TextCompletionTransport) {
+        self.primary = primary
+        self.fallback = fallback
+    }
+
+    public func complete(_ request: TextCompletionRequest) async throws -> String {
+        do {
+            let reply = try await primary.complete(request)
+            if !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return reply
+            }
+        } catch {
+            // Fall through to secondary transport.
+        }
+        return try await fallback.complete(request)
+    }
+}

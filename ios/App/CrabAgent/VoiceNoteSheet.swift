@@ -22,9 +22,15 @@ struct VoiceNoteSheet: View {
     @State private var mode: VoiceNoteStructure.Mode = .quickNote
     @State private var phase: Phase = .recording
     @State private var rawTranscript = ""
+    @State private var recordedDurationSeconds = 0
     @State private var structureTask: _Concurrency.Task<Void, Never>?
     @State private var error: String?
     @State private var saving = false
+    @State private var syncingToDesktopOnly = false
+    @State private var syncToDesktopMeeting = false
+    @State private var desktopMeetingTemplate: DesktopMeetingTemplate = .general
+    @State private var desktopMeetingAutoAnalyze = true
+    @State private var desktopMeetingTitle = ""
     @State private var confirmingDiscard = false
     /// Working copies the user edits in the review card.
     @State private var draftTodos: [VoiceNoteStructure.Todo] = []
@@ -32,11 +38,16 @@ struct VoiceNoteSheet: View {
     @State private var draftNotes = ""
     @State private var people: [String] = []
 
+    private var activeDesktopLink: DesktopLink? {
+        let candidate = model.desktops.activeLink ?? model.desktop
+        return candidate.config != nil ? candidate : nil
+    }
+
     private var hasSavableContent: Bool {
         let hasValidTodo = draftTodos.contains { $0.keep && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let hasNoteContent = !draftNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !people.isEmpty || !draftQuestions.isEmpty
-        return hasValidTodo || hasNoteContent
+        return hasValidTodo || hasNoteContent || (syncToDesktopMeeting && !rawTranscript.isEmpty)
     }
 
     private var isPermissionError: Bool {
@@ -221,9 +232,14 @@ struct VoiceNoteSheet: View {
     private func toggleRecording() async {
         if recorder.isRecording {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            let elapsed = recorder.elapsedSeconds
             let text = await recorder.stop()
             guard !text.isEmpty else { error = "没有听到内容。"; return }
             rawTranscript = text
+            recordedDurationSeconds = elapsed
+            let defaultTitlePrefix = mode == .meeting ? "会议纪要 " : "语音速记 "
+            desktopMeetingTitle = defaultTitlePrefix + Date.now.formatted(Date.FormatStyle(date: .numeric, time: .shortened).locale(Locale(identifier: "zh_CN")))
+            syncToDesktopMeeting = (mode == .meeting && activeDesktopLink != nil)
             phase = .structuring
             structureTask?.cancel()
             let selectedMode = mode
@@ -289,6 +305,24 @@ struct VoiceNoteSheet: View {
                 TextField("这段话讲了什么", text: $draftNotes, axis: .vertical)
                     .lineLimit(2...6)
             } header: { Text("笔记") }
+            if activeDesktopLink != nil {
+                Section {
+                    Toggle("同步到桌面会议助手", isOn: $syncToDesktopMeeting)
+                    if syncToDesktopMeeting {
+                        TextField("会议主题", text: $desktopMeetingTitle)
+                        Picker("桌面纪要模板", selection: $desktopMeetingTemplate) {
+                            ForEach(DesktopMeetingTemplate.allCases) { tpl in
+                                Text(tpl.displayName).tag(tpl)
+                            }
+                        }
+                        Toggle("由桌面 AI 自动生成完整纪要", isOn: $desktopMeetingAutoAnalyze)
+                    }
+                } header: {
+                    Text("桌面协同")
+                } footer: {
+                    Text("保存时会把完整转写内容同步至已连接的 Mac 会议助手（即使手机未配置云端模型，也可在桌面生成结构化纪要）。")
+                }
+            }
             Section {
                 Button("放弃整理，重新录音") {
                     draftTodos = []
@@ -334,8 +368,32 @@ struct VoiceNoteSheet: View {
                 hadFailure = true
             }
         }
+        var desktopSyncError: String?
+        if syncToDesktopMeeting, let desktopLink = activeDesktopLink {
+            let syncText = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? trimmedNotes
+                : rawTranscript
+            let cleanMeetingTitle = desktopMeetingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalTitle = cleanMeetingTitle.isEmpty
+                ? "手机会议 " + Date.now.formatted(Date.FormatStyle(date: .numeric, time: .shortened).locale(Locale(identifier: "zh_CN")))
+                : cleanMeetingTitle
+            do {
+                _ = try await desktopLink.syncPhoneMeeting(
+                    title: finalTitle,
+                    transcript: syncText,
+                    participants: people,
+                    template: desktopMeetingTemplate,
+                    durationSeconds: recordedDurationSeconds,
+                    analyze: desktopMeetingAutoAnalyze
+                )
+            } catch {
+                desktopSyncError = error.localizedDescription
+            }
+        }
         if hadFailure {
-            error = "部分内容保存失败，请重试。"
+            error = "部分本地内容保存失败，请重试。"
+        } else if let desktopSyncError {
+            error = "本机已保存，但同步到桌面会议助手失败：\(desktopSyncError)"
         } else {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             dismiss()

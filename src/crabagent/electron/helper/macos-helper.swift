@@ -4800,7 +4800,11 @@ final class MeetingSystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate
         // Convert to 16kHz Int16 Mono
         converterLock.lock()
         if converter == nil || lastSourceRate != sourceFormat.sampleRate || lastSourceChannels != sourceFormat.channelCount {
-            converter = AVAudioConverter(from: sourceFormat, to: targetFormat)
+            let nextConv = AVAudioConverter(from: sourceFormat, to: targetFormat)
+            if sourceFormat.channelCount > 2 {
+                nextConv?.channelMap = [0]
+            }
+            converter = nextConv
             lastSourceRate = sourceFormat.sampleRate
             lastSourceChannels = sourceFormat.channelCount
         }
@@ -4928,12 +4932,17 @@ final class MeetingSessionCapture: @unchecked Sendable {
 
     private func startMic() throws {
         let node = micEngine.inputNode
-        // Enable hardware/OS acoustic echo cancellation when supported by the current audio device.
-        try? node.setVoiceProcessingEnabled(true)
+        // Do NOT enable setVoiceProcessingEnabled(true): on macOS (Apple Silicon / aggregate devices)
+        // VPIO exposes a 9-channel format whose default AVAudioConverter mono downmix outputs all zeros,
+        // and it also ducks meeting playback audio and degrades Bluetooth headsets. Acoustic echo
+        // duplicates are suppressed in meeting-bridge.js (isEchoDuplicate).
         let source = node.outputFormat(forBus: 0)
         guard source.sampleRate > 0, source.channelCount > 0,
               let conv = AVAudioConverter(from: source, to: targetFormat) else {
             throw HelperError.badRequest("麦克风音频格式不可用")
+        }
+        if source.channelCount > 2 {
+            conv.channelMap = [0]
         }
         micConverter = conv
         node.installTap(onBus: 0, bufferSize: 1600, format: source) { [weak self] buffer, _ in

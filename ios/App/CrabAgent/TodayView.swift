@@ -17,6 +17,7 @@ struct TodayView: View {
     let onSettings: () -> Void
     var onOpenProviders: (() -> Void)? = nil
     var onOpenDesktop: (() -> Void)? = nil
+    var onOpenDesktopTarget: ((DesktopLinkInbox.Pending) -> Void)? = nil
     let onOpenSuggestion: (String) -> Void
     let onOpenEvent: (SystemSchedule.Entry) -> Void
     let onTellAssistant: () -> Void
@@ -25,6 +26,7 @@ struct TodayView: View {
     var onConsumeOpenTodo: (() -> Void)? = nil
     @State private var addReminder = false
     @State private var showVoiceNote = false
+    @State private var showSnapOrganize = false
     @State private var showWeeklyReview = false
     @State private var showFullSchedule = false
     @State private var morningBriefing: MorningBriefing?
@@ -79,6 +81,16 @@ struct TodayView: View {
                     if needsOnboarding {
                         onboardingCard
                     }
+                    TodayResumeCard(
+                        onOpenDesktop: { onOpenDesktop?() },
+                        onOpenTask: { pending in
+                            if let onOpenDesktopTarget {
+                                onOpenDesktopTarget(pending)
+                            } else {
+                                onOpenDesktop?()
+                            }
+                        }
+                    )
                     if let briefing = morningBriefing, !briefing.insights.isEmpty {
                         morningBriefingCard(briefing)
                     } else if model.canChat && (todos.count + recent.count >= 2) {
@@ -88,9 +100,11 @@ struct TodayView: View {
                         weeklyReviewCard
                     }
                     scheduleCard
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) { shortcuts }
-                        VStack(spacing: 10) { shortcuts }
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                        spacing: 10
+                    ) {
+                        shortcuts
                     }
                     if let notice {
                         HStack {
@@ -167,6 +181,9 @@ struct TodayView: View {
             }
             .sheet(isPresented: $showVoiceNote) {
                 VoiceNoteSheet()
+            }
+            .sheet(isPresented: $showSnapOrganize) {
+                SnapOrganizeSheet()
             }
             .sheet(isPresented: $showWeeklyReview) {
                 WeeklyReviewSheet()
@@ -618,6 +635,7 @@ struct TodayView: View {
     private var shortcuts: some View {
         Group {
             shortcut("语音速记", icon: "waveform.badge.mic", action: { showVoiceNote = true })
+            shortcut("拍一拍整理", icon: "camera.viewfinder", action: { showSnapOrganize = true })
             shortcut("记个提醒", icon: "bell.badge", action: { notice = nil; addReminder = true })
             shortcut("交给助手", icon: "bubble.left", action: onChat)
         }

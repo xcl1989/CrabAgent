@@ -33,9 +33,13 @@ struct DesktopTaskView: View {
     @State private var showAllEvents = false
     @State private var trackingLiveActivity = false
     @State private var liveActivityNotice: String?
+    @State private var showingRunRecovery = false
+    @State private var rollbackNotice: String?
 
     private var hasActions: Bool {
-        current.isOpen || ["failed", "partial", "cancelled"].contains(current.status)
+        current.isOpen
+            || ["failed", "partial", "cancelled"].contains(current.status)
+            || !(detail?.runs.isEmpty ?? true)
     }
 
     private var link: DesktopLink {
@@ -97,6 +101,20 @@ struct DesktopTaskView: View {
         .sheet(item: $activeRequest) { req in
             RequestDecisionSheet(request: req) { decision, answer in
                 await decideRequest(req, decision: decision, answer: answer)
+            }
+        }
+        .sheet(isPresented: $showingRunRecovery) {
+            if let runs = detail?.runs, !runs.isEmpty {
+                DesktopRunRecoverySheet(
+                    link: link,
+                    taskID: current.id,
+                    runs: runs,
+                    sourceSession: current.sourceSession,
+                    desktopName: desktopName
+                ) { summary in
+                    rollbackNotice = summary
+                    _Concurrency.Task { await load() }
+                }
             }
         }
         .confirmationDialog("停止这个桌面任务？", isPresented: $confirmingCancel, titleVisibility: .visible) {
@@ -163,7 +181,7 @@ struct DesktopTaskView: View {
                 Text(ws).font(.caption2).foregroundStyle(.secondary)
             }
             if let summary = current.resultSummary, !summary.isEmpty {
-                MarkdownMessageView(text: summary)
+                MarkdownMessageView(text: summary, desktopLink: link)
             }
             if let warning = current.warningSummary, !warning.isEmpty {
                 Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.footnote)
@@ -184,7 +202,7 @@ struct DesktopTaskView: View {
                 }
             }
             if !liveText.isEmpty {
-                MarkdownMessageView(text: liveText)
+                MarkdownMessageView(text: liveText, desktopLink: link)
             }
         }
     }
@@ -226,6 +244,18 @@ struct DesktopTaskView: View {
                     Label(acting ? "正在重试…" : "重试任务", systemImage: "arrow.clockwise")
                 }
                 .disabled(acting)
+            }
+            if let runs = detail?.runs, !runs.isEmpty {
+                Button {
+                    showingRunRecovery = true
+                } label: {
+                    Label("查看文件改动与回滚", systemImage: "clock.arrow.circlepath")
+                }
+            }
+            if let rollbackNotice {
+                Label(rollbackNotice, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.teal)
             }
         } header: { Text("控制") }
     }

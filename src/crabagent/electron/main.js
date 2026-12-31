@@ -618,7 +618,10 @@ function collaborationSnapshotScript(pageVersion) {
       const el = item.el;
       const type = (el.type || '').toLowerCase();
       const rawLabel = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.title || el.name || '').trim().slice(0, 100);
-      const sensitive = isSensitive(type, [rawLabel, el.name, el.id, el.autocomplete, el.getAttribute('aria-label')].join(' '));
+      const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+        .map(id => el.getRootNode().getElementById(id)?.innerText || '').join(' ');
+      const accessible = String(el.getAttribute('aria-label') || labelledBy || el.labels?.[0]?.innerText || '').trim().slice(0, 100);
+      const sensitive = isSensitive(type, [rawLabel, el.name, el.id, el.autocomplete, accessible].join(' '));
       const label = sensitive ? '[sensitive field]' : rawLabel;
       const risk = highRiskRe.test(label);
       const selector = sensitive ? '' : (item.inMainDoc && el.id) ? '#' + CSS.escape(el.id) : '[data-crab-collab="' + index + '"]';
@@ -628,10 +631,14 @@ function collaborationSnapshotScript(pageVersion) {
         index,
         bounds: { x: Math.round(item.x), y: Math.round(item.y), width: Math.round(item.width), height: Math.round(item.height) },
         in_viewport: item.inViewport,
+        ...(el.getRootNode().activeElement === el ? { focused: true } : {}),
         tag: el.tagName.toLowerCase(),
         type,
         role: el.getAttribute('role') || '',
         text: label,
+        ...(!sensitive && accessible && accessible !== label ? { accessible } : {}),
+        ...(el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]') ? { in_dialog: true } : {}),
+        ...(el.isContentEditable ? { editable: true } : {}),
         selector,
         sensitive,
         risk,
@@ -645,7 +652,17 @@ function collaborationSnapshotScript(pageVersion) {
     clone?.querySelectorAll('input, textarea, select, [contenteditable], [data-sensitive], [aria-live], script, style')
       .forEach((node) => node.replaceWith(document.createTextNode('[redacted]')));
     const bodyText = String(clone?.textContent || '').replace(/\s+/g, ' ').slice(0, 5000);
-    return { page_version: ${pageVersion}, url: location.href, title: document.title, text: bodyText, viewport: { width: vw, height: vh, scrollY }, elements };
+    const visual_surface = Array.from(document.querySelectorAll('canvas, video, iframe')).some(el => {
+      const r = el.getBoundingClientRect();
+      return r.width >= 120 && r.height >= 80 && r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
+    });
+    const dialogs = document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+    const visible_dialogs = Array.from(dialogs).filter(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.width && rect.height && rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw
+        && el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    }).length;
+    return { page_version: ${pageVersion}, url: location.href, title: document.title, visual_surface, visible_dialogs, text: bodyText, viewport: { width: vw, height: vh, scrollY }, elements };
   })()`;
 }
 
@@ -725,6 +742,52 @@ async function requireCurrentPageVersion(payload) {
 function isSensitiveInput(type, label) {
   return ['password', 'hidden', 'file'].includes(type)
     || /password|passcode|otp|one.time|verification|captcha|recaptcha|hcaptcha|human.challenge|cvv|card|credit|bank|iban|security|ssn|passport|id.card|银行卡|密码|验证码|校验码|支付|身份证|人机验证/i.test(label);
+}
+
+// Bound the wait in the main process too: background renderers can throttle timers.
+async function waitForCollaborationQuiet(contents) {
+  let timer;
+  try {
+    const quiet = contents.executeJavaScript(`new Promise(resolve => {
+      const started = performance.now();
+      let last = started;
+      const observer = new MutationObserver(() => { last = performance.now(); });
+      observer.observe(document, { subtree: true, childList: true, characterData: true,
+        attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-expanded', 'aria-busy'] });
+      function check() {
+        const now = performance.now();
+        const stable = document.readyState !== 'loading' && now - last >= 100;
+        if (stable || now - started >= 800) {
+          observer.disconnect();
+          resolve(stable);
+        } else setTimeout(check, 50);
+      }
+      setTimeout(check, 150);
+    })`, false);
+    return await Promise.race([quiet, new Promise(resolve => { timer = setTimeout(() => resolve(false), 900); })]);
+  } catch {
+    return false; // navigation replaced the renderer context
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function preferBrowserDom(snapshot, mode) {
+  if (mode === 'dom') return true;
+  if (mode !== 'auto' || snapshot.visual_surface || snapshot.dom_settled === false) return false;
+  return snapshot.elements.some(el => el.in_viewport && !el.sensitive && (el.text || el.accessible)
+    && (!snapshot.visible_dialogs || el.in_dialog)
+    && ['input', 'button', 'textarea', 'select', 'a'].includes(el.tag));
+}
+
+function browserCrop(region, viewport, size) {
+  const { x, y, width, height } = region;
+  if (![x, y, width, height].every(Number.isSafeInteger) || x < 0 || y < 0 || width <= 0 || height <= 0
+      || x + width > viewport.width || y + height > viewport.height) throw new Error('INVALID_REGION');
+  const sx = size.width / viewport.width, sy = size.height / viewport.height;
+  const left = Math.floor(x * sx), top = Math.floor(y * sy);
+  return { x: left, y: top, width: Math.min(size.width, Math.ceil((x + width) * sx)) - left,
+    height: Math.min(size.height, Math.ceil((y + height) * sy)) - top };
 }
 
 async function handleCollaborationBridge(command, payload) {
@@ -824,7 +887,10 @@ async function handleCollaborationBridge(command, payload) {
       surface_id: String(contents.id), captured_at_ms: collaborationObservation.capturedAt, observation_id: collaborationObservation.id };
   }
   if (command === 'computer_observe') {
+    const settled = payload?.settle ? await waitForCollaborationQuiet(contents) : undefined;
     const snapshot = await handleCollaborationBridge('observe', {});
+    if (settled !== undefined) snapshot.dom_settled = settled && !contents.isLoading();
+    if (!payload?.region && preferBrowserDom(snapshot, payload?.mode)) return { ...snapshot, observation_mode: 'dom' };
     const observation = collaborationObservation;
     const bounds = view.getBounds();
     const withSom = payload?.som !== false;
@@ -839,6 +905,8 @@ async function handleCollaborationBridge(command, payload) {
         await contents.executeJavaScript("document.getElementById('__crab_som_overlay')?.remove()", true).catch(() => {});
       }
     }
+    const full = image.getSize();
+    if (payload?.region) image = image.crop(browserCrop(payload.region, snapshot.viewport, full));
     const dimensions = image.getSize();
     const jpeg = image.toJPEG(75);
     if (image.isEmpty() || dimensions.width <= 0 || dimensions.height <= 0 || jpeg.length === 0) {
@@ -855,8 +923,9 @@ async function handleCollaborationBridge(command, payload) {
     if (observation !== collaborationObservation || comparableUrl(beforeUrl) !== comparableUrl(contents.getURL()) || comparableUrl(afterUrl) !== comparableUrl(beforeUrl)) {
       throw new Error('STALE_PAGE: viewport changed during screenshot');
     }
-    return { ...snapshot, screenshot: { width: dimensions.width, height: dimensions.height,
-      scale_x: dimensions.width / bounds.width, scale_y: dimensions.height / bounds.height },
+    return { ...snapshot, observation_mode: 'visual', screenshot: { width: dimensions.width, height: dimensions.height,
+      ...(payload?.region ? { region: payload.region } : {}),
+      scale_x: full.width / bounds.width, scale_y: full.height / bounds.height },
       mime: 'image/jpeg', data_url: `data:image/jpeg;base64,${jpeg.toString('base64')}` };
   }
   if (command === 'screenshot') return handleCollaborationBridge('computer_observe', payload);
@@ -1084,12 +1153,13 @@ async function handleCollaborationBridge(command, payload) {
   if (command === 'type') {
     await requireCurrentPageVersion(payload);
     const index = Number(payload.index);
-    const input = String(payload.text || '');
+    const input = payload.text;
+    if (typeof input !== 'string') throw new Error('Missing input text');
     if (!Number.isInteger(index) || index < 1 || index > COLLAB_MAX_ELEMENTS || input.length > 10000) throw new Error('Invalid type request');
     const observation = collaborationObservation;
     const target = await contents.executeJavaScript(`(() => {
       const entry = window.__crabCollabElements?.get(${index});
-      const el = entry?.el?.isConnected ? entry.el : document.querySelector('[data-crab-collab="${index}"]');
+      const el = entry?.el?.isConnected ? entry.el : null;
       if (!el) throw new Error('Element not found; observe again');
       const type = String(el.type || '').toLowerCase();
       const label = String(el.placeholder || el.getAttribute('aria-label') || el.name || '');
@@ -1097,7 +1167,10 @@ async function handleCollaborationBridge(command, payload) {
       if (!el.matches('input,textarea,[contenteditable]:not([contenteditable="false"])')) throw new Error('Not an editable field');
       const text = String(el.innerText || el.placeholder || el.getAttribute('aria-label') || el.title || el.name || '').trim().slice(0, 100);
       const fingerprint = [el.tagName, type, el.id, el.name, text].join('|').slice(0, 240);
+      if (fingerprint !== ${JSON.stringify(observation.elements.get(index))}) throw new Error('STALE_PAGE');
+      if (el.matches(':disabled') || el.readOnly) throw new Error('Field is disabled or read-only');
       el.focus();
+      if (!el.isConnected || el.getRootNode().activeElement !== el) throw new Error('FOCUS_LOST: observe again');
       const doc = el.ownerDocument || document;
       if (el.isContentEditable) {
         const range = doc.createRange();
@@ -1114,13 +1187,23 @@ async function handleCollaborationBridge(command, payload) {
         || comparableUrl(target.url) !== comparableUrl(contents.getURL()) || collaborationStopped) throw new Error('STALE_PAGE');
     collaborationAiDispatching = true;
     try {
-      if (input) contents.insertText(input);
+      if (input) await contents.insertText(input);
+      else contents.delete();
     } finally {
       collaborationAiDispatching = false;
+      if (collaborationObservation === observation) {
+        collaborationObservation = null;
+        collaborationPending.clear();
+      }
     }
-    collaborationObservation = null;
-    collaborationPending.clear();
-    return { typed: index, url: target.url, page_version: collaborationPageVersion };
+    // Compare inside the renderer; never send the field value back to the agent.
+    const verified = await contents.executeJavaScript(`(() => {
+      const el = window.__crabCollabElements?.get(${index})?.el;
+      if (!el?.isConnected) return false;
+      return (el.isContentEditable ? el.innerText : el.value) === ${JSON.stringify(input)};
+    })()`, true).catch(() => false);
+    if (!verified) return { status: 'failed', verified: false, reason: 'INPUT_UNVERIFIED: observe before retrying' };
+    return { typed: index, verified: true, url: target.url, page_version: collaborationPageVersion };
   }
   if (command === 'scroll') {
     await requireCurrentPageVersion(payload);
@@ -2194,52 +2277,15 @@ const LOADING_HTML = `<!DOCTYPE html>
   <div class="subtitle">正在启动，请稍候…</div>
 </body></html>`;
 
-// ── Kill existing process on port (cross-platform) ──
-function killExistingBackend() {
-  try {
-    if (isWin) {
-      // Windows: use netstat to find PID listening on PORT
-      const result = execSync(
-        `netstat -aon | findstr :${PORT} | findstr LISTENING`,
-        { encoding: 'utf-8', shell: 'cmd.exe', stdio: ['pipe', 'pipe', 'ignore'] }
-      );
-      const pids = new Set();
-      for (const line of result.trim().split('\n')) {
-        const parts = line.trim().split(/\s+/);
-        const pid = parts[parts.length - 1];
-        if (pid && /^\d+$/.test(pid)) pids.add(pid);
-      }
-      for (const pid of pids) {
-        try {
-          execSync(`taskkill /PID ${pid} /T /F`, { shell: 'cmd.exe', stdio: 'ignore' });
-          log(`Killed existing process ${pid}`);
-        } catch {}
-      }
-      // Brief wait for port release
-      if (pids.size > 0) {
-        const deadline = Date.now() + 3000;
-        while (Date.now() < deadline) {
-          try {
-            execSync(`netstat -aon | findstr :${PORT} | findstr LISTENING`,
-              { shell: 'cmd.exe', stdio: 'ignore' });
-          } catch { break; }
-        }
-      }
-    } else {
-      // macOS/Linux: use lsof
-      const result = execSync(`lsof -ti:${PORT} 2>/dev/null || true`, { encoding: 'utf-8' });
-      const pids = result.trim().split('\n').filter(Boolean);
-      for (const pid of pids) {
-        try { process.kill(Number(pid), 'SIGTERM'); log(`Killed existing process ${pid}`); } catch {}
-      }
-      if (pids.length > 0) {
-        const deadline = Date.now() + 3000;
-        while (Date.now() < deadline) {
-          try { execSync(`lsof -ti:${PORT} 2>/dev/null`); } catch { break; }
-        }
-      }
-    }
-  } catch {}
+// Never enumerate or terminate processes by port. On macOS lsof can block
+// indefinitely on a stalled volume, even when filtering TCP listeners.
+async function checkBackendPort(port) {
+  const net = require('node:net');
+  await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen({ host: '0.0.0.0', port, exclusive: true }, () => probe.close(resolve));
+  });
 }
 
 // ── Resolve binary path (cross-platform) ──
@@ -2257,10 +2303,10 @@ function startBackend() {
     const env = { ...process.env, PYTHONUNBUFFERED: '1', CRAB_COLLAB_BROWSER_PORT: String(collaborationBridgePort || ''), CRAB_COLLAB_BROWSER_TOKEN: collaborationBridgeToken };
 
     // Priority 1: crabagent CLI from PATH (fastest, most reliable)
-    const crabagentBin = resolvePath('crabagent');
+    const crabagentBin = app.isPackaged ? null : resolvePath('crabagent');
     if (crabagentBin && !app.isPackaged) {
       log(`Starting system crabagent: ${crabagentBin}`);
-      python = spawn(crabagentBin, ['--serve'], { stdio: 'pipe', env });
+      python = spawn(crabagentBin, ['--serve', '--port', String(PORT)], { stdio: 'pipe', env });
       python.on('error', (e) => { log(`System crabagent error: ${e.message}`); reject(e); });
       python.on('exit', (c) => log(`System crabagent exited (${c})`));
       python.stdout.on('data', (d) => d.toString().split('\n').filter(Boolean).forEach((l) => log(`[py] ${l}`)));
@@ -2288,7 +2334,7 @@ function startBackend() {
         env,
         ...(isWin ? { windowsHide: true } : {}),
       };
-      python = spawn(actualBin, ['--serve'], spawnOpts);
+      python = spawn(actualBin, ['--serve', '--port', String(PORT)], spawnOpts);
       python.on('error', (e) => { log(`Bundled backend error: ${e.message}`); reject(e); });
       python.on('exit', (c) => log(`Bundled backend exited (${c})`));
       python.stdout.on('data', (d) => d.toString().split('\n').filter(Boolean).forEach((l) => log(`[py] ${l}`)));
@@ -2299,7 +2345,7 @@ function startBackend() {
     // Priority 3: python3 -m crabagent.cli
     const pythonBin = resolvePath(isWin ? 'python' : 'python3') || (isWin ? 'python' : 'python3');
     log(`Fallback to python3: ${pythonBin}`);
-    python = spawn(pythonBin, ['-m', 'crabagent.cli', '--serve'], { stdio: 'pipe', env });
+    python = spawn(pythonBin, ['-m', 'crabagent.cli', '--serve', '--port', String(PORT)], { stdio: 'pipe', env });
     python.on('error', (e) => { log(`Python backend error: ${e.message}`); reject(e); });
     python.on('exit', (c) => log(`Python backend exited (${c})`));
     python.stdout.on('data', (d) => d.toString().split('\n').filter(Boolean).forEach((l) => log(`[py] ${l}`)));
@@ -2312,8 +2358,15 @@ function waitForServer(maxWait = 60000) {
   return new Promise((resolve, reject) => {
     const t0 = Date.now();
     function check() {
-      http.get(`${BACKEND_URL}/health`, (r) => { if (r.statusCode === 200) resolve(); else retry(); })
-        .on('error', retry);
+      if (python && (python.exitCode != null || python.signalCode != null)) {
+        return reject(new Error('Backend exited before becoming ready'));
+      }
+      const req = http.get(`${BACKEND_URL}/health`, (r) => {
+        r.resume();
+        if (r.statusCode === 200) resolve(); else retry();
+      });
+      req.setTimeout(2000, () => req.destroy(new Error('Health check timeout')));
+      req.once('error', retry);
       function retry() { if (Date.now() - t0 > maxWait) reject(new Error('Timeout')); else setTimeout(check, 500); }
     }
     check();
@@ -3253,7 +3306,7 @@ app.whenReady().then(async () => {
     });
   }
   rotateLogIfNeeded();
-  if (!DIAG) killExistingBackend();
+  log(`Desktop startup: port=${PORT}`);
   await startCollaborationBridge();
 
   // Clear browser cache on each launch (prevents stale JS/CSS after updates)
@@ -3264,7 +3317,8 @@ app.whenReady().then(async () => {
   createWindow();
   createTray();
 
-  // Start backend in background
+  // Show the window before readiness checks; never attach to an unrelated server.
+  await checkBackendPort(PORT);
   await startBackend();
   log('Waiting for backend...');
   await waitForServer();
@@ -3288,7 +3342,12 @@ app.whenReady().then(async () => {
   });
 }).catch((e) => {
   log(`Error: ${e.message}`);
-  // Don't quit — window is already visible
+  const detail = e.code === 'EADDRINUSE'
+    ? `端口 ${PORT} 正被其他服务使用。为保护正在运行的任务，未关闭该服务。请先退出占用端口的服务，再启动桌面端。`
+    : `启动失败：${e.message}\n日志：${LOG_PATH}`;
+  dialog.showErrorBox('CrabAgent 启动失败', detail);
+  forceQuit = true;
+  app.quit();
 });
 
 app.on('window-all-closed', () => {

@@ -19,6 +19,15 @@ struct DesktopView: View {
     @State private var detailTarget: DetailTarget?
     @State private var confirmTarget: ConfirmTarget?
     @State private var sessionTarget: SessionTarget?
+    @State private var meetingTarget: MeetingTarget?
+    @State private var meetings: [DesktopMeeting] = []
+    @State private var loadingMeetings = false
+    @State private var meetingsError: String?
+    @State private var showNewMeeting = false
+    @State private var personalAppTarget: PersonalAppTarget?
+    @State private var personalApps: [DesktopPersonalAppSummary] = []
+    @State private var loadingPersonalApps = false
+    @State private var personalAppsError: String?
     @State private var deepLinkNotice: String?
     @State private var segment: Segment = .tasks
     @State private var showAllDoneTasks = false
@@ -27,8 +36,20 @@ struct DesktopView: View {
     @State private var lockingCurtain = false
 
     private enum Segment: String, CaseIterable, Identifiable {
-        case tasks, sessions
+        case tasks, sessions, meetings, apps
         var id: Self { self }
+    }
+
+    private struct PersonalAppTarget: Identifiable, Hashable {
+        let desktopID: UUID?
+        let app: DesktopPersonalAppSummary
+        var id: String { "\(desktopID?.uuidString ?? "legacy")-\(app.id)" }
+    }
+
+    private struct MeetingTarget: Identifiable, Hashable {
+        let desktopID: UUID?
+        let meeting: DesktopMeeting
+        var id: String { "\(desktopID?.uuidString ?? "legacy")-\(meeting.id)" }
     }
 
     private struct SessionTarget: Identifiable, Hashable {
@@ -170,6 +191,18 @@ struct DesktopView: View {
             .navigationDestination(item: $sessionTarget) { target in
                 DesktopSessionView(session: target.session, desktopID: target.desktopID)
             }
+            .navigationDestination(item: $meetingTarget) { target in
+                DesktopMeetingDetailView(meeting: target.meeting, desktopID: target.desktopID)
+            }
+            .navigationDestination(item: $personalAppTarget) { target in
+                DesktopPersonalAppDetailView(summary: target.app, desktopID: target.desktopID)
+            }
+            .sheet(isPresented: $showNewMeeting) {
+                NewDesktopMeetingSheet(desktopID: activeDesktopID) { created in
+                    meetings.insert(created, at: 0)
+                    meetingTarget = MeetingTarget(desktopID: activeDesktopID, meeting: created)
+                }
+            }
             .sheet(item: $confirmTarget) { target in
                 RequestDecisionSheet(request: target.request) { decision, answer in
                     await decide(target.request, desktopID: target.desktopID, decision: decision, answer: answer)
@@ -222,6 +255,14 @@ struct DesktopView: View {
             .task(id: pendingNavigation?.token) {
                 await handlePendingNavigationIfNeeded()
             }
+            .task(id: "\(segment.rawValue)-\(activeDesktopID?.uuidString ?? "legacy")") {
+                guard isPaired, link.config != nil else { return }
+                if segment == .meetings {
+                    await loadMeetings()
+                } else if segment == .apps {
+                    await loadPersonalApps()
+                }
+            }
             .refreshable {
                 if link.config != nil {
                     async let inactive: Void = model.desktops.refreshInactiveDesktops(force: true)
@@ -230,6 +271,11 @@ struct DesktopView: View {
                         await link.probe()
                     }
                     await link.refresh(force: true)
+                    if segment == .meetings {
+                        await loadMeetings()
+                    } else if segment == .apps {
+                        await loadPersonalApps()
+                    }
                     _ = await inactive
                     syncDesktopWidgetSnapshot()
                     if link.reachability != .reachable {
@@ -345,6 +391,8 @@ struct DesktopView: View {
                 Picker("视图", selection: $segment) {
                     Text(runningTasks.isEmpty ? "任务" : "任务 (\(runningTasks.count))").tag(Segment.tasks)
                     Text(link.sessions.isEmpty ? "会话" : "会话 (\(link.sessions.count))").tag(Segment.sessions)
+                    Text(meetings.isEmpty ? "会议" : "会议 (\(meetings.count))").tag(Segment.meetings)
+                    Text(personalApps.isEmpty ? "应用" : "应用 (\(personalApps.count))").tag(Segment.apps)
                 }
                 .pickerStyle(.segmented)
                 .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
@@ -356,6 +404,10 @@ struct DesktopView: View {
                 tasksContent
             case .sessions:
                 sessionsContent
+            case .meetings:
+                meetingsContent
+            case .apps:
+                personalAppsContent
             }
         }
     }
@@ -749,6 +801,213 @@ struct DesktopView: View {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: Personal Apps (V2 Lightweight Mobile Consumer)
+
+    @ViewBuilder
+    private var personalAppsContent: some View {
+        if let personalAppsError {
+            Section {
+                HStack {
+                    Label(personalAppsError, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("重试") { _Concurrency.Task { await loadPersonalApps() } }
+                        .font(.caption.weight(.semibold))
+                }
+            }
+        }
+        if loadingPersonalApps && personalApps.isEmpty {
+            Section {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载个人应用…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            }
+        } else if personalApps.isEmpty {
+            Section {
+                ContentUnavailableView(
+                    "暂无个人应用",
+                    systemImage: "square.grid.2x2",
+                    description: Text("在桌面端「工作台 → 个人应用」创建应用（如家庭车辆、经营助手）后，手机可随时查看记录、快捷录入并确认受控动作。")
+                )
+            }
+        } else {
+            Section {
+                ForEach(personalApps) { app in
+                    Button {
+                        personalAppTarget = PersonalAppTarget(desktopID: activeDesktopID, app: app)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "square.grid.2x2.fill")
+                                .font(.body)
+                                .foregroundStyle(.teal)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text("查看记录 · 快捷录入 · 确认动作")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                Text("个人应用 · \(personalApps.count)")
+            }
+        }
+    }
+
+    private func loadPersonalApps() async {
+        guard link.config != nil else { return }
+        loadingPersonalApps = true
+        defer { loadingPersonalApps = false }
+        personalAppsError = nil
+        do {
+            personalApps = try await link.fetchPersonalApps()
+        } catch {
+            personalAppsError = error.localizedDescription
+        }
+    }
+
+    // MARK: Meetings
+
+    @ViewBuilder
+    private var meetingsContent: some View {
+        if let meetingsError {
+            Section {
+                HStack {
+                    Label(meetingsError, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("重试") { _Concurrency.Task { await loadMeetings() } }
+                        .font(.caption.weight(.semibold))
+                }
+            }
+        }
+        if loadingMeetings && meetings.isEmpty {
+            Section {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载桌面会议记录…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            }
+        } else if meetings.isEmpty {
+            Section {
+                ContentUnavailableView {
+                    Label("暂无桌面会议", systemImage: "person.3")
+                } description: {
+                    Text("在桌面端或手机「语音速记 → 会议记录」同步后，会议纪要与行动项会显示在这里。")
+                } actions: {
+                    Button("新建桌面会议") { showNewMeeting = true }
+                        .buttonStyle(.bordered)
+                }
+            }
+        } else {
+            Section {
+                ForEach(meetings) { m in
+                    Button {
+                        meetingTarget = MeetingTarget(desktopID: activeDesktopID, meeting: m)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: m.hasMinutes ? "doc.text.fill" : "waveform")
+                                .font(.body)
+                                .foregroundStyle(m.hasMinutes ? .teal : .secondary)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(m.displayTitle)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(m.templateDisplayName)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.teal.opacity(0.12), in: Capsule())
+                                        .foregroundStyle(.teal)
+                                    if let dur = m.formattedDuration {
+                                        Text(dur)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if m.hasMinutes {
+                                        Text("已出纪要")
+                                            .font(.caption2)
+                                            .foregroundStyle(.green)
+                                    } else {
+                                        Text("\(m.noteCount) 条记录")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            _Concurrency.Task { await deleteMeeting(m) }
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                }
+                Button {
+                    showNewMeeting = true
+                } label: {
+                    Label("新建桌面会议", systemImage: "plus.circle")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.teal)
+                }
+            } header: {
+                Text("桌面会议 · \(meetings.count)")
+            }
+        }
+    }
+
+    private func loadMeetings() async {
+        guard link.config != nil else { return }
+        loadingMeetings = true
+        defer { loadingMeetings = false }
+        meetingsError = nil
+        do {
+            let resp = try await link.fetchMeetings(limit: 50)
+            meetings = resp.meetings
+        } catch {
+            meetingsError = error.localizedDescription
+        }
+    }
+
+    private func deleteMeeting(_ meeting: DesktopMeeting) async {
+        do {
+            try await link.deleteMeeting(id: meeting.id)
+            meetings.removeAll { $0.id == meeting.id }
+        } catch {
+            meetingsError = error.localizedDescription
         }
     }
 

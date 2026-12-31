@@ -78,9 +78,10 @@ private final class MarkdownRenderCache {
 /// and horizontally scrollable GFM tables.
 struct MarkdownMessageView: View, Equatable {
     let text: String
+    var desktopLink: DesktopLink? = nil
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.text == rhs.text
+        lhs.text == rhs.text && (lhs.desktopLink === rhs.desktopLink)
     }
 
     var body: some View {
@@ -100,7 +101,7 @@ struct MarkdownMessageView: View, Equatable {
         switch block {
         case .heading(let level, _):
             return level <= 2 ? 16 : 12
-        case .table, .codeBlock:
+        case .table, .codeBlock, .image:
             return 12
         case .thematicBreak:
             return 14
@@ -112,7 +113,7 @@ struct MarkdownMessageView: View, Equatable {
         case .paragraph:
             switch prev {
             case .heading: return 6
-            case .table, .codeBlock, .blockquote: return 12
+            case .table, .codeBlock, .blockquote, .image: return 12
             default: return 12
             }
         }
@@ -183,14 +184,35 @@ struct MarkdownMessageView: View, Equatable {
             }
             .padding(.vertical, 2)
 
-        case .codeBlock(let language, let code, _):
-            CodeBlockCard(language: language, code: code)
+        case .codeBlock(let language, let code, let closed):
+            renderCodeBlock(language: language, code: code, closed: closed)
 
         case .table(let headers, let rows):
             TableCard(headers: headers, rows: rows)
 
+        case .image(let alt, let url):
+            MarkdownImageBlockView(alt: alt, urlString: url, desktopLink: desktopLink)
+
         case .thematicBreak:
             Divider().padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func renderCodeBlock(language: String?, code: String, closed: Bool) -> some View {
+        switch language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "crab-chart":
+            CrabChartBlockView(source: code, closed: closed)
+        case "crab-kpi":
+            CrabKpiBlockView(source: code, closed: closed)
+        case "crab-table":
+            CrabTableBlockView(source: code, closed: closed)
+        case "crab-timeline":
+            CrabTimelineBlockView(source: code, closed: closed)
+        case "mermaid":
+            MermaidBlockView(code: code, closed: closed)
+        default:
+            CodeBlockCard(language: language, code: code)
         }
     }
 

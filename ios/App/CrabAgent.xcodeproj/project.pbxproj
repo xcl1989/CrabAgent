@@ -28,8 +28,10 @@
 		2BA6022032CB2F7A48F62FCF /* WorkStore in Frameworks */ = {isa = PBXBuildFile; productRef = D9430B8E84C45BB329407D27 /* WorkStore */; };
 		2FBF030969DBE4268FF78193 /* SystemContacts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 025B2ECB5FE2E5B0B82AD021 /* SystemContacts.swift */; };
 		397DC659D0D7B8ABFAB4D4DC /* ConversationListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E571A4D33739501421BA811 /* ConversationListView.swift */; };
+		3A7A0EC5A36183AB0F8B4FF0 /* DesktopSessionComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = E770B5BCCEDB7F1530514B7B /* DesktopSessionComponents.swift */; };
 		3E8E99139FA926537869E8F8 /* DiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3273DEDB3982A194DE2077 /* DiagnosticsView.swift */; };
 		41469361A733E7763855F665 /* NotificationRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */; };
+		41D11A5E226F85CC89DF35D2 /* DesktopPersonalAppsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82F2A660728D1A02A916882C /* DesktopPersonalAppsView.swift */; };
 		422D5732B69D912C7844E885 /* AssistantIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F2834A921C34009F6CB124D /* AssistantIntents.swift */; };
 		42587852CC891B57731FE350 /* AgentCore in Frameworks */ = {isa = PBXBuildFile; productRef = 4FD56BFC3DFF22FDE3413368 /* AgentCore */; };
 		44291C31198C3FF1515BAD59 /* DesktopTaskActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE9D8C6B4C985340B17A6864 /* DesktopTaskActivityAttributes.swift */; };
@@ -65,6 +67,7 @@
 		A874E4E7532707934AFEFEA2 /* SkillScriptTrustStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82C09B113F7D109D0A36403E /* SkillScriptTrustStoreTests.swift */; };
 		AC83DFF75B00911898DB5F72 /* ShareOpenPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */; };
 		ADE2F3E06EE3552A264446BE /* PythonScriptRunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B38BFB2EEF695F08C3E0C665 /* PythonScriptRunnerTests.swift */; };
+		AFE21DD59A3883A79382A41F /* RichVisualizationViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA69F7208F3D5BB354EE7489 /* RichVisualizationViews.swift */; };
 		B26E2877614F17E5059FD480 /* VoiceRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 934FCADB5E04BFE74A4714BA /* VoiceRecorder.swift */; };
 		B514F0C940EEED4168CF050C /* SkillScriptTrustStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F5D0FC2658916726734AFD5 /* SkillScriptTrustStore.swift */; };
 		B61AA0CA1C53E71B04C98FC6 /* UsageStatsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64963A9295BDCD8735172685 /* UsageStatsView.swift */; };
@@ -74,8 +77,10 @@
 		BD5FE39EC49C085823036B48 /* VoiceRecordingActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77D88111F59F05E058F5D4D7 /* VoiceRecordingActivityAttributes.swift */; };
 		C578BFFDF2481EA4C6D1D78A /* DesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB17B13A058B622F24792671 /* DesktopView.swift */; };
 		CC2FD1818F780A0055C5A642 /* SuggestionCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8303483F6F243A4661209332 /* SuggestionCenter.swift */; };
+		CE93AA717C30E5B84BAA1598 /* DesktopMeetingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 253CFB83B6CA55AD1926836A /* DesktopMeetingsView.swift */; };
 		D3F5C6409B84F0DA77F67572 /* VoiceRecordingActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77D88111F59F05E058F5D4D7 /* VoiceRecordingActivityAttributes.swift */; };
 		D58408F96823F46503816484 /* CrabAgentUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71DF36E8CFB0A4F0255566F1 /* CrabAgentUITests.swift */; };
+		D68832A4FC9C622A55B70084 /* OnDeviceFoundationTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42979F9C0D17B53973B78D99 /* OnDeviceFoundationTransport.swift */; };
 		D726B20A50929F934B84B599 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4D21CB71C53E1ED5DC91661 /* SettingsView.swift */; };
 		D7EF42C1C574DDEC8237D032 /* Python.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = FC510478183C28907325B3BA /* Python.xcframework */; };
 		DFDDC900064C69A42426D34B /* SkillsPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FAD13929B331C3FE871003A /* SkillsPanelView.swift */; };
@@ -86,11 +91,14 @@
 		EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */; };
 		EF361B499093ECCB99EFBB61 /* OfficePreviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0C7AC44DAC6ECD837874E38 /* OfficePreviewSheet.swift */; };
 		F03BDDF42CE45C3DDC7A6EB2 /* ShareOpenPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */; };
+		F2A486313A69F9E4753101A9 /* DesktopMoltSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F32D6B091F32EEE02CCD6658 /* DesktopMoltSheet.swift */; };
 		F316FBC0732D8F9E6157206C /* SystemScheduleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F81E083C9097E7D9B69F2EE /* SystemScheduleTests.swift */; };
+		F420E6A64EDE33A98025CCDD /* TodayResumeCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5F334CDE24031C5B8FD4FF0 /* TodayResumeCard.swift */; };
 		F60FB221CDF7A778200D7F44 /* BackgroundRunManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78426D967D4D363347D04094 /* BackgroundRunManager.swift */; };
 		F6C1DB04110FF9DA75075B13 /* AgentCore in Frameworks */ = {isa = PBXBuildFile; productRef = C377350B4EFF8EFB0ED54373 /* AgentCore */; };
 		FB64DA71E579FF9E89D95160 /* SuggestionFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3B5488F5C8560AABF93E25F /* SuggestionFlow.swift */; };
 		FCD1ADBF317A1ED94CB314EB /* DesktopLinkFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7F4ADADBD39FDDD5BB56653 /* DesktopLinkFlow.swift */; };
+		FEAC61AE839DC20F53D6DDBE /* SnapOrganizeSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3E948AA36C2469D2C509A93 /* SnapOrganizeSheet.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -163,11 +171,13 @@
 		1975DA798B56D216D1D4FDB5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		1CB0C162CD2991F340BDBF4A /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		1FFE86220E9453E5EE1EC4B1 /* CrabAgentApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrabAgentApp.swift; sourceTree = "<group>"; };
+		253CFB83B6CA55AD1926836A /* DesktopMeetingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopMeetingsView.swift; sourceTree = "<group>"; };
 		25641A72A422B280626AB033 /* catalog.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = catalog.json; sourceTree = "<group>"; };
 		273033B95F0601D7599C61F3 /* ArtifactPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactPanelView.swift; sourceTree = "<group>"; };
 		2E571A4D33739501421BA811 /* ConversationListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationListView.swift; sourceTree = "<group>"; };
 		2FAD13929B331C3FE871003A /* SkillsPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillsPanelView.swift; sourceTree = "<group>"; };
 		3F2834A921C34009F6CB124D /* AssistantIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantIntents.swift; sourceTree = "<group>"; };
+		42979F9C0D17B53973B78D99 /* OnDeviceFoundationTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDeviceFoundationTransport.swift; sourceTree = "<group>"; };
 		42A80EA1CEC70CCAC5A705C6 /* ShareInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInbox.swift; sourceTree = "<group>"; };
 		4756D3649270284399D73FED /* DesktopSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSettingsView.swift; sourceTree = "<group>"; };
 		4B1FE25ACCED172D4504493D /* TodayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayView.swift; sourceTree = "<group>"; };
@@ -193,6 +203,7 @@
 		80B8E46DB3B49260DB3312F4 /* AssistantIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantIdentity.swift; sourceTree = "<group>"; };
 		822C06260ABF820CE03A5AF4 /* CrabAgentShare.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = CrabAgentShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		82C09B113F7D109D0A36403E /* SkillScriptTrustStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillScriptTrustStoreTests.swift; sourceTree = "<group>"; };
+		82F2A660728D1A02A916882C /* DesktopPersonalAppsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPersonalAppsView.swift; sourceTree = "<group>"; };
 		8303483F6F243A4661209332 /* SuggestionCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionCenter.swift; sourceTree = "<group>"; };
 		8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationRouter.swift; sourceTree = "<group>"; };
 		8EA65F7D17A8963CEB0C93A7 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
@@ -212,6 +223,7 @@
 		B2C99FDD51CA7E497691226D /* DesktopTaskLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopTaskLiveActivity.swift; sourceTree = "<group>"; };
 		B38BFB2EEF695F08C3E0C665 /* PythonScriptRunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PythonScriptRunnerTests.swift; sourceTree = "<group>"; };
 		B3B5488F5C8560AABF93E25F /* SuggestionFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionFlow.swift; sourceTree = "<group>"; };
+		B3E948AA36C2469D2C509A93 /* SnapOrganizeSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapOrganizeSheet.swift; sourceTree = "<group>"; };
 		BAA252F1BE2BFD4BEBFEDD62 /* CrabAgentShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CrabAgentShare.entitlements; sourceTree = "<group>"; };
 		C0C7AC44DAC6ECD837874E38 /* OfficePreviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfficePreviewSheet.swift; sourceTree = "<group>"; };
 		C707F2B34AAB8E424545E097 /* QuickLookPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookPreview.swift; sourceTree = "<group>"; };
@@ -223,10 +235,14 @@
 		DC0B33D8F37072D522BA4255 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		E0FF0E7F920DD3D3EBB8A4A9 /* VoiceRecordingLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceRecordingLiveActivity.swift; sourceTree = "<group>"; };
 		E4E0376BE419C88983B1CD14 /* ShareOpenPreference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareOpenPreference.swift; sourceTree = "<group>"; };
+		E770B5BCCEDB7F1530514B7B /* DesktopSessionComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSessionComponents.swift; sourceTree = "<group>"; };
 		E8254BE459657A0A4D2728AB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		F32D6B091F32EEE02CCD6658 /* DesktopMoltSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopMoltSheet.swift; sourceTree = "<group>"; };
 		F3EB81655E5E35C3B7C035F7 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		F5F334CDE24031C5B8FD4FF0 /* TodayResumeCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayResumeCard.swift; sourceTree = "<group>"; };
 		F7F4ADADBD39FDDD5BB56653 /* DesktopLinkFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLinkFlow.swift; sourceTree = "<group>"; };
 		F80C2AFDC118765627F0D1F1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		FA69F7208F3D5BB354EE7489 /* RichVisualizationViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichVisualizationViews.swift; sourceTree = "<group>"; };
 		FB17B13A058B622F24792671 /* DesktopView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopView.swift; sourceTree = "<group>"; };
 		FC510478183C28907325B3BA /* Python.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Python.xcframework; sourceTree = "<group>"; };
 		FE9D8C6B4C985340B17A6864 /* DesktopTaskActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopTaskActivityAttributes.swift; sourceTree = "<group>"; };
@@ -284,6 +300,10 @@
 				7AC669A55826B6493C565382 /* CrabAgent.entitlements */,
 				1FFE86220E9453E5EE1EC4B1 /* CrabAgentApp.swift */,
 				A7BD5D1651D23E0DCEEF0F1B /* DesktopHandoffSheet.swift */,
+				253CFB83B6CA55AD1926836A /* DesktopMeetingsView.swift */,
+				F32D6B091F32EEE02CCD6658 /* DesktopMoltSheet.swift */,
+				82F2A660728D1A02A916882C /* DesktopPersonalAppsView.swift */,
+				E770B5BCCEDB7F1530514B7B /* DesktopSessionComponents.swift */,
 				56059ED21A9475B0F7C20177 /* DesktopSessionView.swift */,
 				4756D3649270284399D73FED /* DesktopSettingsView.swift */,
 				972C52AC4309868994A39E34 /* DesktopTaskView.swift */,
@@ -297,6 +317,7 @@
 				70901F820D0E9DCB4C65C5B2 /* NotesPanelView.swift */,
 				8BA352D27DB41958E8D6E347 /* NotificationRouter.swift */,
 				C0C7AC44DAC6ECD837874E38 /* OfficePreviewSheet.swift */,
+				42979F9C0D17B53973B78D99 /* OnDeviceFoundationTransport.swift */,
 				AAC851E0251EBA05A554C778 /* OpenInInbox.swift */,
 				155E74DE48E9A698F6E2894D /* PairingView.swift */,
 				12024143B2121CD45F3315B5 /* PrivacyInfo.xcprivacy */,
@@ -304,17 +325,20 @@
 				10DAFFDDD1BB04850CC02FDE /* ProviderSettingsView.swift */,
 				5C04F06A8784AAED0A2F2FA5 /* PythonScriptRunner.swift */,
 				C707F2B34AAB8E424545E097 /* QuickLookPreview.swift */,
+				FA69F7208F3D5BB354EE7489 /* RichVisualizationViews.swift */,
 				8EA65F7D17A8963CEB0C93A7 /* RootView.swift */,
 				D7783324C2A9C27F834CFCAC /* SearchView.swift */,
 				A4D21CB71C53E1ED5DC91661 /* SettingsView.swift */,
 				8F5D0FC2658916726734AFD5 /* SkillScriptTrustStore.swift */,
 				2FAD13929B331C3FE871003A /* SkillsPanelView.swift */,
+				B3E948AA36C2469D2C509A93 /* SnapOrganizeSheet.swift */,
 				64047E79FCA856344EF2F4BF /* SpotlightIndexer.swift */,
 				8303483F6F243A4661209332 /* SuggestionCenter.swift */,
 				025B2ECB5FE2E5B0B82AD021 /* SystemContacts.swift */,
 				9956AFC64B8314C709C20002 /* SystemLocation.swift */,
 				5FCA08565D10EE24B8021EDD /* SystemSchedule.swift */,
 				75DAE358302B22ABE9E7ACAB /* Theme.swift */,
+				F5F334CDE24031C5B8FD4FF0 /* TodayResumeCard.swift */,
 				4B1FE25ACCED172D4504493D /* TodayView.swift */,
 				64963A9295BDCD8735172685 /* UsageStatsView.swift */,
 				9ABB02F05DC778B334C9DBAE /* VoiceNoteSheet.swift */,
@@ -663,6 +687,10 @@
 				397DC659D0D7B8ABFAB4D4DC /* ConversationListView.swift in Sources */,
 				566EC2646B2B0D78F31A3C1B /* CrabAgentApp.swift in Sources */,
 				4816F04734288AA5F32D9550 /* DesktopHandoffSheet.swift in Sources */,
+				CE93AA717C30E5B84BAA1598 /* DesktopMeetingsView.swift in Sources */,
+				F2A486313A69F9E4753101A9 /* DesktopMoltSheet.swift in Sources */,
+				41D11A5E226F85CC89DF35D2 /* DesktopPersonalAppsView.swift in Sources */,
+				3A7A0EC5A36183AB0F8B4FF0 /* DesktopSessionComponents.swift in Sources */,
 				22C7CAC2F5DF4E683900AF2F /* DesktopSessionView.swift in Sources */,
 				5CECE5BFCD7E621EDFEB5760 /* DesktopSettingsView.swift in Sources */,
 				9195E2CDE11AB60AF69D397F /* DesktopTaskActivityAttributes.swift in Sources */,
@@ -676,12 +704,14 @@
 				11F38A12B9CF8D30185727DB /* NotesPanelView.swift in Sources */,
 				41469361A733E7763855F665 /* NotificationRouter.swift in Sources */,
 				EF361B499093ECCB99EFBB61 /* OfficePreviewSheet.swift in Sources */,
+				D68832A4FC9C622A55B70084 /* OnDeviceFoundationTransport.swift in Sources */,
 				0078F811D3C71B79190C75A0 /* OpenInInbox.swift in Sources */,
 				E0926D54624496AD12A1968D /* PairingView.swift in Sources */,
 				7CC42779E409D284F64DDAFA /* ProfileView.swift in Sources */,
 				EEBDE913DAEEB65B3FB80D93 /* ProviderSettingsView.swift in Sources */,
 				113A1EF751835D137FC401DD /* PythonScriptRunner.swift in Sources */,
 				047F6D91DA474F9C3889B608 /* QuickLookPreview.swift in Sources */,
+				AFE21DD59A3883A79382A41F /* RichVisualizationViews.swift in Sources */,
 				7ABC509570C4F3B71D3DDBA4 /* RootView.swift in Sources */,
 				7452A01E881AB4CA98FBCDB7 /* SearchView.swift in Sources */,
 				D726B20A50929F934B84B599 /* SettingsView.swift in Sources */,
@@ -689,12 +719,14 @@
 				AC83DFF75B00911898DB5F72 /* ShareOpenPreference.swift in Sources */,
 				B514F0C940EEED4168CF050C /* SkillScriptTrustStore.swift in Sources */,
 				DFDDC900064C69A42426D34B /* SkillsPanelView.swift in Sources */,
+				FEAC61AE839DC20F53D6DDBE /* SnapOrganizeSheet.swift in Sources */,
 				4B77215141AA560AE07E6B97 /* SpotlightIndexer.swift in Sources */,
 				CC2FD1818F780A0055C5A642 /* SuggestionCenter.swift in Sources */,
 				2FBF030969DBE4268FF78193 /* SystemContacts.swift in Sources */,
 				8D017BD78D8DAECDBF66AFC6 /* SystemLocation.swift in Sources */,
 				E29464C8463A111D344BB2F3 /* SystemSchedule.swift in Sources */,
 				9D4CD36763DBA40B81556B28 /* Theme.swift in Sources */,
+				F420E6A64EDE33A98025CCDD /* TodayResumeCard.swift in Sources */,
 				0B71DF024E270E242083A26A /* TodayView.swift in Sources */,
 				B61AA0CA1C53E71B04C98FC6 /* UsageStatsView.swift in Sources */,
 				9B1BBAEC7DE6FDBAEAE355B2 /* VoiceNoteSheet.swift in Sources */,
@@ -864,7 +896,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.22.8;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -1033,7 +1065,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.22.8;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";

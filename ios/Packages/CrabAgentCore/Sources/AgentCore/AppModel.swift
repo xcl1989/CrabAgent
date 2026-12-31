@@ -541,8 +541,54 @@ public final class AppModel {
         return summary
     }
 
-    /// Shared by memory extraction and briefings: same provider, same headers.
-    public func makeTextTransport() -> (any TextCompletionTransport)? {
+    /// Routing policy for Apple's on-device FoundationModels (`SystemLanguageModel`)
+    /// across lightweight side passes (voice note structuring, document digest,
+    /// auto-archive, memory extraction, briefings).
+    public enum OnDeviceModelPolicy: String, CaseIterable, Identifiable, Sendable {
+        /// Use cloud when configured; fall back to on-device when offline or unconfigured.
+        case fallback
+        /// Prefer on-device first (free, offline, zero outbound privacy); fall back to cloud on error.
+        case preferOnDevice
+        /// Never invoke the on-device language model.
+        case disabled
+
+        public var id: String { rawValue }
+
+        public var displayName: String {
+            switch self {
+            case .fallback: return "离线/未配置时兜底"
+            case .preferOnDevice: return "轻量整理优先端侧"
+            case .disabled: return "关闭"
+            }
+        }
+
+        public var subtitle: String {
+            switch self {
+            case .fallback: return "云端优先；没配 API Key 或断网时自动切到本机模型。"
+            case .preferOnDevice: return "语音速记结构化、分享结论、归档优先走本机零费用模型，失败再回落云端。"
+            case .disabled: return "所有整理任务仅使用云端模型。"
+            }
+        }
+    }
+
+    private static let onDevicePolicyDefaultsKey = "com.crabagent.ios.onDeviceModelPolicy"
+
+    /// Injectable factory returning an on-device `TextCompletionTransport`
+    /// (wired in the App target to Apple's `FoundationModels` on iOS 26+).
+    public var onDeviceTextTransportProvider: (@Sendable () -> (any TextCompletionTransport)?)?
+
+    /// User-selected routing policy for on-device side-pass inference.
+    public var onDeviceModelPolicy: OnDeviceModelPolicy = {
+        let raw = UserDefaults.standard.string(forKey: "com.crabagent.ios.onDeviceModelPolicy") ?? ""
+        return OnDeviceModelPolicy(rawValue: raw) ?? .fallback
+    }() {
+        didSet {
+            UserDefaults.standard.set(onDeviceModelPolicy.rawValue, forKey: Self.onDevicePolicyDefaultsKey)
+        }
+    }
+
+    /// Cloud-only non-streaming transport (without on-device wrapping).
+    public func makeCloudTextTransport() -> (any TextCompletionTransport)? {
         guard let (instance, entry) = configuredProvider(), let secret = providers.secret(for: instance) else { return nil }
         guard let baseURL = URL(string: instance.resolvedBaseURL(catalog: catalog)) else { return nil }
         let cfg = HTTPTextTransport.Config(
@@ -553,6 +599,27 @@ public final class AppModel {
             return AnthropicTextTransport(config: cfg)
         }
         return HTTPTextTransport(config: cfg)
+    }
+
+    /// Shared by memory extraction, voice structuring, document digest, auto-archive,
+    /// and briefings. Composes cloud and on-device transports per `onDeviceModelPolicy`.
+    public func makeTextTransport() -> (any TextCompletionTransport)? {
+        let cloud = makeCloudTextTransport()
+        let onDevice = (onDeviceModelPolicy == .disabled) ? nil : onDeviceTextTransportProvider?()
+        switch onDeviceModelPolicy {
+        case .disabled:
+            return cloud
+        case .fallback:
+            if let cloud, let onDevice {
+                return FallbackTextTransport(primary: cloud, fallback: onDevice)
+            }
+            return cloud ?? onDevice
+        case .preferOnDevice:
+            if let onDevice, let cloud {
+                return FallbackTextTransport(primary: onDevice, fallback: cloud)
+            }
+            return onDevice ?? cloud
+        }
     }
 
     // MARK: - Multimodal image staging (Phase 1.3)
@@ -1082,6 +1149,26 @@ public final class AppModel {
         }
         _ = try? await work.commit(ConversationMutations.recordArtifact(
             artifact, taskTitle: "周报：\(filename)", conversationID: convID, now: .now
+        ))
+        conversationsRevision &+= 1
+        return artifact
+    }
+
+    /// Persist a structured JSON artifact (e.g., from "拍一拍整理" receipt capture)
+    /// into the local ArtifactStore so it shows up in "我的 → 成果" and can be shared.
+    @discardableResult
+    public func saveArtifactJSON(filename: String, jsonContent: String) async -> Artifact? {
+        let convID = activeConversationID ?? activeConversations.first?.id ?? "captures"
+        let taskID = "\(convID):capture-\(UUID().uuidString.lowercased())"
+        let store = ArtifactStore(root: container.supportDirectory)
+        guard let artifact = try? store.write(
+            conversationID: convID, taskID: taskID, executionID: "capture",
+            filename: filename, format: "json", content: jsonContent
+        ) else {
+            return nil
+        }
+        _ = try? await work.commit(ConversationMutations.recordArtifact(
+            artifact, taskTitle: "票据：\(filename)", conversationID: convID, now: .now
         ))
         conversationsRevision &+= 1
         return artifact

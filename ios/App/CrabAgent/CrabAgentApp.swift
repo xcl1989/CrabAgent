@@ -89,6 +89,8 @@ struct CrabAgentApp: App {
         // where ios/scripts/prepare_python.sh has run; without it the
         // `run_skill_script` tool is simply not offered.
         appModel.scriptRunner = Self.makeScriptRunner()
+        // On-device Apple FoundationModels for offline / zero-cost side passes.
+        appModel.onDeviceTextTransportProvider = { OnDeviceFoundationTransport.makeIfAvailable() }
         #if DEBUG
         let suggestionCenter = SuggestionCenter(defaults: testRoot.flatMap { UserDefaults(suiteName: $0.lastPathComponent) } ?? .standard)
         #else

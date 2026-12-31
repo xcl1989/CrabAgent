@@ -3,18 +3,22 @@ import {
   AlertCircle,
   Bookmark,
   Brain,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronDown,
   Clock,
   Download,
   FileText,
+  HelpCircle,
   History,
+  Lightbulb,
   Loader2,
   MessageSquare,
   Mic,
   MicOff,
   Pause,
+  Pencil,
   Play,
   Plus,
   Search,
@@ -25,6 +29,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  User,
   Users,
   Volume2,
   VolumeX,
@@ -65,6 +70,157 @@ const TAG_META: Record<Exclude<MeetingTag, "">, { label: string; tone: string }>
   question: { label: "疑问", tone: "bg-[var(--warning-bg,var(--bg-tertiary))] text-[var(--warning,#e5a93c)] border-[var(--border)]" },
   highlight: { label: "重点", tone: "bg-purple-500/10 text-purple-400 border-purple-500/25" },
 };
+
+const PRIORITY_META: Record<string, { label: string; tone: string }> = {
+  high: {
+    label: "高优先级",
+    tone: "bg-[var(--danger-bg)] text-[var(--danger)] border-[var(--danger)]/25",
+  },
+  medium: {
+    label: "中优先级",
+    tone: "bg-[var(--warning-bg,var(--bg-tertiary))] text-[var(--warning,#c98a1c)] border-[var(--border)]",
+  },
+  low: {
+    label: "低优先级",
+    tone: "bg-[var(--bg-tertiary)] text-[var(--text-tertiary)] border-[var(--border-subtle)]",
+  },
+};
+
+function repairJsonText(text: string): string {
+  const n = text.length;
+  const out: string[] = [];
+  const stack: string[] = [];
+  let inStr = false;
+  let i = 0;
+
+  const nextNonWs = (pos: number): [number, string] => {
+    while (pos < n && " \t\r\n".includes(text[pos])) pos++;
+    return pos < n ? [pos, text[pos]] : [n, ""];
+  };
+
+  while (i < n) {
+    const ch = text[i];
+    if (!inStr) {
+      if (ch === '"') {
+        inStr = true;
+        out.push(ch);
+      } else if (ch === "{" || ch === "[") {
+        stack.push(ch);
+        out.push(ch);
+      } else if (ch === "}" || ch === "]") {
+        if (stack.length && ((ch === "}" && stack[stack.length - 1] === "{") || (ch === "]" && stack[stack.length - 1] === "["))) {
+          stack.pop();
+        }
+        out.push(ch);
+      } else {
+        out.push(ch);
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "\\") {
+      if (i + 1 < n && '"\\/bfnrtu'.includes(text[i + 1])) {
+        out.push(ch, text[i + 1]);
+        i += 2;
+      } else {
+        out.push("\\\\");
+        i++;
+      }
+      continue;
+    }
+    if (ch === "\n") { out.push("\\n"); i++; continue; }
+    if (ch === "\r") { out.push("\\r"); i++; continue; }
+    if (ch === "\t") { out.push("\\t"); i++; continue; }
+
+    if (ch === '"') {
+      const [j, nxt] = nextNonWs(i + 1);
+      let isClosing = false;
+      if (nxt === "" || nxt === "}" || nxt === "]") {
+        isClosing = true;
+      } else if (nxt === ":") {
+        isClosing = stack.length > 0 && stack[stack.length - 1] === "{";
+      } else if (nxt === ",") {
+        const [, afterComma] = nextNonWs(j + 1);
+        const top = stack[stack.length - 1];
+        if (top === "{") {
+          isClosing = afterComma === '"' || afterComma === "}" || afterComma === "";
+        } else if (top === "[") {
+          isClosing = '"[{]-tfn0123456789'.includes(afterComma) || afterComma === "";
+        } else {
+          isClosing = true;
+        }
+      }
+      if (isClosing) {
+        inStr = false;
+        out.push('"');
+      } else {
+        out.push('\\"');
+      }
+      i++;
+      continue;
+    }
+    out.push(ch);
+    i++;
+  }
+
+  if (inStr) out.push('"');
+  let repaired = out.join("").replace(/,\s*([}\]])/g, "$1").replace(/,\s*$/, "");
+  while (stack.length) {
+    const top = stack.pop();
+    repaired += top === "{" ? "}" : "]";
+  }
+  return repaired.replace(/,\s*([}\]])/g, "$1");
+}
+
+function repairMinutesIfNeeded(raw?: MeetingMinutes | null): MeetingMinutes {
+  if (!raw || typeof raw !== "object") return {};
+  const summary = typeof raw.summary === "string" ? raw.summary.trim() : "";
+  if (
+    summary &&
+    !(raw.decisions && raw.decisions.length) &&
+    !(raw.action_items && raw.action_items.length) &&
+    (summary.startsWith("{") || summary.startsWith("```")) &&
+    summary.includes('"summary"')
+  ) {
+    let body = summary.replace(/^```[a-zA-Z0-9_-]*\s*/, "").replace(/\s*```$/, "").trim();
+    const start = body.indexOf("{");
+    if (start >= 0) body = body.slice(start);
+    try {
+      const parsed = JSON.parse(repairJsonText(body)) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && typeof parsed.summary === "string") {
+        const toStrings = (v: unknown) =>
+          Array.isArray(v) ? v.map((x) => String(x ?? "").trim()).filter(Boolean) : [];
+        const rawItems = Array.isArray(parsed.action_items) ? parsed.action_items : [];
+        const items = rawItems
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+          .map((item, idx) => ({
+            id: String(item.id || `repaired-${idx}`),
+            title: String(item.title ?? "").trim(),
+            description: String(item.description ?? "").trim(),
+            assignee: String(item.assignee ?? "").trim(),
+            deadline: String(item.deadline ?? "").trim().slice(0, 10),
+            priority: (["high", "medium", "low"].includes(String(item.priority || "").toLowerCase())
+              ? String(item.priority).toLowerCase()
+              : "medium") as "high" | "medium" | "low",
+            checked: true,
+          }))
+          .filter((it) => it.title);
+        return {
+          ...raw,
+          summary: parsed.summary.trim(),
+          decisions: toStrings(parsed.decisions),
+          action_items: items,
+          open_questions: toStrings(parsed.open_questions),
+          highlights: toStrings(parsed.highlights),
+        };
+      }
+    } catch {
+      // keep raw
+    }
+  }
+  return raw;
+}
 
 const QUICK_COPILOT_PROMPTS = [
   { label: "总结近 5 分钟", prompt: "请用 3-5 条要点简要总结最近 5 分钟的核心讨论内容和进展。" },
@@ -157,6 +313,7 @@ export function MeetingPanel({ sessionId, workspace = "", model, provider, class
 
   // Right pane: minutes + copilot + follow-ups
   const [mobileTab, setMobileTab] = useState<"transcript" | "minutes">("transcript");
+  const [editingSummary, setEditingSummary] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [copilotQuestion, setCopilotQuestion] = useState("");
   const [copilotAnswer, setCopilotAnswer] = useState("");
@@ -183,7 +340,8 @@ export function MeetingPanel({ sessionId, workspace = "", model, provider, class
     setParticipantsText((m.participants || []).join("、"));
     setTemplate((m.template as MeetingTemplate) || "general");
     setNotes(m.notes || []);
-    setMinutes(m.minutes || {});
+    setMinutes(repairMinutesIfNeeded(m.minutes));
+    setEditingSummary(false);
     setDurationSec(m.duration_seconds || 0);
     lastAnalyzedNoteCountRef.current = (m.notes || []).length;
     setAudioVersion((v) => v + 1);
@@ -372,7 +530,7 @@ export function MeetingPanel({ sessionId, workspace = "", model, provider, class
         .analyzeMeeting(id, { mode: "incremental", provider, model })
         .then((res) => {
           if (meetingIdRef.current === id) {
-            setMinutes(res.minutes);
+            setMinutes(repairMinutesIfNeeded(res.minutes));
             setMeeting(res.meeting);
           }
         })
@@ -659,8 +817,9 @@ export function MeetingPanel({ sessionId, workspace = "", model, provider, class
         duration_seconds: durationSec,
       });
       const res = await meetingsApi.analyzeMeeting(meeting.id, { mode, provider, model });
-      setMinutes(res.minutes);
+      setMinutes(repairMinutesIfNeeded(res.minutes));
       setMeeting(res.meeting);
+      setEditingSummary(false);
       lastAnalyzedNoteCountRef.current = notes.length;
       void refreshHistory();
       toast.success(mode === "incremental" ? "已增量更新会议纪要" : "结构化会议纪要已生成");
@@ -1361,43 +1520,94 @@ export function MeetingPanel({ sessionId, workspace = "", model, provider, class
           </div>
 
           {/* Scrollable structured minutes + copilot */}
-          <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-3 text-xs">
-            {!minutes.summary && !(minutes.action_items?.length) && !(minutes.decisions?.length) ? (
-              <div className="rounded-xl border border-dashed border-[var(--border)] p-4 text-center text-[var(--text-tertiary)] space-y-1.5">
-                <FileText size={18} className="mx-auto opacity-50" />
-                <p className="text-[12px] text-[var(--text-secondary)]">暂无结构化纪要</p>
-                <p className="text-[11px]">录音或记下要点后，点击「生成纪要」即可自动提炼摘要、决策、行动项与待确认问题（不会污染主对话）。</p>
+          <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3 text-xs">
+            {!minutes.summary && !(minutes.action_items?.length) && !(minutes.decisions?.length) && !(minutes.highlights?.length) ? (
+              <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--bg-primary)]/50 p-5 text-center text-[var(--text-tertiary)] space-y-1.5">
+                <FileText size={20} className="mx-auto opacity-45" />
+                <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">暂无结构化纪要</p>
+                <p className="text-[11px] leading-relaxed">录音或记下要点后，点击「生成纪要」即可自动提炼摘要、决策、行动项与待确认问题（不会污染主对话）。</p>
               </div>
             ) : (
               <>
+                {/* Compact overview strip */}
+                <div className="flex flex-wrap items-center gap-1.5 px-0.5 text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-primary)] border border-[var(--border-subtle)]">
+                    <span className="size-1.5 rounded-full bg-[var(--brand)]" />
+                    决策 <strong className="text-[var(--text-primary)] font-medium">{minutes.decisions?.length || 0}</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-primary)] border border-[var(--border-subtle)]">
+                    <span className="size-1.5 rounded-full bg-[var(--success)]" />
+                    行动项 <strong className="text-[var(--text-primary)] font-medium">{minutes.action_items?.length || 0}</strong>
+                  </span>
+                  {(minutes.highlights?.length || 0) > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-primary)] border border-[var(--border-subtle)]">
+                      <span className="size-1.5 rounded-full bg-purple-400" />
+                      要点 <strong className="text-[var(--text-primary)] font-medium">{minutes.highlights?.length || 0}</strong>
+                    </span>
+                  )}
+                  {(minutes.open_questions?.length || 0) > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-primary)] border border-[var(--border-subtle)]">
+                      <span className="size-1.5 rounded-full bg-[var(--warning,#e5a93c)]" />
+                      待确认 <strong className="text-[var(--text-primary)] font-medium">{minutes.open_questions?.length || 0}</strong>
+                    </span>
+                  )}
+                </div>
+
                 {/* Summary */}
-                <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] p-2.5 space-y-1.5">
-                  <div className="text-[11px] font-semibold text-[var(--text-secondary)]">核心摘要</div>
-                  <textarea
-                    value={minutes.summary || ""}
-                    onChange={(e) => {
-                      const next = { ...minutes, summary: e.target.value };
-                      setMinutes(next);
-                      scheduleSave({ minutes: next });
-                    }}
-                    rows={3}
-                    className="w-full bg-transparent text-[12px] leading-relaxed text-[var(--text-primary)] outline-none resize-y"
-                  />
+                <section className="rounded-xl border border-[var(--border)] border-l-[3px] border-l-[var(--brand)] bg-[var(--bg-primary)] p-3 space-y-2 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <FileText size={12} className="text-[var(--brand)]" />
+                      核心摘要
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingSummary((v) => !v)}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)] transition-colors cursor-pointer"
+                    >
+                      <Pencil size={10} />
+                      <span>{editingSummary ? "完成" : "编辑"}</span>
+                    </button>
+                  </div>
+                  {editingSummary ? (
+                    <textarea
+                      autoFocus
+                      value={minutes.summary || ""}
+                      onChange={(e) => {
+                        const next = { ...minutes, summary: e.target.value };
+                        setMinutes(next);
+                        scheduleSave({ minutes: next });
+                      }}
+                      rows={5}
+                      className="w-full rounded-lg bg-[var(--bg-secondary)]/55 border border-[var(--brand)]/50 px-2.5 py-2 text-[12.5px] leading-[1.7] text-[var(--text-primary)] outline-none resize-y"
+                    />
+                  ) : (
+                    <p
+                      onDoubleClick={() => setEditingSummary(true)}
+                      title="双击可编辑摘要"
+                      className="text-[12.5px] leading-[1.75] text-[var(--text-primary)] whitespace-pre-wrap break-words select-text"
+                    >
+                      {minutes.summary || "暂无摘要"}
+                    </p>
+                  )}
                 </section>
 
                 {/* Decisions */}
-                <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] p-2.5 space-y-1.5">
+                <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] p-3 space-y-2 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-[var(--text-secondary)] flex items-center gap-1">
-                      <Tag size={11} className="text-[var(--brand)]" />
-                      关键决策 ({minutes.decisions?.length || 0})
+                    <span className="text-[11.5px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <Tag size={12} className="text-[var(--brand)]" />
+                      关键决策
+                      <span className="text-[10.5px] font-normal text-[var(--text-tertiary)] tabular-nums">
+                        ({minutes.decisions?.length || 0})
+                      </span>
                     </span>
                     {(minutes.decisions?.length || 0) > 0 && (
                       <button
                         type="button"
                         disabled={savingMemories}
                         onClick={() => void handleSaveMemories()}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors cursor-pointer"
                       >
                         <Brain size={11} />
                         <span>{savingMemories ? "写入中…" : "存入记忆"}</span>
@@ -1405,32 +1615,37 @@ export function MeetingPanel({ sessionId, workspace = "", model, provider, class
                     )}
                   </div>
                   {(minutes.decisions || []).length === 0 ? (
-                    <p className="text-[11px] text-[var(--text-tertiary)]">暂无明确拍板决策</p>
+                    <p className="text-[11px] text-[var(--text-tertiary)] py-0.5">暂无明确拍板决策</p>
                   ) : (
-                    <ul className="space-y-1">
+                    <ol className="divide-y divide-[var(--border-subtle)]/70">
                       {(minutes.decisions || []).map((d, idx) => (
-                        <li key={idx} className="flex items-start gap-1.5 text-[12px] leading-relaxed">
-                          <Check size={12} className="mt-1 shrink-0 text-[var(--brand)]" />
-                          <span className="flex-1">{d}</span>
+                        <li key={idx} className="flex items-start gap-2 py-1.5 first:pt-0.5 last:pb-0.5 text-[12px] leading-[1.65]">
+                          <span className="mt-0.5 size-4 rounded-full bg-[var(--brand-bg,var(--bg-tertiary))] text-[var(--brand)] text-[10px] font-semibold inline-flex items-center justify-center shrink-0 tabular-nums">
+                            {idx + 1}
+                          </span>
+                          <span className="flex-1 text-[var(--text-primary)] select-text">{d}</span>
                         </li>
                       ))}
-                    </ul>
+                    </ol>
                   )}
                 </section>
 
                 {/* Action Items */}
-                <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] p-2.5 space-y-2">
+                <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] p-3 space-y-2 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-[var(--text-secondary)] flex items-center gap-1">
-                      <CheckCircle2 size={11} className="text-[var(--success)]" />
-                      行动项 ({minutes.action_items?.length || 0})
+                    <span className="text-[11.5px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <CheckCircle2 size={12} className="text-[var(--success)]" />
+                      行动项
+                      <span className="text-[10.5px] font-normal text-[var(--text-tertiary)] tabular-nums">
+                        ({minutes.action_items?.length || 0})
+                      </span>
                     </span>
                     {uncheckedPendingTasksCount > 0 && (
                       <button
                         type="button"
                         disabled={creatingTasks}
                         onClick={() => void handleCreateTasks()}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium bg-[var(--success-bg)] text-[var(--success)] border border-[var(--success)]/30 hover:brightness-110 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-medium bg-[var(--success-bg)] text-[var(--success)] border border-[var(--success)]/30 hover:brightness-105 transition-all cursor-pointer"
                       >
                         <CheckCircle2 size={11} />
                         <span>{creatingTasks ? "创建中…" : `创建任务 (${uncheckedPendingTasksCount})`}</span>
@@ -1438,56 +1653,123 @@ export function MeetingPanel({ sessionId, workspace = "", model, provider, class
                     )}
                   </div>
                   {(minutes.action_items || []).length === 0 ? (
-                    <p className="text-[11px] text-[var(--text-tertiary)]">暂无待办行动项</p>
+                    <p className="text-[11px] text-[var(--text-tertiary)] py-0.5">暂无待办行动项</p>
                   ) : (
-                    <div className="space-y-1.5">
-                      {(minutes.action_items || []).map((item) => (
-                        <label
-                          key={item.id}
-                          className="flex items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)]/45 p-2 cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            disabled={Boolean(item.task_id)}
-                            checked={Boolean(item.task_id) || (item.checked ?? true)}
-                            onChange={() => handleToggleActionItem(item.id)}
-                            className="mt-0.5"
-                          />
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-medium text-[12px] text-[var(--text-primary)]">{item.title}</span>
-                              {item.task_id && (
-                                <span className="px-1.5 py-px rounded text-[10px] bg-[var(--success-bg)] text-[var(--success)] font-mono">
-                                  已建 #{item.task_id}
+                    <div className="space-y-2">
+                      {(minutes.action_items || []).map((item) => {
+                        const isChecked = Boolean(item.task_id) || (item.checked ?? true);
+                        const prio = PRIORITY_META[item.priority || "medium"] || PRIORITY_META.medium;
+                        return (
+                          <label
+                            key={item.id}
+                            className={cn(
+                              "flex items-start gap-2.5 rounded-lg border p-2.5 transition-colors cursor-pointer",
+                              item.task_id
+                                ? "border-[var(--success)]/25 bg-[var(--success-bg)]/20"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-secondary)]/35 hover:bg-[var(--bg-secondary)]/65",
+                            )}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={Boolean(item.task_id)}
+                              checked={isChecked}
+                              onChange={() => handleToggleActionItem(item.id)}
+                              className="sr-only"
+                            />
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "mt-0.5 size-4 rounded-[5px] border inline-flex items-center justify-center shrink-0 transition-colors",
+                                item.task_id
+                                  ? "bg-[var(--success)] border-[var(--success)] text-white"
+                                  : isChecked
+                                    ? "bg-[var(--brand)] border-[var(--brand)] text-white"
+                                    : "bg-[var(--bg-primary)] border-[var(--border-strong)]",
+                              )}
+                            >
+                              {isChecked && <Check size={10} strokeWidth={2.75} />}
+                            </span>
+                            <div className="flex-1 min-w-0 space-y-1">
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-medium text-[12px] leading-snug text-[var(--text-primary)] select-text">
+                                  {item.title}
                                 </span>
+                                <span className={cn("px-1.5 py-px rounded-full text-[9.5px] font-medium border shrink-0", prio.tone)}>
+                                  {prio.label}
+                                </span>
+                              </div>
+                              {item.description && (
+                                <p className="text-[11px] leading-relaxed text-[var(--text-secondary)] select-text">
+                                  {item.description}
+                                </p>
+                              )}
+                              {(item.assignee || item.deadline || item.task_id) && (
+                                <div className="flex items-center gap-1.5 pt-0.5 text-[10px] text-[var(--text-tertiary)] flex-wrap">
+                                  {item.assignee && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--bg-primary)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                                      <User size={9.5} />
+                                      {item.assignee}
+                                    </span>
+                                  )}
+                                  {item.deadline && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--bg-primary)] border border-[var(--border-subtle)] text-[var(--text-secondary)] tabular-nums">
+                                      <Calendar size={9.5} />
+                                      {item.deadline}
+                                    </span>
+                                  )}
+                                  {item.task_id && (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[var(--success-bg)] text-[var(--success)] font-mono font-medium">
+                                      已建 #{item.task_id}
+                                    </span>
+                                  )}
+                                </div>
                               )}
                             </div>
-                            {item.description && (
-                              <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">{item.description}</p>
-                            )}
-                            <div className="flex items-center gap-2 mt-1 text-[10.5px] text-[var(--text-tertiary)] flex-wrap">
-                              {item.assignee && <span>负责人：{item.assignee}</span>}
-                              {item.deadline && <span>截止：{item.deadline}</span>}
-                              {item.priority && <span>优先级：{item.priority}</span>}
-                            </div>
-                          </div>
-                        </label>
-                      ))}
+                          </label>
+                        );
+                      })}
                     </div>
                   )}
                 </section>
 
+                {/* Key Highlights */}
+                {(minutes.highlights?.length || 0) > 0 && (
+                  <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] p-3 space-y-2 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                    <div className="text-[11.5px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <Lightbulb size={12} className="text-purple-500" />
+                      关键讨论要点
+                      <span className="text-[10.5px] font-normal text-[var(--text-tertiary)] tabular-nums">
+                        ({minutes.highlights?.length || 0})
+                      </span>
+                    </div>
+                    <ul className="space-y-1.5">
+                      {(minutes.highlights || []).map((h, idx) => (
+                        <li key={idx} className="flex items-start gap-2 text-[12px] text-[var(--text-secondary)] leading-[1.65]">
+                          <span className="mt-2 size-1.5 rounded-full bg-purple-400/80 shrink-0" />
+                          <span className="flex-1 select-text">{h}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+
                 {/* Open Questions */}
                 {(minutes.open_questions?.length || 0) > 0 && (
-                  <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] p-2.5 space-y-1.5">
-                    <div className="text-[11px] font-semibold text-[var(--text-secondary)] flex items-center gap-1">
-                      <AlertCircle size={11} className="text-[var(--warning,#e5a93c)]" />
-                      待确认问题 ({minutes.open_questions?.length || 0})
+                  <section className="rounded-xl border border-[var(--border)] bg-[var(--warning-bg,var(--bg-primary))]/35 p-3 space-y-2">
+                    <div className="text-[11.5px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <HelpCircle size={12} className="text-[var(--warning,#c98a1c)]" />
+                      待确认问题
+                      <span className="text-[10.5px] font-normal text-[var(--text-tertiary)] tabular-nums">
+                        ({minutes.open_questions?.length || 0})
+                      </span>
                     </div>
-                    <ul className="space-y-1">
+                    <ul className="space-y-1.5">
                       {(minutes.open_questions || []).map((q, idx) => (
-                        <li key={idx} className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-                          • {q}
+                        <li key={idx} className="flex items-start gap-2 text-[12px] text-[var(--text-secondary)] leading-[1.65]">
+                          <span className="mt-0.5 size-4 rounded-full bg-[var(--warning-bg,var(--bg-tertiary))] text-[var(--warning,#c98a1c)] text-[10px] font-semibold inline-flex items-center justify-center shrink-0">
+                            ?
+                          </span>
+                          <span className="flex-1 select-text">{q}</span>
                         </li>
                       ))}
                     </ul>
